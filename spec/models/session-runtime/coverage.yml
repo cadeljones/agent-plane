@@ -1,4 +1,4 @@
-synced_at: c22f046
+synced_at: f439dd1
 covers:
   - spec/7_session-lifecycle.md, steps 1 to 8
   - spec/2_dispatcher.md, the session and sandbox identities paragraph, including waiting for the broker before a replacement identity

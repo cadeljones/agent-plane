@@ -1,4 +1,4 @@
-synced_at: c22f046
+synced_at: f439dd1
 covers:
   - spec/model.tsv, the INVOCATION states
   - spec/4_harness.md, Contract, the state hook
