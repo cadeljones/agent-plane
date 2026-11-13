@@ -1,0 +1,16 @@
+amends "package://github.com/jdx/hk/releases/download/v2.0.1/hk@2.0.1#/Config.pkl"
+
+local checks = new Mapping<String, Step> {
+  ["test"] {
+    check = "mise run --force test"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    steps = checks
+  }
+  ["check"] {
+    steps = checks
+  }
+}

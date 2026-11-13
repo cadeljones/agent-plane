@@ -1,0 +1,24 @@
+{
+  "name": "context-links",
+  "displayName": "Context Links",
+  "description": "Underline and link glossary terms from the nearest GLOSSARY.md in Markdown files.",
+  "version": "0.1.0",
+  "publisher": "nateberkopec",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/speedshop/agent-plane.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:markdown"
+  ],
+  "main": "./extension.js",
+  "contributes": {}
+}

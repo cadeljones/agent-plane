@@ -1,0 +1,105 @@
+layer	client	Client layer	#fde2e4
+layer	dispatcher	Dispatcher layer	#dbeafe
+layer	provisioner	Provisioner layer	#ffedd5
+layer	harness	Harness layer	#ede9fe
+layer	sandbox	Sandbox layer	#dcfce7
+layer	capabilities	Capabilities layer	#fef3c7
+
+entity	CLIENT	client	string kind "terminal, message, GUI, harness, API"
+entity	OPERATOR	client
+entity	DISPATCHER	dispatcher
+entity	COMPARTMENT	dispatcher	string name
+entity	PROJECT	dispatcher	string name
+entity	SESSION	dispatcher	string state string cost_usage string started_by string harness_placement "hosted or client-run"
+entity	INVOCATION	dispatcher	string state "running, needs input, needs approval, finished, failed, cancelled" string result
+entity	TEMPLATE	dispatcher	string repositories string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no"
+entity	LAUNCH	dispatcher	string overrides string prompt
+entity	INTERCOM	dispatcher
+entity	TRANSCRIPT	dispatcher
+entity	PROVISIONER	provisioner
+entity	COMPUTE_SURFACE	provisioner
+entity	HARNESS_HOST	harness	string kind "plane or client machine"
+entity	HARNESS	harness
+entity	HARNESS_ADAPTER	harness
+entity	STATE_HOOK	harness
+entity	SANDBOX	sandbox
+entity	SANDBOX_RUNTIME	sandbox	string kind "native, VM, microVM" string isolation string lifecycle_ops
+entity	SANDBOX_ENDPOINT	sandbox
+entity	WORKSPACE	sandbox
+entity	GRANT	capabilities	string resources string actions string expires "optional" string delivery "brokered or disclosed"
+entity	ACCESS_REQUEST	capabilities	string state "pending, approved, rejected" string scope "grant or single use" string reason
+entity	MCP_GATEWAY	capabilities
+entity	MODEL_GATEWAY	capabilities
+entity	ACCESS_BROKER	capabilities
+entity	IDENTITY	capabilities	string holder "session, sandbox, or service" string compartment
+entity	TOOLKIT	capabilities
+entity	CAPABILITY	capabilities
+entity	MODEL_ROUTE	capabilities	string billing "API key or subscription"
+entity	INFERENCE_PROVIDER	capabilities
+entity	MODEL	capabilities
+
+relationship	CLIENT	}o--o{	SESSION	watches / steers {} via attach handle
+relationship	CLIENT	|o--o{	INVOCATION	sends {} / receives result
+relationship	CLIENT	|o--o|	HARNESS_HOST	runs harnesses on {} if a harness client
+relationship	OPERATOR	||--o{	CLIENT	signs in through
+relationship	OPERATOR	}o--o{	ACCESS_REQUEST	decides
+relationship	COMPARTMENT	||--|{	PROJECT	groups
+relationship	PROJECT	||--o{	SESSION	contains
+relationship	PROJECT	||--o{	TEMPLATE	has
+relationship	PROJECT	||--o|	INTERCOM	scopes
+relationship	LAUNCH	}o--||	TEMPLATE	built from
+relationship	LAUNCH	||--||	SESSION	starts
+relationship	SESSION	||--o{	INVOCATION	contains
+relationship	SESSION	||--||	TRANSCRIPT	recorded in
+relationship	SESSION	}o--o|	INTERCOM	talks over its project's
+relationship	SESSION	||--o{	IDENTITY	acts as, one at a time
+relationship	SESSION	||--o|	HARNESS	is run by
+relationship	SESSION	||--o|	SANDBOX	runs code in
+relationship	INVOCATION	|o--o{	ACCESS_REQUEST	waits in needs approval on
+relationship	ACCESS_REQUEST	|o--o|	GRANT	becomes when approved
+relationship	DISPATCHER	||--o{	SESSION	records state of
+relationship	DISPATCHER	||--o{	INVOCATION	records state of
+relationship	DISPATCHER	||--o{	IDENTITY	opens / closes {} with template grants
+relationship	DISPATCHER	||--||	PROVISIONER	hands launches to
+relationship	TEMPLATE	}o--||	HARNESS	uses
+relationship	TEMPLATE	}o--||	SANDBOX_RUNTIME	requires
+relationship	TEMPLATE	}o--||	MODEL	chooses
+relationship	TEMPLATE	}o--||	MODEL_ROUTE	reaches model via
+relationship	TEMPLATE	}o--o{	TOOLKIT	references
+relationship	PROVISIONER	||--o{	TRANSCRIPT	preserves
+relationship	PROVISIONER	||--o{	SANDBOX	places
+relationship	PROVISIONER	||--o{	HARNESS_HOST	places hosted harnesses on
+relationship	PROVISIONER	||--|{	COMPUTE_SURFACE	manages
+relationship	HARNESS_HOST	}o--o|	COMPUTE_SURFACE	runs on {} if hosted
+relationship	HARNESS	}o--||	HARNESS_HOST	runs on
+relationship	HARNESS	||--||	HARNESS_ADAPTER	configured by
+relationship	HARNESS	}o--||	IDENTITY	acts as its session's
+relationship	HARNESS	||--||	SANDBOX_ENDPOINT	runs every code and file tool through
+relationship	HARNESS	}o--||	MCP_GATEWAY	reaches tools through
+relationship	HARNESS	}o--||	MODEL_GATEWAY	reaches models through
+relationship	HARNESS_ADAPTER	||--||	STATE_HOOK	installs
+relationship	STATE_HOOK	}o--||	DISPATCHER	reports to
+relationship	STATE_HOOK	||--o{	INVOCATION	reports state of
+relationship	MODEL	}o--o{	HARNESS	runs through
+relationship	SANDBOX	}o--||	SANDBOX_RUNTIME	is of kind
+relationship	SANDBOX	}o--||	COMPUTE_SURFACE	placed on
+relationship	SANDBOX	||--||	SANDBOX_ENDPOINT	answers through
+relationship	SANDBOX	||--||	WORKSPACE	holds
+relationship	SANDBOX	||--||	IDENTITY	acts as its own
+relationship	SANDBOX	}o--||	ACCESS_BROKER	sends upstream requests through
+relationship	SANDBOX_RUNTIME	}o--|{	COMPUTE_SURFACE	supported by
+relationship	ACCESS_BROKER	||--o{	IDENTITY	issues
+relationship	ACCESS_BROKER	||--o{	GRANT	enforces
+relationship	ACCESS_BROKER	||--o{	ACCESS_REQUEST	keeps for a person to decide
+relationship	IDENTITY	||--o{	GRANT	holds
+relationship	IDENTITY	||--o{	ACCESS_REQUEST	files {} if a session identity
+relationship	GRANT	}o--||	CAPABILITY	names
+relationship	MODEL_GATEWAY	}o--o{	IDENTITY	acts on behalf of
+relationship	MODEL_GATEWAY	}o--||	ACCESS_BROKER	reaches inference providers through
+relationship	MCP_GATEWAY	||--o{	TOOLKIT	serves
+relationship	MCP_GATEWAY	}o--o{	IDENTITY	acts on behalf of
+relationship	MCP_GATEWAY	}o--||	ACCESS_BROKER	reaches tool services through
+relationship	MCP_GATEWAY	||--||	DISPATCHER	exposes {} as MCP tool
+relationship	TOOLKIT	}o--o{	CAPABILITY	connects to
+relationship	MODEL_ROUTE	}o--||	MODEL_GATEWAY	proxies through
+relationship	MODEL_ROUTE	}o--||	INFERENCE_PROVIDER	serves via

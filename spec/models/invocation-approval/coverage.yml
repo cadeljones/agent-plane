@@ -1,0 +1,41 @@
+synced_at: c22f046
+covers:
+  - spec/model.tsv, the INVOCATION states
+  - spec/4_harness.md, Contract, the state hook
+  - spec/7_session-lifecycle.md, step 4
+  - spec/2_dispatcher.md, "An invocation waiting on one is in needs approval"
+  - spec/6_capabilities.md, Access requests, including expiry of undecided requests
+  - spec/7_session-lifecycle.md, steps 7 and 8, losing a hosted harness and ending the session
+bounds: 2 invocations, 2 access requests with one pending at a time, and one hosted harness loss
+readings:
+  - The dispatcher shows the latest report from the state hook or the access broker, because the spec gives neither precedence.
+  - After filing an access request, the session waits for the decision, or keeps working.
+  - A gateway holding a call while the request is decided is the session waiting for the decision.
+  - A new harness resumes with the in-flight turn, or without it.
+  - A sandbox loss is invisible here, because the harness and its invocation keep running.
+leaves_out:
+  - Rate limits, because the bound on requests is MaxRequests
+  - Cancellation, because the session API has no cancel operation
+  - Model budgets
+  - Single-use access requests
+  - Notifications
+rules:
+  TypeOK:
+    sentence: Every variable holds one of its listed values.
+  ShownStateMatchesHarness:
+    sentence: Left alone, the dispatcher shows what the harness is doing.
+    breaks: An approval sets running while the harness waits for input.
+  NothingShownWaitingWhenNothingRuns:
+    sentence: Left alone, no invocation shows running or waiting when no turn is running.
+    breaks: A new harness resumes without the in-flight turn, or a late approval sets running after the turn ends.
+  WaitingForApprovalShowsNeedsApproval:
+    sentence: An invocation waiting on an access request is in needs approval.
+    breaks: An approval arrives while the harness is lost, and the new harness still waits.
+  EndedSessionClosesInvocations:
+    sentence: An ended session has no invocation running or waiting.
+    breaks: Nothing ends an open invocation when its session ends.
+  EndedSessionWithdrawsRequests:
+    sentence: No access request stays pending after its session ends.
+    breaks: Nothing withdraws a pending request.
+  UndecidedRequestExpires:
+    sentence: A request left undecided expires and counts as rejected.

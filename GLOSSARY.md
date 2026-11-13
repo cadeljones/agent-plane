@@ -1,0 +1,162 @@
+# Glossary
+
+**Access broker**
+
+The one service that holds credentials, issues identities, and keeps grants and access requests.
+
+**Access request**
+
+An identity's request for a grant it does not hold, including a single use of one action. A person decides it in the access broker's operator interface. Every approval in agent-plane is an access request.
+
+**Attach handle**
+
+What the dispatcher gives a terminal client to connect to a hosted harness: an SSH target and a pane name.
+
+**Capability**
+
+An upstream service a grant can name. Example: Datadog, Fastmail, a GitHub repository, a staging database, an inference provider's API.
+
+**Channel adapter**
+
+The dispatcher's per-client mapping between a message client's threads and sessions.
+
+**Client**
+
+Anything that starts, watches, or steers sessions through the dispatcher, signed in as one operator. Terminal, message, GUI, harness and API clients. Anything that starts sessions on a schedule or an event, such as a Fabro workflow, is an API client.
+
+**Client-run session**
+
+A session whose harness a harness client runs.
+
+**Compartment**
+
+A set of projects whose confidential information and grants are kept apart from every other compartment. The access broker attaches a session only grants from its project's compartment.
+
+**Compute surface**
+
+A source of metal for sandboxes and hosted harnesses: local machines, AWS, GCP. Each compute surface supports one or more sandbox runtimes.
+
+**Credential**
+
+An upstream secret, such as an API key, token, SSH key, or database password. Only the access broker holds credentials.
+
+**Dispatcher**
+
+The one component clients can reach, and the source of truth about sessions.
+
+**Grant**
+
+Permission for one identity to take some actions on some resources of one capability, possibly until it expires. Brokered, so the holder never sees the credential, or disclosed.
+
+**Harness**
+
+The session's head: the trusted agent loop that talks to the model and calls tools, running outside the sandbox. Pi, Claude Code, or Codex.
+
+**Harness adapter**
+
+Our per-harness interface to a harness. It points the harness's tools at the sandbox endpoint and the gateways, and turns every harness into the one structured protocol that the dispatcher and GUI clients use.
+
+**Harness client**
+
+A client that runs a session's harness itself, on its operator's machine, with a sandbox from the plane. Claude Code on a laptop.
+
+**Harness host**
+
+A machine a harness runs on: a host the plane provisions for hosted harnesses, or a harness client's machine. It runs no command the agent chooses.
+
+**Hosted session**
+
+A session whose harness runs on a harness host the plane provisions.
+
+**Identity**
+
+Who is asking: one session, one sandbox, or one service. Issued by the access broker, it proves who is asking and permits nothing by itself. A session and its sandbox each hold one identity at a time, and their last ones lose access within one minute of the session ending.
+
+**Inference provider**
+
+A service that serves a model. Anthropic, OpenAI, or Google.
+
+**Intercom**
+
+A communication bus between sessions in the same project.
+
+**Invocation**
+
+One user message or other non-agent turn within a session, ending when the harness returns a result, fails, or is cancelled. A session can have many invocations.
+
+**Launch**
+
+A template, any per-session overrides, and a prompt. One launch starts one session.
+
+**MCP gateway**
+
+The one MCP endpoint through which a session reaches its tools.
+
+**Model**
+
+The language model a session uses. Chosen by the template.
+
+**Model gateway**
+
+The one service every model request passes through on its way to an inference provider.
+
+**Model route**
+
+How a session reaches its inference provider, and whether it bills an API key or a subscription.
+
+**Operator**
+
+A person who starts sessions through clients and decides access requests. One tenant may have several.
+
+**Project**
+
+Every session belongs to exactly one project, and every project to one compartment. Projects are managed by the dispatcher.
+
+**Provisioner**
+
+Places sandboxes and hosted harnesses onto compute surfaces and cleans them up.
+
+**Sandbox**
+
+The session's hands: an isolated runtime holding the workspace, where every command the agent runs executes. Everything in it is hostile.
+_Avoid_: worker, container, VM
+
+**Sandbox endpoint**
+
+The one interface into a sandbox: run a command, read a file, write a file. Only its session's identity can call it.
+
+**Sandbox grant**
+
+A grant a template marks for the sandbox's identity rather than the session's: the git remote, or a dynamic secret that tools in the sandbox use directly.
+
+**Sandbox runtime**
+
+A kind of OS environment for sandboxes: the host directly, a VM, or a microVM, with different levels of isolation and lifecycle capabilities.
+
+**Session**
+
+One harness conversation with a transcript. It outlives any sandbox and any client connection, and a hosted session outlives its harness. Belongs to a project, lasts through many invocations, and ends only when ended explicitly or left idle too long.
+
+**State hook**
+
+A per-harness hook that reports invocation state to the dispatcher.
+
+**Template**
+
+Project-specific config for starting a new session. The reusable form of a session.
+
+**Template catalog**
+
+The stand-alone Git repository holding every template, checked by plane-wide rules.
+
+**Toolkit**
+
+A named set of MCP gateway connections, deciding which tools a session sees. It permits nothing; grants do. Templates reference toolkits by slug.
+
+**Transcript**
+
+The durable record of a session. Stored apart from the harness host and the sandbox.
+
+**Workspace**
+
+The filesystem in a sandbox where the session's repositories and files live.

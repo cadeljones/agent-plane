@@ -1,0 +1,88 @@
+---
+title: "Invocation and approval"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Breaks EndedSessionClosesInvocations or EndedSessionWithdrawsRequests or ShownStateMatchesHarness or WaitingForApprovalShowsNeedsApproval
+    lg1: Breaks NothingShownWaitingWhenNothingRuns in some cases
+    lg2: Path to the EndedSessionClosesInvocations or EndedSessionWithdrawsRequests or NothingShownWaitingWhenNothingRuns or ShownStateMatchesHarness or WaitingForApprovalShowsNeedsApproval bug
+  }
+  class lg0 breaks
+  class lg1 mayBreak
+  class lg2 bugPath
+  s0: No turn running
+  s1: Harness lost
+  s2: Session ended
+  s3: Running
+  s4: Shows needs input
+  s5: Session ended, an invocation still open
+  s6: Shows needs approval
+  s7: Shows needs approval, but the harness is working
+  s8: Shows running, but no turn is running
+  s9: Session ended, an invocation still open, a request still pending
+  s10: Shows running, but the harness is waiting for input
+  s11: Shows needs input, but no turn is running
+  s12: Session ended, a request still pending
+  s13: Shows needs approval, but no turn is running
+  s14: Shows running, but the harness is waiting for approval
+  [*] --> s0
+  s0 --> s2: a client or the session ends it, or it idles too long
+  s0 --> s3: a client sends an invocation
+  s1 --> s0: a new harness resumes from the transcript
+  s3 --> s0: the harness fails or the harness finishes
+  s3 --> s4: the harness asks for input
+  s3 --> s1: the hosted harness is lost
+  s3 --> s5: a client or the session ends it, or it idles too long
+  s3 --> s6: the session files an access request and waits
+  s3 --> s7: the session files an access request and keeps working
+  s4 --> s3: a client answers in the terminal
+  s4 --> s1: the hosted harness is lost
+  s1 --> s8: a new harness resumes without the in-flight turn or a new harness resumes from the transcript
+  s1 --> s3: a new harness resumes from the transcript
+  s6 --> s3: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s6 --> s1: the hosted harness is lost
+  s6 --> s9: a client or the session ends it, or it idles too long
+  s7 --> s3: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s7 --> s0: the harness fails or the harness finishes
+  s7 --> s9: a client or the session ends it, or it idles too long
+  s7 --> s4: the harness asks for input
+  s1 --> s11: a new harness resumes without the in-flight turn
+  s1 --> s4: a new harness resumes from the transcript
+  s8 --> s3: a client sends an invocation
+  s0 --> s8: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s0 --> s12: a client or the session ends it, or it idles too long
+  s1 --> s1: a person approves the request
+  s1 --> s13: a new harness resumes without the in-flight turn
+  s1 --> s6: a new harness resumes from the transcript
+  s1 --> s7: a new harness resumes from the transcript
+  s9 --> s5: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s4 --> s10: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s1 --> s14: a new harness resumes from the transcript
+  s10 --> s3: a client answers in the terminal
+  s11 --> s3: a client sends an invocation
+  s12 --> s2: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s13 --> s8: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  s13 --> s3: a client sends an invocation
+  s3 --> s9: a client or the session ends it, or it idles too long
+  s1 --> s10: a new harness resumes from the transcript
+  s11 --> s8: a person approves the request or a person rejects the request or the request expires undecided and counts as rejected
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  classDef mayBreak fill:#fff3e6,stroke:#e8730c,stroke-width:2.5px,color:#b85a06
+  class s0 bugPath
+  class s1 bugPath
+  class s3 bugPath
+  class s4 bugPath
+  class s5 breaks
+  class s5 bugPath
+  class s6 bugPath
+  class s7 bugPath
+  class s8 mayBreak
+  class s8 bugPath
+  class s9 breaks
+  class s9 bugPath
+  class s10 breaks
+  class s10 bugPath
+  class s11 mayBreak
+  class s12 breaks
+  class s14 breaks
+  class s14 bugPath

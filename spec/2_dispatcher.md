@@ -1,0 +1,77 @@
+# Dispatcher
+
+The dispatcher is the one network entry point and the one source of truth about sessions.
+
+It owns:
+
+- The session registry: every session, its state, harness and where it runs, project, repositories, sandbox runtime, cost/usage, and what started it: an operator and their client, or another session.
+- The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, end. A harness client starts a client-run session through the same API and gets back the session's identity and sandbox endpoint instead of an attach handle.
+- The project list. Has associated sessions and templates. Each project belongs to one compartment.
+- The template catalog (a stand-alone Git repository). Templates are validated by a set of plane-wide rules (e.g. a template's model must be served by its model route's inference provider).
+- Notifications out: finished, needs input, needs approval, failed. Goes to clients that support them.
+- The state of its sessions' access requests, as the access broker reports them. An invocation waiting on one is in needs approval.
+- Tunnels and adapts clients to send and receive results of invocations to their harnesses.
+- Session and sandbox identities. The dispatcher is the only component that knows which session is about to start, so at launch it asks the access broker to open the session's identity with its template's grants, and the sandbox's identity with its template's sandbox grants, both within [the dispatcher's ceiling](6_capabilities.md#who-grants). It closes both when the session ends or its launch fails. When a harness or sandbox is replaced, it closes that one's identity and opens a new one only after the access broker confirms the old one is closed.
+- Intercom state and discovery, similar to `pi-intercom`.
+
+It hands each launch, with its identities and model route, to the provisioner. When a terminal client asks to attach, it returns an attach handle and tunnels the connection.
+
+A session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), so it can schedule a follow-up session. A follow-up session gets its own template's grants and new identities, in the scheduling session's compartment, and records the same operator as who started it. It inherits no grants from the session that scheduled it and cannot override its template's grants. The same holds for anything a session asks of another over the intercom.
+
+<!-- diagram: dispatcher -->
+```mermaid
+erDiagram
+    direction LR
+    CLIENT_LAYER["Client layer"]
+    CAPABILITIES_LAYER["Capabilities layer"]
+    HARNESS_LAYER["Harness layer"]
+    SANDBOX_LAYER["Sandbox layer"]
+    PROVISIONER_LAYER["Provisioner layer"]
+    CLIENT_LAYER }o--o{ SESSION : "client watches / steers via attach handle"
+    CLIENT_LAYER |o--o{ INVOCATION : "client sends / receives result"
+    COMPARTMENT ||--|{ PROJECT : "groups"
+    PROJECT ||--o{ SESSION : "contains"
+    PROJECT ||--o{ TEMPLATE : "has"
+    PROJECT ||--o| INTERCOM : "scopes"
+    LAUNCH }o--|| TEMPLATE : "built from"
+    LAUNCH ||--|| SESSION : "starts"
+    SESSION ||--o{ INVOCATION : "contains"
+    SESSION ||--|| TRANSCRIPT : "recorded in"
+    SESSION }o--o| INTERCOM : "talks over its project's"
+    SESSION ||--o{ CAPABILITIES_LAYER : "acts as, one at a time identity"
+    SESSION ||--o| HARNESS_LAYER : "is run by harness"
+    SESSION ||--o| SANDBOX_LAYER : "runs code in sandbox"
+    INVOCATION |o--o{ CAPABILITIES_LAYER : "waits in needs approval on access request"
+    DISPATCHER ||--o{ SESSION : "records state of"
+    DISPATCHER ||--o{ INVOCATION : "records state of"
+    DISPATCHER ||--o{ CAPABILITIES_LAYER : "opens / closes identity with template grants"
+    DISPATCHER ||--|| PROVISIONER_LAYER : "hands launches to provisioner"
+    TEMPLATE }o--|| HARNESS_LAYER : "uses harness"
+    TEMPLATE }o--|| SANDBOX_LAYER : "requires sandbox runtime"
+    TEMPLATE }o--|| CAPABILITIES_LAYER : "chooses model"
+    TEMPLATE }o--|| CAPABILITIES_LAYER : "reaches model via model route"
+    TEMPLATE }o--o{ CAPABILITIES_LAYER : "references toolkit"
+    PROVISIONER_LAYER ||--o{ TRANSCRIPT : "provisioner preserves"
+    HARNESS_LAYER }o--|| DISPATCHER : "state hook reports to"
+    HARNESS_LAYER ||--o{ INVOCATION : "state hook reports state of"
+    CAPABILITIES_LAYER ||--|| DISPATCHER : "mcp gateway exposes as MCP tool"
+    COMPARTMENT { string name }
+    PROJECT { string name }
+    SESSION { string state string cost_usage string started_by string harness_placement "hosted or client-run" }
+    INVOCATION { string state "running, needs input, needs approval, finished, failed, cancelled" string result }
+    TEMPLATE { string repositories string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no" }
+    LAUNCH { string overrides string prompt }
+    classDef own fill:#dbeafe
+    class DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,LAUNCH,INTERCOM,TRANSCRIPT own
+    classDef clientLayer fill:#fde2e4,stroke:#333,stroke-width:3px
+    class CLIENT_LAYER clientLayer
+    classDef capabilitiesLayer fill:#fef3c7,stroke:#333,stroke-width:3px
+    class CAPABILITIES_LAYER capabilitiesLayer
+    classDef harnessLayer fill:#ede9fe,stroke:#333,stroke-width:3px
+    class HARNESS_LAYER harnessLayer
+    classDef sandboxLayer fill:#dcfce7,stroke:#333,stroke-width:3px
+    class SANDBOX_LAYER sandboxLayer
+    classDef provisionerLayer fill:#ffedd5,stroke:#333,stroke-width:3px
+    class PROVISIONER_LAYER provisionerLayer
+```
+<!-- /diagram -->

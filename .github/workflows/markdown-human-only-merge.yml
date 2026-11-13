@@ -1,0 +1,46 @@
+name: Markdown requires a human to merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  markdown-human-only-merge:
+    name: Human merge required
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          script: |
+            const request = { ...context.repo, pull_number: context.issue.number };
+            const { data: pr } = await github.rest.pulls.get(request);
+            if (pr.head.sha !== context.payload.pull_request.head.sha) {
+              throw new Error('PR changed during this run; wait for the latest check.');
+            }
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              ...request, per_page: 100
+            });
+            if (files.length !== pr.changed_files) {
+              throw new Error('Could not inspect every changed file. Nate must inspect and merge.');
+            }
+            const protectedPath = path =>
+              path === '.github/workflows/markdown-human-only-merge.yml' ||
+              /\.md$/.test(path);
+            const blocked = files.filter(file =>
+              [file.filename, file.previous_filename].filter(Boolean).some(protectedPath)
+            );
+            const { data: latest } = await github.rest.pulls.get(request);
+            if (latest.head.sha !== pr.head.sha || latest.base.sha !== pr.base.sha ||
+                latest.base.ref !== pr.base.ref || latest.changed_files !== pr.changed_files) {
+              throw new Error('PR changed during inspection; rerun the latest check.');
+            }
+            if (blocked.length) {
+              core.info(JSON.stringify(blocked.map(file => file.filename), null, 2));
+              core.setFailed('Human merge required: Nate must bypass this rule and merge on GitHub. Agents must stop, leave the PR open, and share its link. This failure is intentional; approval does not turn it green.');
+            } else {
+              core.info('No human-only changes. Agents may merge once all other checks pass.');
+            }
