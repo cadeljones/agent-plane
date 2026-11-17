@@ -6,9 +6,6 @@ ruby = "4.0.7"
 gitleaks = "8.30.1"
 lychee = "0.24.2"
 typos = "1.51.1"
-java = "temurin-25"
-node = "26.12.1"
-"http:tla2tools" = { version = "1.7.4", url = "https://github.com/tlaplus/tlaplus/releases/download/v{{version}}/tla2tools.jar", checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88" }
 
 [tasks.lint]
 description = "Run every linter"
@@ -43,31 +40,6 @@ run = "gitleaks dir --redact=75 --no-banner --no-color --max-target-megabytes 5 
 description = "Run every lint. Must finish within 10 seconds and run in CI"
 sources = ["*.md", "spec/*", "tools/*", "mise.toml"]
 depends = ["lint"]
-
-[tasks.progress]
-description = "List the spec models' open findings"
-run = "ruby tools/model_findings.rb"
-
-[tasks.models]
-description = "Model-check each rule of the state machines in spec/models with TLC, then redraw each model's chart. Pass model directories to check only those"
-run = "ruby tools/check_models.rb"
-depends_post = ["models:charts"]
-
-[tasks."models:charts"]
-description = "Redraw each model's chart.mmd with the statechart skill. Pass model directories to draw only those"
-run = """
-export TLA2TOOLS="$(mise where http:tla2tools)/tla2tools.jar" JAVA="$(mise which java)"
-for model in ${usage_models:-spec/models/*}; do
-  model=${model%/}
-  out="tmp/charts/$(basename "$model")"
-  rm -rf "$out"
-  status=0
-  .agents/skills/statechart/scripts/statechart "$model"/*.tla --config "$model"/*.cfg --view "$model/view.mjs" --out "$out" > /dev/null || status=$?
-  [ "$status" -le 1 ] || exit "$status"
-  if [ -f "$out/chart.mmd" ]; then cp "$out/chart.mmd" "$model/chart.mmd"; else rm -f "$model/chart.mmd"; fi
-done
-"""
-usage = 'arg "[models]..." var=#true'
 
 [tasks.diagrams]
 description = "Regenerate Mermaid diagrams in the spec from spec/model.tsv"
