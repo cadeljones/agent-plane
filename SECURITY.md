@@ -68,11 +68,11 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Grants and sessions
 
-4. Each session has its own identity, held by its harness, and its sandbox has another. Both are opened at launch, with the template's grants and its sandbox grants, and closed when the session ends or its launch fails. An identity is also closed when its holder is replaced. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
-5. A session and its sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool.
-6. The dispatcher can attach grants only within its ceiling, which excludes static credentials, services' grants and broker administration. A compromised dispatcher can use access through its sessions but cannot take a credential or create access beyond that ceiling.
-7. A session's grants, and its sandbox's, reach only its own compartment.
-8. The sandbox never holds the session's identity. The sandbox's identity reaches neither gateway, cannot call the dispatcher, and cannot file an access request, so code in the sandbox reaches upstream only through its sandbox grants.
+4. Each session has its own identity, held by its harness, and each sandbox has its own identity. A session's identity and its initial sandbox's identity are opened at launch with the template's grants and sandbox grants; each additional or standalone sandbox gets its own identity with the template's sandbox grants or a narrower subset. A sandbox's identity is closed when that sandbox ends, fails to start, or its parent session ends, and a session's identity is closed when the session ends or its launch fails. An identity is also closed when its holder is replaced. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
+5. A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool.
+6. The dispatcher can attach grants only within its ceiling, which excludes static credentials, services' grants and broker administration. A compromised dispatcher can use access through its sessions and sandboxes but cannot take a credential or create access beyond that ceiling.
+7. A session's grants, and each sandbox's grants, reach only their own compartment.
+8. A sandbox never holds a session's identity. A sandbox's identity reaches neither gateway, cannot call the dispatcher, and cannot file an access request, so code in a sandbox reaches upstream only through its sandbox grants.
 9. A session that schedules a follow-up session, or asks another session for something over the intercom, passes no useful privileges or credentials: the other session acts only with its own grants, never ones inherited from the caller.
 
 ### Approvals
@@ -111,7 +111,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Clients
 
 28. Each client signs in as one operator.
-29. Revoking an operator, a device or a message account's link closes every identity it started within one minute. The dispatcher also ends those sessions, but only the loss of access is guaranteed, because a compromised provisioner or compute surface can keep a sandbox or hosted harness running.
+29. Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute. The dispatcher also ends those sessions and sandboxes, but only the loss of access is guaranteed, because a compromised provisioner or compute surface can keep a sandbox or hosted harness running.
 
 ## Out of scope
 

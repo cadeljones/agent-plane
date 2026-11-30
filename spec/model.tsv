@@ -17,12 +17,12 @@ entity	LAUNCH	dispatcher	string overrides string prompt
 entity	INTERCOM	dispatcher
 entity	TRANSCRIPT	dispatcher
 entity	PROVISIONER	provisioner
-entity	COMPUTE_SURFACE	provisioner
+entity	COMPUTE_SURFACE	provisioner	string tier "owned or elastic"
 entity	HARNESS_HOST	harness	string kind "plane or client machine"
 entity	HARNESS	harness
 entity	HARNESS_ADAPTER	harness
 entity	STATE_HOOK	harness
-entity	SANDBOX	sandbox
+entity	SANDBOX	sandbox	string mode "interactive or one-shot" string state "queued, running, finished, failed, cancelled"
 entity	SANDBOX_RUNTIME	sandbox	string kind "native, VM, microVM" string isolation string lifecycle_ops
 entity	SANDBOX_ENDPOINT	sandbox
 entity	WORKSPACE	sandbox
@@ -45,6 +45,7 @@ relationship	OPERATOR	||--o{	CLIENT	signs in through
 relationship	OPERATOR	}o--o{	ACCESS_REQUEST	decides
 relationship	COMPARTMENT	||--|{	PROJECT	groups
 relationship	PROJECT	||--o{	SESSION	contains
+relationship	PROJECT	||--o{	SANDBOX	contains
 relationship	PROJECT	||--o{	TEMPLATE	has
 relationship	PROJECT	||--o|	INTERCOM	scopes
 relationship	LAUNCH	}o--||	TEMPLATE	built from
@@ -54,13 +55,14 @@ relationship	SESSION	||--||	TRANSCRIPT	recorded in
 relationship	SESSION	}o--o|	INTERCOM	talks over its project's
 relationship	SESSION	||--o{	IDENTITY	acts as, one at a time
 relationship	SESSION	||--o|	HARNESS	is run by
-relationship	SESSION	||--o|	SANDBOX	runs code in
+relationship	SESSION	|o--o{	SANDBOX	runs code in
 relationship	INVOCATION	|o--o{	ACCESS_REQUEST	waits in needs approval on
 relationship	ACCESS_REQUEST	|o--o|	GRANT	becomes when approved
 relationship	DISPATCHER	||--o{	SESSION	records state of
+relationship	DISPATCHER	||--o{	SANDBOX	records state of
 relationship	DISPATCHER	||--o{	INVOCATION	records state of
 relationship	DISPATCHER	||--o{	IDENTITY	opens / closes {} with template grants
-relationship	DISPATCHER	||--||	PROVISIONER	hands launches to
+relationship	DISPATCHER	||--||	PROVISIONER	hands launches and sandbox requests to
 relationship	TEMPLATE	}o--||	HARNESS	uses
 relationship	TEMPLATE	}o--||	SANDBOX_RUNTIME	requires
 relationship	TEMPLATE	}o--||	MODEL	chooses
@@ -74,7 +76,7 @@ relationship	HARNESS_HOST	}o--o|	COMPUTE_SURFACE	runs on {} if hosted
 relationship	HARNESS	}o--||	HARNESS_HOST	runs on
 relationship	HARNESS	||--||	HARNESS_ADAPTER	configured by
 relationship	HARNESS	}o--||	IDENTITY	acts as its session's
-relationship	HARNESS	||--||	SANDBOX_ENDPOINT	runs every code and file tool through
+relationship	HARNESS	||--o{	SANDBOX_ENDPOINT	runs every code and file tool through
 relationship	HARNESS	}o--||	MCP_GATEWAY	reaches tools through
 relationship	HARNESS	}o--||	MODEL_GATEWAY	reaches models through
 relationship	HARNESS_ADAPTER	||--||	STATE_HOOK	installs
@@ -82,8 +84,8 @@ relationship	STATE_HOOK	}o--||	DISPATCHER	reports to
 relationship	STATE_HOOK	||--o{	INVOCATION	reports state of
 relationship	MODEL	}o--o{	HARNESS	runs through
 relationship	SANDBOX	}o--||	SANDBOX_RUNTIME	is of kind
-relationship	SANDBOX	}o--||	COMPUTE_SURFACE	placed on
-relationship	SANDBOX	||--||	SANDBOX_ENDPOINT	answers through
+relationship	SANDBOX	}o--o|	COMPUTE_SURFACE	placed on
+relationship	SANDBOX	||--o|	SANDBOX_ENDPOINT	answers through if interactive
 relationship	SANDBOX	||--||	WORKSPACE	holds
 relationship	SANDBOX	||--||	IDENTITY	acts as its own
 relationship	SANDBOX	}o--||	ACCESS_BROKER	sends upstream requests through

@@ -46,7 +46,7 @@ erDiagram
     HARNESS }o--|| HARNESS_HOST : "runs on"
     HARNESS ||--|| HARNESS_ADAPTER : "configured by"
     HARNESS }o--|| CAPABILITIES_LAYER : "acts as its session's identity"
-    HARNESS ||--|| SANDBOX_LAYER : "runs every code and file tool through sandbox endpoint"
+    HARNESS ||--o{ SANDBOX_LAYER : "runs every code and file tool through sandbox endpoint"
     HARNESS }o--|| CAPABILITIES_LAYER : "reaches tools through mcp gateway"
     HARNESS }o--|| CAPABILITIES_LAYER : "reaches models through model gateway"
     HARNESS_ADAPTER ||--|| STATE_HOOK : "installs"

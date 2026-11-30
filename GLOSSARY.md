@@ -34,7 +34,7 @@ A set of projects whose confidential information and grants are kept apart from 
 
 **Compute surface**
 
-A source of metal for sandboxes and hosted harnesses: local machines, AWS, GCP. Each compute surface supports one or more sandbox runtimes.
+A source of compute for sandboxes and hosted harnesses: a single host, a cluster scheduler (such as Nomad or Kubernetes) that may also run other workloads, or an elastic cloud provider (such as Modal or Fly). Each compute surface supports one or more sandbox runtimes and advertises its tier (`owned` or `elastic`).
 
 **Credential**
 
@@ -70,7 +70,7 @@ A session whose harness runs on a harness host the plane provisions.
 
 **Identity**
 
-Who is asking: one session, one sandbox, or one service. Issued by the access broker, it proves who is asking and permits nothing by itself. A session and its sandbox each hold one identity at a time, and their last ones lose access within one minute of the session ending.
+Who is asking: one session, one sandbox, or one service. Issued by the access broker, it proves who is asking and permits nothing by itself. A session and each sandbox hold one identity at a time; a sandbox's identity loses access within one minute of that sandbox ending (or its session ending), and a session's last identity loses access within one minute of the session ending.
 
 **Inference provider**
 
@@ -118,12 +118,12 @@ Places sandboxes and hosted harnesses onto compute surfaces and cleans them up.
 
 **Sandbox**
 
-The session's hands: an isolated runtime holding the workspace, where every command the agent runs executes. Everything in it is hostile.
+An isolated runtime holding a workspace, where untrusted commands execute. Everything in it is hostile. Belongs to a project and optionally a session; may be interactive (a session's hands, kept alive behind a sandbox endpoint) or one-shot (runs a bounded command to completion and cleans up).
 _Avoid_: worker, container, VM
 
 **Sandbox endpoint**
 
-The one interface into a sandbox: run a command, read a file, write a file. Only its session's identity can call it.
+The one interface into an interactive sandbox: run a command, read a file, write a file. Only its session's identity can call it.
 
 **Sandbox grant**
 
