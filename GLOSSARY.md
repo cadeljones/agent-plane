@@ -86,7 +86,7 @@ One user message or other non-agent turn within a session, ending when the harne
 
 **Launch**
 
-A template, any per-session overrides, and a prompt. One launch starts one session.
+A project, a template, any per-session overrides, and a prompt. One launch starts one session.
 
 **MCP gateway**
 
@@ -110,7 +110,7 @@ A person who starts sessions through clients and decides access requests. One te
 
 **Project**
 
-Every session belongs to exactly one project, and every project to one compartment. Projects are managed by the dispatcher.
+A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories and confidentiality; projects are managed by the dispatcher.
 
 **Provisioner**
 
@@ -143,7 +143,7 @@ A per-harness hook that reports invocation state to the dispatcher.
 
 **Template**
 
-Project-specific config for starting a new session. The reusable form of a session.
+Reusable config for starting a new session. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
 
 **Template catalog**
 

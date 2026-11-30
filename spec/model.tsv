@@ -9,10 +9,10 @@ entity	CLIENT	client	string kind "terminal, message, GUI, harness, API"
 entity	OPERATOR	client
 entity	DISPATCHER	dispatcher
 entity	COMPARTMENT	dispatcher	string name
-entity	PROJECT	dispatcher	string name
+entity	PROJECT	dispatcher	string name string repositories string confidential "yes or no"
 entity	SESSION	dispatcher	string state string cost_usage string started_by string harness_placement "hosted or client-run"
 entity	INVOCATION	dispatcher	string state "running, needs input, needs approval, finished, failed, cancelled" string result
-entity	TEMPLATE	dispatcher	string repositories string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no"
+entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no"
 entity	LAUNCH	dispatcher	string overrides string prompt
 entity	INTERCOM	dispatcher
 entity	TRANSCRIPT	dispatcher
@@ -46,8 +46,9 @@ relationship	OPERATOR	}o--o{	ACCESS_REQUEST	decides
 relationship	COMPARTMENT	||--|{	PROJECT	groups
 relationship	PROJECT	||--o{	SESSION	contains
 relationship	PROJECT	||--o{	SANDBOX	contains
-relationship	PROJECT	||--o{	TEMPLATE	has
+relationship	PROJECT	}o--o{	TEMPLATE	uses
 relationship	PROJECT	||--o|	INTERCOM	scopes
+relationship	LAUNCH	}o--||	PROJECT	targets
 relationship	LAUNCH	}o--||	TEMPLATE	built from
 relationship	LAUNCH	||--||	SESSION	starts
 relationship	SESSION	||--o{	INVOCATION	contains
