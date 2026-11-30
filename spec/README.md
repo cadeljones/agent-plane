@@ -89,6 +89,7 @@ flowchart LR
     OPERATOR -- "N:N decides" --- ACCESS_REQUEST
     COMPARTMENT -- "1:1..N groups" --- PROJECT
     PROJECT -- "1:N contains" --- SESSION
+    PROJECT -- "1:N contains" --- SANDBOX
     PROJECT -- "1:N has" --- TEMPLATE
     PROJECT -- "1:0..1 scopes" --- INTERCOM
     LAUNCH -- "N:1 built from" --- TEMPLATE
@@ -98,13 +99,14 @@ flowchart LR
     SESSION -- "N:0..1 talks over its project's" --- INTERCOM
     SESSION -- "1:N acts as, one at a time" --- IDENTITY
     SESSION -- "1:0..1 is run by" --- HARNESS
-    SESSION -- "1:0..1 runs code in" --- SANDBOX
+    SESSION -- "0..1:N runs code in" --- SANDBOX
     INVOCATION -- "0..1:N waits in needs approval on" --- ACCESS_REQUEST
     ACCESS_REQUEST -- "0..1:0..1 becomes when approved" --- GRANT
     DISPATCHER -- "1:N records state of" --- SESSION
+    DISPATCHER -- "1:N records state of" --- SANDBOX
     DISPATCHER -- "1:N records state of" --- INVOCATION
     DISPATCHER -- "1:N opens / closes with template grants" --- IDENTITY
-    DISPATCHER -- "1:1 hands launches to" --- PROVISIONER
+    DISPATCHER -- "1:1 hands launches and sandbox requests to" --- PROVISIONER
     TEMPLATE -- "N:1 uses" --- HARNESS
     TEMPLATE -- "N:1 requires" --- SANDBOX_RUNTIME
     TEMPLATE -- "N:1 chooses" --- MODEL
@@ -118,7 +120,7 @@ flowchart LR
     HARNESS -- "N:1 runs on" --- HARNESS_HOST
     HARNESS -- "1:1 configured by" --- HARNESS_ADAPTER
     HARNESS -- "N:1 acts as its session's" --- IDENTITY
-    HARNESS -- "1:1 runs every code and file tool through" --- SANDBOX_ENDPOINT
+    HARNESS -- "1:N runs every code and file tool through" --- SANDBOX_ENDPOINT
     HARNESS -- "N:1 reaches tools through" --- MCP_GATEWAY
     HARNESS -- "N:1 reaches models through" --- MODEL_GATEWAY
     HARNESS_ADAPTER -- "1:1 installs" --- STATE_HOOK
@@ -126,8 +128,8 @@ flowchart LR
     STATE_HOOK -- "1:N reports state of" --- INVOCATION
     MODEL -- "N:N runs through" --- HARNESS
     SANDBOX -- "N:1 is of kind" --- SANDBOX_RUNTIME
-    SANDBOX -- "N:1 placed on" --- COMPUTE_SURFACE
-    SANDBOX -- "1:1 answers through" --- SANDBOX_ENDPOINT
+    SANDBOX -- "N:0..1 placed on" --- COMPUTE_SURFACE
+    SANDBOX -- "1:0..1 answers through if interactive" --- SANDBOX_ENDPOINT
     SANDBOX -- "1:1 holds" --- WORKSPACE
     SANDBOX -- "1:1 acts as its own" --- IDENTITY
     SANDBOX -- "N:1 sends upstream requests through" --- ACCESS_BROKER
