@@ -6,8 +6,8 @@ It owns:
 
 - The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session.
 - The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, end. A harness client starts a client-run session through the same API and gets back the session's identity and sandbox endpoint instead of an attach handle. A client may also start, list, inspect, and cancel standalone one-shot sandboxes in a project without starting a session or harness.
-- The project list. Has associated sessions, sandboxes, and templates. Each project belongs to one compartment.
-- The template catalog (a stand-alone Git repository). Templates are validated by a set of plane-wide rules (e.g. a template's model must be served by its model route's inference provider).
+- The project list. Each project belongs to one compartment, carries its own repositories and confidentiality, and tracks its associated sessions and sandboxes.
+- The template catalog (a stand-alone Git repository). A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments. Templates are validated by a set of plane-wide rules (e.g. a template's model must be served by its model route's inference provider, and a confidential project may launch only with a confidential-safe model route).
 - Notifications out: finished, needs input, needs approval, failed—for invocations and for one-shot sandboxes. Goes to clients that support them, or to the session that requested a sandbox.
 - The state of its sessions' access requests, as the access broker reports them. An invocation waiting on one is in needs approval.
 - Tunnels and adapts clients to send and receive results of invocations to their harnesses.
@@ -32,8 +32,9 @@ erDiagram
     COMPARTMENT ||--|{ PROJECT : "groups"
     PROJECT ||--o{ SESSION : "contains"
     PROJECT ||--o{ SANDBOX_LAYER : "contains sandbox"
-    PROJECT ||--o{ TEMPLATE : "has"
+    PROJECT }o--o{ TEMPLATE : "uses"
     PROJECT ||--o| INTERCOM : "scopes"
+    LAUNCH }o--|| PROJECT : "targets"
     LAUNCH }o--|| TEMPLATE : "built from"
     LAUNCH ||--|| SESSION : "starts"
     SESSION ||--o{ INVOCATION : "contains"
@@ -58,10 +59,10 @@ erDiagram
     HARNESS_LAYER ||--o{ INVOCATION : "state hook reports state of"
     CAPABILITIES_LAYER ||--|| DISPATCHER : "mcp gateway exposes as MCP tool"
     COMPARTMENT { string name }
-    PROJECT { string name }
+    PROJECT { string name string repositories string confidential "yes or no" }
     SESSION { string state string cost_usage string started_by string harness_placement "hosted or client-run" }
     INVOCATION { string state "running, needs input, needs approval, finished, failed, cancelled" string result }
-    TEMPLATE { string repositories string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no" }
+    TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no" }
     LAUNCH { string overrides string prompt }
     classDef own fill:#dbeafe
     class DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,LAUNCH,INTERCOM,TRANSCRIPT own

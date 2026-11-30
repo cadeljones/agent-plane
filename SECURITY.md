@@ -12,7 +12,7 @@ The threat model for agent-plane as the [spec](spec/README.md) describes it. It 
 ## Terms
 
 - **Compartment:** a set of projects whose confidential information and grants are kept apart from every other compartment. A business might give each customer a compartment; a team might give each service one, so that compromising one service's sessions does not expose another's code.
-- **Confidential information:** source code, data and transcripts that belong to one compartment, and anything a template marks confidential.
+- **Confidential information:** source code, data and transcripts that belong to one compartment, and anything a project or template marks confidential.
 
 ## Assets
 
@@ -88,7 +88,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Confidential information
 
 17. A session's inference grants reach a model only through the model gateway, under a grant that names the inference provider.
-18. A template that marks its sessions confidential can grant only inference providers an operator allows to see confidential information. An inference provider sees everything its sessions send it.
+18. A project or template that marks its sessions confidential can grant only inference providers an operator allows to see confidential information. An inference provider sees everything its sessions send it.
 19. Storage that holds confidential information is encrypted at rest, and transcripts are copied only to such storage.
 20. agent-plane's own channels between sessions, the intercom and follow-up sessions, stay within one compartment.
 

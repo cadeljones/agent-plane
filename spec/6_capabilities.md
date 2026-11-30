@@ -43,7 +43,7 @@ A grant is brokered: the credential stays with the access broker. A grant may in
 
 At launch, the dispatcher attaches the grants named in the session's template to the session's identity, and the sandbox grants to the sandbox's identity. The broker cannot read templates, so it trusts the dispatcher within a ceiling an operator gives it in the broker: brokered grants and disclosed dynamic secrets, and never a static credential, a service's grants, broker administration, or an action that must never happen without a person.
 
-The ceiling is divided by compartment. The dispatcher opens each session's identities in its project's compartment, and the broker attaches only grants from that compartment. When a template marks its sessions confidential, the dispatcher opens their identities as confidential, and the broker attaches inference grants only for inference providers an operator allows to see confidential information.
+The ceiling is divided by compartment. The dispatcher opens each session's identities in its project's compartment, and the broker attaches only grants from that compartment (scoped to the launch's project and repositories when a template is reusable). When a project or template marks its sessions confidential, the dispatcher opens their identities as confidential, and the broker attaches inference grants only for inference providers an operator allows to see confidential information.
 
 A compromised dispatcher can use access through its sessions, which it could do anyway by steering them, but it cannot take a credential or create access beyond its ceiling. The ceiling covers every project, because the dispatcher already steers sessions in every project.
 

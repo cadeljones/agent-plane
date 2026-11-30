@@ -90,8 +90,9 @@ flowchart LR
     COMPARTMENT -- "1:1..N groups" --- PROJECT
     PROJECT -- "1:N contains" --- SESSION
     PROJECT -- "1:N contains" --- SANDBOX
-    PROJECT -- "1:N has" --- TEMPLATE
+    PROJECT -- "N:N uses" --- TEMPLATE
     PROJECT -- "1:0..1 scopes" --- INTERCOM
+    LAUNCH -- "N:1 targets" --- PROJECT
     LAUNCH -- "N:1 built from" --- TEMPLATE
     LAUNCH -- "1:1 starts" --- SESSION
     SESSION -- "1:N contains" --- INVOCATION
