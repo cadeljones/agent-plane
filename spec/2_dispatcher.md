@@ -5,8 +5,8 @@ The dispatcher is the one network entry point and the one source of truth about 
 It owns:
 
 - The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session.
-- The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, end. A harness client starts a client-run session through the same API and gets back the session's identity and sandbox endpoint instead of an attach handle. A client may also start, list, inspect, and cancel standalone one-shot sandboxes in a project without starting a session or harness.
-- The project list. Each project belongs to one compartment, carries its own repositories and confidentiality, and tracks its associated sessions and sandboxes.
+- The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, end. A harness client starts a client-run session through the same API and gets back the session's identity and sandbox endpoint instead of an attach handle. A client may also start, list, inspect, and cancel standalone one-shot sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project.
+- The project list. Each project belongs to one compartment, carries its own repositories, confidentiality, setup and resume scripts, and the template its snapshots are built with, and tracks its associated sessions and sandboxes.
 - The template catalog (a stand-alone Git repository). A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments. Templates are validated by a set of plane-wide rules (e.g. a template's model must be served by its model route's inference provider, and a confidential project may launch only with a confidential-safe model route).
 - Notifications out: finished, needs input, needs approval, failed—for invocations and for one-shot sandboxes. Goes to clients that support them, or to the session that requested a sandbox.
 - The state of its sessions' access requests, as the access broker reports them. An invocation waiting on one is in needs approval.
@@ -55,11 +55,12 @@ erDiagram
     TEMPLATE }o--|| CAPABILITIES_LAYER : "reaches model via model route"
     TEMPLATE }o--o{ CAPABILITIES_LAYER : "references toolkit"
     PROVISIONER_LAYER ||--o{ TRANSCRIPT : "provisioner preserves"
+    PROVISIONER_LAYER }o--|| PROJECT : "snapshot built for"
     HARNESS_LAYER }o--|| DISPATCHER : "state hook reports to"
     HARNESS_LAYER ||--o{ INVOCATION : "state hook reports state of"
     CAPABILITIES_LAYER ||--|| DISPATCHER : "mcp gateway exposes as MCP tool"
     COMPARTMENT { string name }
-    PROJECT { string name string repositories string confidential "yes or no" }
+    PROJECT { string name string repositories string confidential "yes or no" string scripts "setup and resume, optional" string snapshot_template }
     SESSION { string state string cost_usage string started_by string harness_placement "hosted or client-run" }
     INVOCATION { string state "running, needs input, needs approval, finished, failed, cancelled" string result }
     TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no" }

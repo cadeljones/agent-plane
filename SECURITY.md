@@ -94,7 +94,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Isolation
 
-21. A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials.
+21. A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials. A snapshot is saved only after its build sandbox's identity is closed, starts sandboxes only in its own project, and is as hostile as the code that built it.
 22. Untrusted code runs only in sandboxes. The plane's harness hosts, the access broker and the host that runs it never run a repository's code, a command the agent chooses, or an unvetted dependency. A harness treats everything the sandbox returns as data.
 
 ### Network

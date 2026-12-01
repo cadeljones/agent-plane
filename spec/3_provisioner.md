@@ -4,7 +4,7 @@ The provisioner owns where sessions and sandboxes run. For each launch from the 
 
 1. chooses a compute surface for the sandbox
 2. sets up a sandbox of the template's sandbox runtime there, with the sandbox's identity
-3. prepares the workspace based on the template, checking out the repositories through the sandbox's git grant
+3. prepares the workspace from the project's newest snapshot for that sandbox runtime, checking out the requested refs through the sandbox's git grant, running the project's setup script again if any checked-out commit differs from the snapshot's, then running its resume script
 4. opens the sandbox endpoint
 5. and, for a hosted session, places the harness on a harness host and starts it through the harness adapter, with the session's identity and the sandbox endpoint.
 
@@ -13,6 +13,17 @@ For a client-run session it stops after step 4, and the dispatcher returns the s
 For an additional or standalone one-shot sandbox request, it runs steps 1 through 3, executes the requested bounded command to completion, reports the sandbox's state (`queued`, `running`, `finished`, `failed`, `cancelled`) and output to the dispatcher, and cleans up the sandbox when it exits.
 
 It stops sandboxes and hosted harnesses and releases their resources. Pause and resume are available where the runtime supports them. Before cleanup it preserves the transcript of a hosted harness in durable storage. For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host.
+
+## Snapshots
+
+A snapshot is the saved disk of a sandbox after a project's setup script ran on the default branches of its repositories. It saves the cost of setup for every sandbox that starts from it. A project names two optional scripts, by default `.agents/setup` and `.agents/resume` in its primary repository, or overrides them in its project configuration:
+
+- **Setup** does finite, repeatable work for a fresh workspace: installing dependencies, building, migrating, seeding. It must be safe to run again on a workspace it already prepared.
+- **Resume** does what a disk cannot keep, every time a sandbox starts from a snapshot or wakes: starting databases and dev servers, and anything that needs the sandbox's own identity.
+
+The provisioner builds a snapshot as a standalone one-shot sandbox in the project, launched with the template the project names for snapshot builds. The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity. Only then does the provisioner save its disk. A build that fails leaves the newest snapshot in place. Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule.
+
+A snapshot belongs to one project and starts sandboxes only in that project. A sandbox keeps the snapshot it started from until it ends; a newer snapshot never changes a running sandbox. The provisioner deletes a snapshot only when it is not the newest for its project and runtime and no sandbox started from it is running.
 
 It does not know why a session or sandbox exists, and it leaves harness configuration to the harness adapter. Only the dispatcher calls it.
 
@@ -38,12 +49,17 @@ erDiagram
     PROVISIONER ||--o{ SANDBOX_LAYER : "places sandbox"
     PROVISIONER ||--o{ HARNESS_LAYER : "places hosted harnesses on harness host"
     PROVISIONER ||--|{ COMPUTE_SURFACE : "manages"
+    PROVISIONER ||--o{ SNAPSHOT : "builds"
+    SNAPSHOT }o--|| DISPATCHER_LAYER : "built for project"
+    SNAPSHOT }o--|| SANDBOX_LAYER : "built on sandbox runtime"
     HARNESS_LAYER }o--o| COMPUTE_SURFACE : "harness host runs on if hosted"
     SANDBOX_LAYER }o--o| COMPUTE_SURFACE : "sandbox placed on"
+    SANDBOX_LAYER }o--o| SNAPSHOT : "sandbox starts from"
     SANDBOX_LAYER }o--|{ COMPUTE_SURFACE : "sandbox runtime supported by"
     COMPUTE_SURFACE { string tier "owned or elastic" }
+    SNAPSHOT { string built_from "default-branch commits, setup script, base" }
     classDef own fill:#ffedd5
-    class PROVISIONER,COMPUTE_SURFACE own
+    class PROVISIONER,COMPUTE_SURFACE,SNAPSHOT own
     classDef dispatcherLayer fill:#dbeafe,stroke:#333,stroke-width:3px
     class DISPATCHER_LAYER dispatcherLayer
     classDef sandboxLayer fill:#dcfce7,stroke:#333,stroke-width:3px
