@@ -61,7 +61,7 @@ Every approval is an access request. A session's identity files one directly wit
 - Approving never changes the template. Adding a grant to a template is a separate, reviewed change to the template catalog.
 - The broker tells the dispatcher about each request and its outcome. The dispatcher's notification points the person to the broker's operator interface and approves nothing.
 
-An action that must never happen without a person, such as merging, deploying, or deleting, stays outside the dispatcher's ceiling, so a session reaches it only through an access request.
+An action that must never happen without a person, such as merging, deploying, or deleting, stays outside the dispatcher's ceiling, so a session reaches it only through an access request. A stand-in grant's credential must itself be unable to take such an action, since the broker does not check actions on a stand-in's traffic.
 
 ## MCP gateway
 

@@ -77,7 +77,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Approvals
 
-10. Most access is granted by the dispatcher at launch, narrowly, within its ceiling, with no person involved. An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights. A session reaches one only through an access request an operator approves.
+10. Most access is granted by the dispatcher at launch, narrowly, within its ceiling, with no person involved. An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights. A session reaches one only through an access request an operator approves. The access broker does not check actions on a stand-in's traffic, so the credential behind a stand-in must itself be unable to take any of these actions, which the operator enforces at the upstream service, such as with branch protection.
 11. An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request. Tapping a notification approves nothing.
 12. The approval shows what the action does: the session, the project, the compartment, the capability and the exact action with its arguments. It never shows the agent's explanation as fact.
 13. An approval grants that one action, or a short-lived grant within the session's compartment, and nothing else. It cannot be replayed for another request.
