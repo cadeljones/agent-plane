@@ -110,7 +110,7 @@ A person who starts sessions through clients and decides access requests. One te
 
 **Project**
 
-A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories and confidentiality; projects are managed by the dispatcher.
+A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, confidentiality, setup and resume scripts, and the template its snapshots are built with; projects are managed by the dispatcher.
 
 **Provisioner**
 
@@ -136,6 +136,11 @@ A kind of OS environment for sandboxes: the host directly, a VM, or a microVM, w
 **Session**
 
 One harness conversation with a transcript. It outlives any sandbox and any client connection, and a hosted session outlives its harness. Belongs to a project, lasts through many invocations, and ends only when ended explicitly or left idle too long.
+
+**Snapshot**
+
+The saved disk of a sandbox after a project's setup script ran on the default branches of its repositories. New sandboxes in that project start from its newest snapshot. Saved only after its build sandbox's identity is closed, so nothing on its disk still grants access.
+_Avoid_: image, base image, golden image
 
 **Stand-in**
 

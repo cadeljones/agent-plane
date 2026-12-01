@@ -9,6 +9,8 @@ Every sandbox belongs to a project, and optionally to a session. A sandbox runs 
 
 A session may use more than one sandbox—for example, a small interactive sandbox for editing plus one-shot sandboxes for heavy builds or parallel tests. An API client may also start a standalone one-shot sandbox directly in a project without a session.
 
+Every sandbox in a project starts from that project's newest [snapshot](3_provisioner.md#snapshots) for its sandbox runtime, so dependencies and builds are already in its workspace.
+
 Workspace handoff between sandboxes happens only via Git: an additional sandbox checks out a repository ref through its git sandbox grant rather than mounting or copying another sandbox's filesystem.
 
 The sandbox runtime determines its OS access and isolation level. Every runtime keeps a sandbox out of other sandboxes' filesystems and processes (including other sandboxes belonging to the same session), out of every harness host, and out of the compute surface's own files and credentials. A template can turn off a sandbox's network access.
@@ -42,9 +44,11 @@ erDiagram
     DISPATCHER_LAYER ||--o{ SANDBOX : "dispatcher records state of"
     DISPATCHER_LAYER }o--|| SANDBOX_RUNTIME : "template requires"
     PROVISIONER_LAYER ||--o{ SANDBOX : "provisioner places"
+    PROVISIONER_LAYER }o--|| SANDBOX_RUNTIME : "snapshot built on"
     HARNESS_LAYER ||--o{ SANDBOX_ENDPOINT : "harness runs every code and file tool through"
     SANDBOX }o--|| SANDBOX_RUNTIME : "is of kind"
     SANDBOX }o--o| PROVISIONER_LAYER : "placed on compute surface"
+    SANDBOX }o--o| PROVISIONER_LAYER : "starts from snapshot"
     SANDBOX ||--o| SANDBOX_ENDPOINT : "answers through if interactive"
     SANDBOX ||--|| WORKSPACE : "holds"
     SANDBOX ||--|| CAPABILITIES_LAYER : "acts as its own identity"
