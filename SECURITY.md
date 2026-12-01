@@ -100,7 +100,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Network
 
 23. Every service that controls agent-plane, including the dispatcher, the gateways, the access broker and the provisioner, is reachable only from clients, through their sign-in, and the components that need it, and each requires authentication.
-24. A sandbox may reach the public internet and its local network directly, without the access broker, but carries no credential when it does, other than a dynamic secret its sandbox grants disclose. A stand-in carries nothing outside the access broker. A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints.
+24. A sandbox may reach the public internet and its local network directly, without the access broker, but carries no credential when it does, other than a dynamic secret its sandbox grants disclose. A stand-in carries nothing outside the access broker. A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints. A client reaches a hosted harness only through the dispatcher's tunnel, and only the pane of a session its operator may attach to.
 
 ### Audit and recovery
 

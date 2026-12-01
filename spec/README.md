@@ -8,7 +8,7 @@ A session has a head and hands. The head is the harness, the agent loop that sen
 - The sandbox runs every command, read and edit the agent asks for, and everything in it is hostile.
 - Credentials stay in the access broker, outside both.
 
-The ideal hosted session is an operator who SSHes into a harness host and attaches to a running Pi in a Herdr pane. The ideal client-run session is Claude Code on a laptop, with every shell, read and edit running in a sandbox the plane provisions for it.
+The ideal hosted session is an operator who names a repository, then attaches through the dispatcher to a running Pi in a Herdr pane. The ideal client-run session is Claude Code on a laptop, with every shell, read and edit running in a sandbox the plane provisions for it.
 
 agent-plane runs:
 
@@ -48,6 +48,7 @@ flowchart LR
         SESSION
         INVOCATION
         TEMPLATE
+        PROJECT_RULE
         LAUNCH
         INTERCOM
         TRANSCRIPT
@@ -93,6 +94,8 @@ flowchart LR
     PROJECT -- "1:N contains" --- SANDBOX
     PROJECT -- "N:N uses" --- TEMPLATE
     PROJECT -- "1:0..1 scopes" --- INTERCOM
+    PROJECT_RULE -- "N:1 maps repositories to" --- COMPARTMENT
+    PROJECT_RULE -- "0..1:N creates" --- PROJECT
     LAUNCH -- "N:1 targets" --- PROJECT
     LAUNCH -- "N:1 built from" --- TEMPLATE
     LAUNCH -- "1:1 starts" --- SESSION
@@ -163,6 +166,6 @@ flowchart LR
     style sandbox fill:#dcfce7,stroke:#888
     style capabilities fill:#fef3c7,stroke:#888
     classDef entity fill:#fff,stroke:#666
-    class CLIENT,OPERATOR,DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,LAUNCH,INTERCOM,TRANSCRIPT,PROVISIONER,COMPUTE_SURFACE,SNAPSHOT,HARNESS_HOST,HARNESS,HARNESS_ADAPTER,STATE_HOOK,SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL entity
+    class CLIENT,OPERATOR,DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,PROJECT_RULE,LAUNCH,INTERCOM,TRANSCRIPT,PROVISIONER,COMPUTE_SURFACE,SNAPSHOT,HARNESS_HOST,HARNESS,HARNESS_ADAPTER,STATE_HOOK,SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL entity
 ```
 <!-- /diagram -->

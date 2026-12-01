@@ -10,7 +10,7 @@ An identity's request for a grant it does not hold, including a single use of on
 
 **Attach handle**
 
-What the dispatcher gives a terminal client to connect to a hosted harness: an SSH target and a pane name.
+What the dispatcher gives a terminal client to attach to one hosted harness's pane through the dispatcher's tunnel. It reaches that pane and nothing else on the harness host.
 
 **Capability**
 
@@ -86,7 +86,7 @@ One user message or other non-agent turn within a session, ending when the harne
 
 **Launch**
 
-A project, a template, any per-session overrides, and a prompt. One launch starts one session.
+A project, a template, any per-session overrides, and a prompt. One launch starts one session. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
 
 **MCP gateway**
 
@@ -110,7 +110,11 @@ A person who starts sessions through clients and decides access requests. One te
 
 **Project**
 
-A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, confidentiality, setup and resume scripts, and the template its snapshots are built with; projects are managed by the dispatcher.
+A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, confidentiality, default template, setup and resume scripts, and the template its snapshots are built with; projects are managed by the dispatcher. A project is declared in the template catalog or created from a project rule.
+
+**Project rule**
+
+A mapping from repositories, by owner and optionally by visibility, to a compartment, a confidentiality and a default template. The dispatcher creates a project from the first rule that matches a launch's repository, and refuses a repository that no rule matches.
 
 **Provisioner**
 
