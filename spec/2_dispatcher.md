@@ -6,7 +6,7 @@ It owns:
 
 - The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session.
 - The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, end. A harness client starts a client-run session through the same API and gets back the session's identity and sandbox endpoint instead of an attach handle. A client may also start, list, inspect, and cancel standalone one-shot sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project.
-- The project list. Each project belongs to one compartment, carries its own repositories, confidentiality, setup and resume scripts, and the template its snapshots are built with, and tracks its associated sessions and sandboxes.
+- The project list. Each project belongs to one compartment, carries its own repositories, confidentiality, default template, setup and resume scripts, and the template its snapshots are built with, and tracks its associated sessions and sandboxes. A project is declared in the template catalog or created from a [project rule](#launching-by-repository).
 - The template catalog (a stand-alone Git repository). A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments. Templates are validated by a set of plane-wide rules (e.g. a template's model must be served by its model route's inference provider, and a confidential project may launch only with a confidential-safe model route).
 - Notifications out: finished, needs input, needs approval, failed—for invocations and for one-shot sandboxes. Goes to clients that support them, or to the session that requested a sandbox.
 - The state of its sessions' access requests, as the access broker reports them. An invocation waiting on one is in needs approval.
@@ -14,7 +14,16 @@ It owns:
 - Session and sandbox identities. The dispatcher is the only component that knows which session or sandbox is about to start, so at launch it asks the access broker to open the session's identity with its template's grants, and the sandbox's identity with its template's sandbox grants, both within [the dispatcher's ceiling](6_capabilities.md#who-grants). For an additional or standalone sandbox, it opens a separate sandbox identity with the template's sandbox grants (or a narrower subset). It closes each sandbox's identity when that sandbox ends or fails to start, and closes the session's identity and all of its sandboxes' identities when the session ends or its launch fails. When a harness or sandbox is replaced, it closes that one's identity and opens a new one only after the access broker confirms the old one is closed.
 - Intercom state and discovery, similar to `pi-intercom`.
 
-It hands each launch and standalone sandbox request, with its identities and model route, to the provisioner. When a terminal client asks to attach, it returns an attach handle and tunnels the connection.
+It hands each launch and standalone sandbox request, with its identities and model route, to the provisioner. When a terminal client asks to attach, it returns an attach handle and tunnels the connection to that one pane. No client reaches a harness host any other way.
+
+## Launching by repository
+
+A client starts a session with as little as a repository and a prompt. The dispatcher resolves the rest:
+
+1. **Project.** A declared project that holds the repository. Otherwise, the first project rule in the template catalog that matches the repository's owner and, if the rule names one, its visibility. The dispatcher creates a project from that rule, in the rule's compartment, with the rule's confidentiality and default template, and keeps it in the project list. A repository that matches no rule is refused, so a repository never reaches a compartment that an operator did not choose for it.
+2. **Template.** The launch's template if it names one, otherwise the project's default template. The usual rules still apply: the template must be allowed in the project's compartment and confidentiality.
+
+A project is declared only when a rule's defaults are not enough, such as for several repositories, its own scripts, or a pinned template.
 
 A session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), so it can schedule a follow-up session or request an additional sandbox (such as a larger or specialized one-shot sandbox for tests or builds). A follow-up session gets its own template's grants and new identities, in the scheduling session's compartment, and records the same operator as who started it. It inherits no grants from the session that scheduled it and cannot override its template's grants. The same holds for anything a session asks of another over the intercom. An additional sandbox is bounded by the requesting session's template (runtime policy, resource limits, and concurrency), gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, checks out its code via Git, and notifies the session when it finishes or fails.
 
@@ -34,6 +43,8 @@ erDiagram
     PROJECT ||--o{ SANDBOX_LAYER : "contains sandbox"
     PROJECT }o--o{ TEMPLATE : "uses"
     PROJECT ||--o| INTERCOM : "scopes"
+    PROJECT_RULE }o--|| COMPARTMENT : "maps repositories to"
+    PROJECT_RULE |o--o{ PROJECT : "creates"
     LAUNCH }o--|| PROJECT : "targets"
     LAUNCH }o--|| TEMPLATE : "built from"
     LAUNCH ||--|| SESSION : "starts"
@@ -60,13 +71,14 @@ erDiagram
     HARNESS_LAYER ||--o{ INVOCATION : "state hook reports state of"
     CAPABILITIES_LAYER ||--|| DISPATCHER : "mcp gateway exposes as MCP tool"
     COMPARTMENT { string name }
-    PROJECT { string name string repositories string confidential "yes or no" string scripts "setup and resume, optional" string snapshot_template }
+    PROJECT { string name string repositories string confidential "yes or no" string default_template string scripts "setup and resume, optional" string snapshot_template }
     SESSION { string state string cost_usage string started_by string harness_placement "hosted or client-run" }
     INVOCATION { string state "running, needs input, needs approval, finished, failed, cancelled" string result }
     TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no" }
+    PROJECT_RULE { string owner string visibility "optional" string default_template string confidential "yes or no" }
     LAUNCH { string overrides string prompt }
     classDef own fill:#dbeafe
-    class DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,LAUNCH,INTERCOM,TRANSCRIPT own
+    class DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,PROJECT_RULE,LAUNCH,INTERCOM,TRANSCRIPT own
     classDef clientLayer fill:#fde2e4,stroke:#333,stroke-width:3px
     class CLIENT_LAYER clientLayer
     classDef sandboxLayer fill:#dcfce7,stroke:#333,stroke-width:3px
