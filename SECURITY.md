@@ -63,7 +63,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Credentials
 
 1. Credentials live only in the access broker, apart from the dynamic secrets in promise 3. None is stored in a template, the template catalog, a repository, a sandbox, a harness host, a harness's context, a gateway, the dispatcher or the provisioner.
-2. A harness's only secret is its session's identity. A sandbox's only secrets are its own identity and any dynamic secrets its sandbox grants disclose. An identity permits nothing beyond its grants.
+2. A harness's only secret is its session's identity. A sandbox's only secrets are its own identity and any dynamic secrets its sandbox grants disclose. A stand-in is not a credential: it is bound to the sandbox's identity, works only through the access broker, and ends with that identity. An identity permits nothing beyond its grants.
 3. A brokered credential is injected into the upstream request and never returned to the caller. Only an operator, working directly in the access broker, discloses a static credential; a session or sandbox may receive only a dynamic secret its grant names, which ends with the grant. A dynamic secret is an escape hatch for services the broker cannot inject into: the sandbox uses it directly, without the access broker.
 
 ### Grants and sessions
@@ -77,7 +77,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Approvals
 
-10. Most access is granted by the dispatcher at launch, narrowly, within its ceiling, with no person involved. An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights. A session reaches one only through an access request an operator approves.
+10. Most access is granted by the dispatcher at launch, narrowly, within its ceiling, with no person involved. An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights. A session reaches one only through an access request an operator approves. The ceiling does not reach a stand-in's traffic, which the access broker does not check: the operator's choice of credential is its only limit. An operator who wants a narrower limit chooses a narrower credential or offers the service through an MCP server instead.
 11. An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request. Tapping a notification approves nothing.
 12. The approval shows what the action does: the session, the project, the compartment, the capability and the exact action with its arguments. It never shows the agent's explanation as fact.
 13. An approval grants that one action, or a short-lived grant within the session's compartment, and nothing else. It cannot be replayed for another request.
@@ -100,7 +100,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Network
 
 23. Every service that controls agent-plane, including the dispatcher, the gateways, the access broker and the provisioner, is reachable only from clients, through their sign-in, and the components that need it, and each requires authentication.
-24. A sandbox may reach the public internet and its local network directly, without the access broker, but carries no credential when it does, other than a dynamic secret its sandbox grants disclose. A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints.
+24. A sandbox may reach the public internet and its local network directly, without the access broker, but carries no credential when it does, other than a dynamic secret its sandbox grants disclose. A stand-in carries nothing outside the access broker. A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints.
 
 ### Audit and recovery
 

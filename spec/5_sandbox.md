@@ -22,6 +22,7 @@ For an interactive sandbox, the harness reaches it only through its sandbox endp
 Each sandbox has its own identity, apart from any session's. It holds only the grants the template marks as sandbox grants (or a narrower subset for an additional or standalone sandbox), for what must happen inside the sandbox:
 
 - the git remote, for the sandbox's repositories
+- upstream APIs that tools in the sandbox call themselves, such as the GitHub API for `gh`, through a stand-in
 - dynamic secrets that tools in the sandbox use directly, such as a database login for a test suite
 
 Every other grant belongs to a session's identity and is reached through the harness's tool calls. A sandbox identity files no access requests and reaches neither gateway.
