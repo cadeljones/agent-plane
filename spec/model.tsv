@@ -12,7 +12,7 @@ entity	COMPARTMENT	dispatcher	string name
 entity	PROJECT	dispatcher	string name string repositories string confidential "yes or no" string default_template string scripts "setup and resume, optional" string snapshot_template
 entity	SESSION	dispatcher	string state string cost_usage string started_by string harness_placement "hosted or client-run"
 entity	INVOCATION	dispatcher	string state "running, needs input, needs approval, finished, failed, cancelled" string result
-entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no"
+entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string confidential "yes or no"
 entity	PROJECT_RULE	dispatcher	string owner string visibility "optional" string default_template string confidential "yes or no"
 entity	LAUNCH	dispatcher	string overrides string prompt
 entity	INTERCOM	dispatcher
@@ -70,6 +70,7 @@ relationship	DISPATCHER	||--o{	IDENTITY	opens / closes {} with template grants
 relationship	DISPATCHER	||--||	PROVISIONER	hands launches and sandbox requests to
 relationship	TEMPLATE	}o--||	HARNESS	uses
 relationship	TEMPLATE	}o--||	SANDBOX_RUNTIME	requires
+relationship	TEMPLATE	}o--o{	COMPUTE_SURFACE	may require
 relationship	TEMPLATE	}o--||	MODEL	chooses
 relationship	TEMPLATE	}o--||	MODEL_ROUTE	reaches model via
 relationship	TEMPLATE	}o--o{	TOOLKIT	references

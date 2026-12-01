@@ -114,6 +114,7 @@ flowchart LR
     DISPATCHER -- "1:1 hands launches and sandbox requests to" --- PROVISIONER
     TEMPLATE -- "N:1 uses" --- HARNESS
     TEMPLATE -- "N:1 requires" --- SANDBOX_RUNTIME
+    TEMPLATE -- "N:N may require" --- COMPUTE_SURFACE
     TEMPLATE -- "N:1 chooses" --- MODEL
     TEMPLATE -- "N:1 reaches model via" --- MODEL_ROUTE
     TEMPLATE -- "N:N references" --- TOOLKIT

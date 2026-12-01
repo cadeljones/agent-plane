@@ -62,6 +62,7 @@ erDiagram
     DISPATCHER ||--|| PROVISIONER_LAYER : "hands launches and sandbox requests to provisioner"
     TEMPLATE }o--|| HARNESS_LAYER : "uses harness"
     TEMPLATE }o--|| SANDBOX_LAYER : "requires sandbox runtime"
+    TEMPLATE }o--o{ PROVISIONER_LAYER : "may require compute surface"
     TEMPLATE }o--|| CAPABILITIES_LAYER : "chooses model"
     TEMPLATE }o--|| CAPABILITIES_LAYER : "reaches model via model route"
     TEMPLATE }o--o{ CAPABILITIES_LAYER : "references toolkit"
@@ -74,7 +75,7 @@ erDiagram
     PROJECT { string name string repositories string confidential "yes or no" string default_template string scripts "setup and resume, optional" string snapshot_template }
     SESSION { string state string cost_usage string started_by string harness_placement "hosted or client-run" }
     INVOCATION { string state "running, needs input, needs approval, finished, failed, cancelled" string result }
-    TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string confidential "yes or no" }
+    TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string confidential "yes or no" }
     PROJECT_RULE { string owner string visibility "optional" string default_template string confidential "yes or no" }
     LAUNCH { string overrides string prompt }
     classDef own fill:#dbeafe
