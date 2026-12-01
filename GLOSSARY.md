@@ -139,7 +139,7 @@ One harness conversation with a transcript. It outlives any sandbox and any clie
 
 **Stand-in**
 
-A worthless value the access broker gives a sandbox in place of a brokered credential, in an environment variable its grant names, so ordinary tools such as `git` and `gh` work unchanged. The broker swaps it for the real credential on requests that pass through it, and refuses it everywhere else.
+A worthless value the access broker gives a sandbox in place of a brokered credential, in an environment variable its grant names, so ordinary tools such as `git` and `gh` work unchanged. The broker swaps it for the real credential on every request to that capability that passes through it; the credential's own scope is the limit.
 _Avoid_: fake token, placeholder token
 
 **State hook**
