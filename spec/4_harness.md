@@ -4,7 +4,7 @@ The harness is the session's head: the agent loop that sends the model its conte
 
 ## Where it runs
 
-- **Hosted:** the provisioner places the harness on a harness host the plane runs. A terminal client attaches to its named pane through the dispatcher's tunnel, and it outlives any client connection.
+- **Hosted:** the provisioner places the harness on a harness host the plane runs, on a compute surface the template allows and outside every sandbox's VM. A terminal client attaches to its named pane through the dispatcher's tunnel, and it outlives any client connection.
 - **Client-run:** a harness client runs the harness on the operator's machine. The plane provides the sandbox, the gateways and the session's identity, and the session lasts while that harness runs it.
 
 A harness host runs harnesses and nothing a session asks it to run. It holds no repository checkout, and no command the agent chooses runs on it.

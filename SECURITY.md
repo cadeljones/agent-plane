@@ -123,7 +123,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ## Accepted risks
 
 - **Sessions talking to each other.** agent-plane does not stop two sessions, even in different compartments, from passing information through any service or network path both can reach, such as a shared issue tracker, a public message board or the same MCP tool. Only a template that turns off the intercom, network access and the MCP gateway closes these paths.
-- **Sandbox runtime escape.** Code that escapes its sandbox runs on the compute surface. Promises 1, 14 and 24 still hold, because the compute surface holds no credentials and cannot change grants, but it may reach other sandboxes on the same surface. It reaches no harness, because no harness runs on a surface that runs sandboxes.
+- **Sandbox runtime escape.** Code that escapes its sandbox runs on the compute surface. Promises 1, 14 and 24 still hold, because the compute surface holds no credentials and cannot change grants, but it may reach other sandboxes and hosted harnesses on the same surface. A harness never shares a VM with a sandbox, so an escape must break out of the sandbox's VM to reach it.
 - **The dispatcher's ceiling.** A compromised dispatcher, or a compromised client, can steer any session and use everything within the dispatcher's ceiling across every compartment.
 - **An operator approving the wrong thing.** Promises 11 to 13 make each approval specific and deliberate; they cannot make it wise. A compromised device showing the request can show something other than what is signed.
 - **What upstream services see.** Inference providers retain what their terms allow, and services agent-plane calls see the requests it makes.

@@ -6,7 +6,7 @@ The provisioner owns where sessions and sandboxes run. For each launch from the 
 2. sets up a sandbox of the template's sandbox runtime there, with the sandbox's identity
 3. prepares the workspace from the project's newest snapshot for that sandbox runtime, checking out the requested refs through the sandbox's git grant, running the project's setup script again if any checked-out commit differs from the snapshot's, then running its resume script
 4. opens the sandbox endpoint
-5. and, for a hosted session, places the harness on a harness host and starts it through the harness adapter, with the session's identity and the sandbox endpoint.
+5. and, for a hosted session, places the harness on a harness host, on a compute surface the template allows, and starts it through the harness adapter, with the session's identity and the sandbox endpoint.
 
 For a client-run session it stops after step 4, and the dispatcher returns the sandbox endpoint to the harness client.
 
@@ -29,13 +29,15 @@ It does not know why a session or sandbox exists, and it leaves harness configur
 
 ## Compute surfaces and placement
 
-The provisioner manages several compute surfaces at once and implements the lifecycle operations for each supported sandbox runtime. A compute surface may be a single host, an external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider (such as Modal or Fly). Harness hosts are compute surfaces too, but they run only harnesses, never sandboxes.
+The provisioner manages several compute surfaces at once and implements the lifecycle operations for each supported sandbox runtime. A compute surface may be a single host, an external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider (such as Modal or Fly). A compute surface can run both sandboxes and hosted harnesses. A hosted harness never shares a VM with a sandbox: on a compute surface that runs both, every sandbox runs in its own VM or microVM, and the harness runs outside all of them.
 
 Each compute surface declares its static capabilities—supported sandbox runtimes, OS and architecture, features (such as GPUs or browsers), and tier (`owned` or `elastic`). The provisioner does not reimplement cluster scheduling or track global capacity across heterogeneous surfaces. Instead, placement is a per-request check:
 
-1. Filter compute surfaces by the request's hard requirements (sandbox runtime, resources, features, and compartment or confidentiality rules) and order them by the template's preference.
+1. Filter compute surfaces by the request's hard requirements (sandbox runtime, resources, features, and the compute surfaces the template requires, if it names any) and order them by the template's preference.
 2. Ask each candidate surface in order to place that specific request.
 3. If a surface has no capacity for that specific request, follow the template's overflow policy: try the next candidate surface (for example, spilling from an `owned` homelab cluster to an `elastic` cloud surface) or queue the request by priority until a qualifying surface can take it.
+
+A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them. To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows.
 
 <!-- diagram: provisioner -->
 ```mermaid
@@ -45,6 +47,7 @@ erDiagram
     SANDBOX_LAYER["Sandbox layer"]
     HARNESS_LAYER["Harness layer"]
     DISPATCHER_LAYER ||--|| PROVISIONER : "dispatcher hands launches and sandbox requests to"
+    DISPATCHER_LAYER }o--o{ COMPUTE_SURFACE : "template may require"
     PROVISIONER ||--o{ DISPATCHER_LAYER : "preserves transcript"
     PROVISIONER ||--o{ SANDBOX_LAYER : "places sandbox"
     PROVISIONER ||--o{ HARNESS_LAYER : "places hosted harnesses on harness host"
