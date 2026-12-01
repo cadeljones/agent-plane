@@ -127,7 +127,7 @@ The one interface into an interactive sandbox: run a command, read a file, write
 
 **Sandbox grant**
 
-A grant a template marks for the sandbox's identity rather than the session's: the git remote, or a dynamic secret that tools in the sandbox use directly.
+A grant a template marks for the sandbox's identity rather than the session's: the git remote, an upstream API that tools in the sandbox call themselves through a stand-in, or a dynamic secret that tools in the sandbox use directly.
 
 **Sandbox runtime**
 
@@ -136,6 +136,11 @@ A kind of OS environment for sandboxes: the host directly, a VM, or a microVM, w
 **Session**
 
 One harness conversation with a transcript. It outlives any sandbox and any client connection, and a hosted session outlives its harness. Belongs to a project, lasts through many invocations, and ends only when ended explicitly or left idle too long.
+
+**Stand-in**
+
+A worthless value the access broker gives a sandbox in place of a brokered credential, in an environment variable its grant names, so ordinary tools such as `git` and `gh` work unchanged. The broker swaps it for the real credential on requests that pass through it, and refuses it everywhere else.
+_Avoid_: fake token, placeholder token
 
 **State hook**
 

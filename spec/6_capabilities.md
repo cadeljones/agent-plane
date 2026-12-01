@@ -13,7 +13,7 @@ This includes:
 Each session has its own identity, and each sandbox has its own identity, which the access broker issues when the dispatcher opens them:
 
 - The session's identity, held by its harness. It holds the template's grants and reaches the gateways, the sandbox endpoint and the dispatcher's MCP tool.
-- A sandbox's identity, held by that sandbox (whether attached to a session or standalone). It holds only the template's sandbox grants (or a narrower subset): the git remote and dynamic secrets that tools in the sandbox use directly.
+- A sandbox's identity, held by that sandbox (whether attached to a session or standalone). It holds only the template's sandbox grants (or a narrower subset): the git remote, upstream APIs that tools in the sandbox call themselves, and dynamic secrets that tools in the sandbox use directly.
 
 An identity proves who is asking and permits nothing by itself; its grants do. It is still a secret: whoever holds it can do whatever its grants allow until it is closed. An identity lasts as long as its holder; the tokens it presents are short-lived and renewed.
 
@@ -37,7 +37,7 @@ The broker logs every brokered request, refusal, access request and decision wit
 
 A grant names one capability, and the resources and actions on it, as narrowly as the service allows, such as one repository, one channel, a read-only database role, or one inference provider. It may expire. A sandbox's grants end within one minute of that sandbox ending (or its session ending), and a session's grants end within one minute of the session ending. When a harness or sandbox is replaced, its grants move to its new identity, including grants from approved access requests.
 
-A grant is brokered: the credential stays with the access broker. A grant may instead disclose a dynamic secret, such as a database login the broker creates for the session and deletes when the grant ends. Only an operator, working directly in the broker, discloses a static credential.
+A grant is brokered: the credential stays with the access broker. A brokered sandbox grant may name an environment variable; the sandbox then gets a stand-in there, such as `GH_TOKEN`, so tools that expect a credential work unchanged. The sandbox's upstream traffic for that capability passes through the broker, which swaps the stand-in for the real credential on requests the grant allows and refuses the rest. A stand-in is bound to its sandbox's identity and ends with it. A grant may instead disclose a dynamic secret, such as a database login the broker creates for the session and deletes when the grant ends. Only an operator, working directly in the broker, discloses a static credential.
 
 ### Who grants
 

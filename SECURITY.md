@@ -63,7 +63,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Credentials
 
 1. Credentials live only in the access broker, apart from the dynamic secrets in promise 3. None is stored in a template, the template catalog, a repository, a sandbox, a harness host, a harness's context, a gateway, the dispatcher or the provisioner.
-2. A harness's only secret is its session's identity. A sandbox's only secrets are its own identity and any dynamic secrets its sandbox grants disclose. An identity permits nothing beyond its grants.
+2. A harness's only secret is its session's identity. A sandbox's only secrets are its own identity and any dynamic secrets its sandbox grants disclose. A stand-in is not a credential: it is bound to the sandbox's identity, works only through the access broker, and ends with that identity. An identity permits nothing beyond its grants.
 3. A brokered credential is injected into the upstream request and never returned to the caller. Only an operator, working directly in the access broker, discloses a static credential; a session or sandbox may receive only a dynamic secret its grant names, which ends with the grant. A dynamic secret is an escape hatch for services the broker cannot inject into: the sandbox uses it directly, without the access broker.
 
 ### Grants and sessions
@@ -100,7 +100,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Network
 
 23. Every service that controls agent-plane, including the dispatcher, the gateways, the access broker and the provisioner, is reachable only from clients, through their sign-in, and the components that need it, and each requires authentication.
-24. A sandbox may reach the public internet and its local network directly, without the access broker, but carries no credential when it does, other than a dynamic secret its sandbox grants disclose. A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints.
+24. A sandbox may reach the public internet and its local network directly, without the access broker, but carries no credential when it does, other than a dynamic secret its sandbox grants disclose. A stand-in carries nothing outside the access broker. A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints.
 
 ### Audit and recovery
 
