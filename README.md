@@ -38,7 +38,8 @@ project: acme/web-app
 
 harness: claude-code
 model: claude-opus-5-5
-model_route: daves-claude-sub
+models:
+  route: daves-claude-sub
 
 sandbox:
   cpu: 2

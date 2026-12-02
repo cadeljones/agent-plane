@@ -115,8 +115,8 @@ flowchart LR
     TEMPLATE -- "N:1 uses" --- HARNESS
     TEMPLATE -- "N:1 requires" --- SANDBOX_RUNTIME
     TEMPLATE -- "N:N may require" --- COMPUTE_SURFACE
-    TEMPLATE -- "N:1 chooses" --- MODEL
-    TEMPLATE -- "N:1 reaches model via" --- MODEL_ROUTE
+    TEMPLATE -- "N:1 defaults to" --- MODEL
+    TEMPLATE -- "N:1..N offers" --- MODEL
     TEMPLATE -- "N:N references" --- TOOLKIT
     PROVISIONER -- "1:N preserves" --- TRANSCRIPT
     PROVISIONER -- "1:N places" --- SANDBOX
@@ -136,6 +136,7 @@ flowchart LR
     STATE_HOOK -- "N:1 reports to" --- DISPATCHER
     STATE_HOOK -- "1:N reports state of" --- INVOCATION
     MODEL -- "N:N runs through" --- HARNESS
+    MODEL -- "N:1 is reached via" --- MODEL_ROUTE
     SANDBOX -- "N:1 is of kind" --- SANDBOX_RUNTIME
     SANDBOX -- "N:0..1 placed on" --- COMPUTE_SURFACE
     SANDBOX -- "N:0..1 starts from" --- SNAPSHOT

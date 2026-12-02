@@ -43,7 +43,7 @@ A grant is brokered: the credential stays with the access broker. A brokered san
 
 At launch, the dispatcher attaches the grants named in the session's template to the session's identity, and the sandbox grants to the sandbox's identity. The broker cannot read templates, so it trusts the dispatcher within a ceiling an operator gives it in the broker: brokered grants and disclosed dynamic secrets, and never a static credential, a service's grants, broker administration, or an action that must never happen without a person.
 
-The ceiling is divided by compartment. The dispatcher opens each session's identities in its project's compartment, and the broker attaches only grants from that compartment (scoped to the launch's project and repositories when a template is reusable). When a project or template marks its sessions confidential, the dispatcher opens their identities as confidential, and the broker attaches inference grants only for inference providers an operator allows to see confidential information.
+The ceiling is divided by compartment. The dispatcher opens each session's identities in its project's compartment, and the broker attaches only grants from that compartment (scoped to the launch's project and repositories when a template is reusable). The dispatcher attaches inference grants only for the inference providers that serve the session's template's model set.
 
 A compromised dispatcher can use access through its sessions, which it could do anyway by steering them, but it cannot take a credential or create access beyond its ceiling. The ceiling covers every project, because the dispatcher already steers sessions in every project.
 
@@ -73,6 +73,8 @@ The gateway holds no credentials and decides no approvals. Its upstream requests
 
 Every model request passes through the model gateway, which tracks usage and enforces budgets per session, the same way for every harness and model route. LiteLLM is an example.
 
+The template catalog lists the models the model gateway serves, each with its model route and its tags, and the gateway serves exactly that list. A template's model set selects from it.
+
 The model gateway holds no provider credential or subscription login. It reaches inference providers through the access broker on the calling session's behalf, so the session's grants decide which inference providers it can reach.
 
 ## Git and Github
@@ -92,13 +94,14 @@ erDiagram
     DISPATCHER_LAYER |o--o{ ACCESS_REQUEST : "invocation waits in needs approval on"
     ACCESS_REQUEST |o--o| GRANT : "becomes when approved"
     DISPATCHER_LAYER ||--o{ IDENTITY : "dispatcher opens / closes with template grants"
-    DISPATCHER_LAYER }o--|| MODEL : "template chooses"
-    DISPATCHER_LAYER }o--|| MODEL_ROUTE : "template reaches model via"
+    DISPATCHER_LAYER }o--|| MODEL : "template defaults to"
+    DISPATCHER_LAYER }o--|{ MODEL : "template offers"
     DISPATCHER_LAYER }o--o{ TOOLKIT : "template references"
     HARNESS_LAYER }o--|| IDENTITY : "harness acts as its session's"
     HARNESS_LAYER }o--|| MCP_GATEWAY : "harness reaches tools through"
     HARNESS_LAYER }o--|| MODEL_GATEWAY : "harness reaches models through"
     MODEL }o--o{ HARNESS_LAYER : "runs through harness"
+    MODEL }o--|| MODEL_ROUTE : "is reached via"
     SANDBOX_LAYER ||--|| IDENTITY : "sandbox acts as its own"
     SANDBOX_LAYER }o--|| ACCESS_BROKER : "sandbox sends upstream requests through"
     ACCESS_BROKER ||--o{ IDENTITY : "issues"
@@ -120,6 +123,7 @@ erDiagram
     ACCESS_REQUEST { string state "pending, approved, rejected" string scope "grant or single use" string reason }
     IDENTITY { string holder "session, sandbox, or service" string compartment }
     MODEL_ROUTE { string billing "API key or subscription" }
+    MODEL { string tags }
     classDef own fill:#fef3c7
     class GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL own
     classDef clientLayer fill:#fde2e4,stroke:#333,stroke-width:3px

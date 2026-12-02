@@ -94,7 +94,7 @@ The one MCP endpoint through which a session reaches its tools.
 
 **Model**
 
-The language model a session uses. Chosen by the template.
+The language model a session uses: its template's default model, or another from the template's model set that the launch picks.
 
 **Model gateway**
 
@@ -104,17 +104,21 @@ The one service every model request passes through on its way to an inference pr
 
 How a session reaches its inference provider, and whether it bills an API key or a subscription.
 
+**Model set**
+
+The models a template lets a launch pick, chosen from the models the model gateway serves: named models, all of them, or those of a model route, an inference provider or a tag. It includes the template's default model.
+
 **Operator**
 
 A person who starts sessions through clients and decides access requests. One tenant may have several.
 
 **Project**
 
-A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, confidentiality, default template, setup and resume scripts, and the template its snapshots are built with; projects are managed by the dispatcher. A project is declared in the template catalog or created from a project rule.
+A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, default template, setup and resume scripts, and the template its snapshots are built with; projects are managed by the dispatcher. A project is declared in the template catalog or created from a project rule.
 
 **Project rule**
 
-A mapping from repositories, by owner and optionally by visibility, to a compartment, a confidentiality and a default template. The dispatcher creates a project from the first rule that matches a launch's repository, and refuses a repository that no rule matches.
+A mapping from repositories, by owner and optionally by visibility, to a compartment and a default template. The dispatcher creates a project from the first rule that matches a launch's repository, and refuses a repository that no rule matches.
 
 **Provisioner**
 
