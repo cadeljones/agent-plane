@@ -16,3 +16,4 @@ Systems that implement one or more layers of agent-plane, for design inspiration
 - [Orca](https://github.com/stablyai/orca)
 - [SuperPlane](https://github.com/superplanehq/superplane)
 - [Background Agents (Open-Inspect)](https://backgroundagents.dev/)
+- [Multica](https://multica.ai/)
