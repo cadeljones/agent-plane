@@ -12,7 +12,7 @@ For a client-run session it stops after step 4, and the dispatcher returns the s
 
 For an additional or standalone one-shot sandbox request, it runs steps 1 through 3, executes the requested bounded command to completion, reports the sandbox's state (`queued`, `running`, `finished`, `failed`, `cancelled`) and output to the dispatcher, and cleans up the sandbox when it exits.
 
-It stops sandboxes and hosted harnesses and releases their resources. Pause and resume are available where the runtime supports them. Before cleanup it preserves the transcript of a hosted harness in durable storage. For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host.
+It stops, suspends, wakes, and deletes sandboxes and hosted harnesses and releases their resources. Suspend and wake are available where the sandbox runtime supports them: suspending stops the sandbox and any hosted harness to free CPU and memory while keeping the sandbox's disk on the compute surface; waking starts the sandbox from its saved disk, runs the project's resume script, reopens the sandbox endpoint, and restarts any hosted harness from the transcript. When a suspended sandbox is archived—because it passed its configured archive threshold, because a compute surface crossed its configured disk-usage threshold (evicting least-recently-used suspended sandboxes first), or on explicit request—the provisioner deletes its disk. Before cleanup it preserves the transcript of a hosted harness in durable storage. For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host.
 
 ## Snapshots
 
@@ -23,7 +23,7 @@ A snapshot is the saved disk of a sandbox after a project's setup script ran on 
 
 The provisioner builds a snapshot as a standalone one-shot sandbox in the project, launched with the template the project names for snapshot builds. The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity. Only then does the provisioner save its disk. A build that fails leaves the newest snapshot in place. Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule.
 
-A snapshot belongs to one project and starts sandboxes only in that project. A sandbox keeps the snapshot it started from until it ends; a newer snapshot never changes a running sandbox. The provisioner deletes a snapshot only when it is not the newest for its project and runtime and no sandbox started from it is running.
+A snapshot belongs to one project and starts sandboxes only in that project. A sandbox keeps the snapshot it started from until it is archived or ends; a newer snapshot never changes a running or suspended sandbox. The provisioner deletes a snapshot only when it is not the newest for its project and runtime and no running or suspended sandbox started from it remains.
 
 It does not know why a session or sandbox exists, and it leaves harness configuration to the harness adapter. Only the dispatcher calls it.
 

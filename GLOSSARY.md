@@ -143,7 +143,7 @@ A kind of OS environment for sandboxes: the host directly, a VM, or a microVM, w
 
 **Session**
 
-One harness conversation with a transcript. It outlives any sandbox and any client connection, and a hosted session outlives its harness. Belongs to a project, lasts through many invocations, and ends only when ended explicitly or left idle too long.
+One harness conversation with a transcript. It outlives any sandbox and any client connection, and a hosted session outlives its harness. Belongs to a project, lasts through many invocations, and may be suspended when idle (freeing compute while keeping its sandbox disk) and later archived (freeing disk while keeping its transcript) according to configurable thresholds, or ended explicitly.
 
 **Snapshot**
 

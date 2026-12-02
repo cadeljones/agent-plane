@@ -29,7 +29,7 @@ Each sandbox has its own identity, apart from any session's. It holds only the g
 
 Every other grant belongs to a session's identity and is reached through the harness's tool calls. A sandbox identity files no access requests and reaches neither gateway.
 
-The sandbox is disposable. Its workspace is lost with it unless pushed through its git grant, and the transcript (or, for a one-shot sandbox, the output reported to the dispatcher) says what happened in it.
+The sandbox is disposable. An interactive sandbox may be suspended (stopped with its workspace disk preserved on the compute surface and no live identity) and woken on demand; its workspace is deleted when the sandbox is archived or ends. Unpushed workspace changes are lost with it unless pushed through its git grant, and the transcript (or, for a one-shot sandbox, the output reported to the dispatcher) says what happened in it.
 
 <!-- diagram: sandbox -->
 ```mermaid
@@ -54,7 +54,7 @@ erDiagram
     SANDBOX ||--|| CAPABILITIES_LAYER : "acts as its own identity"
     SANDBOX }o--|| CAPABILITIES_LAYER : "sends upstream requests through access broker"
     SANDBOX_RUNTIME }o--|{ PROVISIONER_LAYER : "supported by compute surface"
-    SANDBOX { string mode "interactive or one-shot" string state "queued, running, finished, failed, cancelled" }
+    SANDBOX { string mode "interactive or one-shot" string state "queued, running, suspended, finished, failed, cancelled" }
     SANDBOX_RUNTIME { string kind "native, VM, microVM" string isolation string lifecycle_ops }
     classDef own fill:#dcfce7
     class SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE own
