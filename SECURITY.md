@@ -68,7 +68,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Grants and sessions
 
-4. Each session has its own identity, held by its harness, and each sandbox has its own identity. A session's identity and its initial sandbox's identity are opened at launch with the template's grants and sandbox grants; each additional or standalone sandbox gets its own identity with the template's sandbox grants or a narrower subset. A sandbox's identity is closed when that sandbox ends, fails to start, or its parent session ends, and a session's identity is closed when the session ends or its launch fails. An identity is also closed when its holder is replaced. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
+4. Each session has its own identity, held by its harness, and each sandbox has its own identity. A session's identity and its initial sandbox's identity are opened at launch with the template's grants and sandbox grants; each additional or standalone sandbox gets its own identity with the template's sandbox grants or a narrower subset. A sandbox's identity is closed when that sandbox suspends, ends, fails to start, or its parent session suspends or ends, and a session's identity is closed when the session suspends, ends, or fails to launch. An identity is also closed when its holder is replaced; waking a suspended session opens fresh identities. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
 5. A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool.
 6. The dispatcher can attach grants only within its ceiling, which excludes static credentials, services' grants and broker administration. A compromised dispatcher can use access through its sessions and sandboxes but cannot take a credential or create access beyond that ceiling.
 7. A session's grants, and each sandbox's grants, reach only their own compartment.
@@ -94,7 +94,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Isolation
 
-21. A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials. A snapshot is saved only after its build sandbox's identity is closed, starts sandboxes only in its own project, and is as hostile as the code that built it.
+21. A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials. A snapshot is saved only after its build sandbox's identity is closed, starts sandboxes only in its own project, and is as hostile as the code that built it. A suspended sandbox's saved disk holds no live identity, is as hostile as a running sandbox, and is never mounted outside its own session.
 22. Untrusted code runs only in sandboxes. The plane's harness hosts, the access broker and the host that runs it never run a repository's code, a command the agent chooses, or an unvetted dependency. A harness treats everything the sandbox returns as data.
 
 ### Network
