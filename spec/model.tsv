@@ -9,11 +9,11 @@ entity	CLIENT	client	string kind "terminal, message, GUI, harness, API"
 entity	OPERATOR	client
 entity	DISPATCHER	dispatcher
 entity	COMPARTMENT	dispatcher	string name
-entity	PROJECT	dispatcher	string name string repositories string confidential "yes or no" string default_template string scripts "setup and resume, optional" string snapshot_template
+entity	PROJECT	dispatcher	string name string repositories string default_template string scripts "setup and resume, optional" string snapshot_template
 entity	SESSION	dispatcher	string state string cost_usage string started_by string harness_placement "hosted or client-run"
 entity	INVOCATION	dispatcher	string state "running, needs input, needs approval, finished, failed, cancelled" string result
-entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string confidential "yes or no"
-entity	PROJECT_RULE	dispatcher	string owner string visibility "optional" string default_template string confidential "yes or no"
+entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string model_set
+entity	PROJECT_RULE	dispatcher	string owner string visibility "optional" string default_template
 entity	LAUNCH	dispatcher	string overrides string prompt
 entity	INTERCOM	dispatcher
 entity	TRANSCRIPT	dispatcher
@@ -38,7 +38,7 @@ entity	TOOLKIT	capabilities
 entity	CAPABILITY	capabilities
 entity	MODEL_ROUTE	capabilities	string billing "API key or subscription"
 entity	INFERENCE_PROVIDER	capabilities
-entity	MODEL	capabilities
+entity	MODEL	capabilities	string tags
 
 relationship	CLIENT	}o--o{	SESSION	watches / steers {} via attach handle
 relationship	CLIENT	|o--o{	INVOCATION	sends {} / receives result
@@ -71,8 +71,8 @@ relationship	DISPATCHER	||--||	PROVISIONER	hands launches and sandbox requests t
 relationship	TEMPLATE	}o--||	HARNESS	uses
 relationship	TEMPLATE	}o--||	SANDBOX_RUNTIME	requires
 relationship	TEMPLATE	}o--o{	COMPUTE_SURFACE	may require
-relationship	TEMPLATE	}o--||	MODEL	chooses
-relationship	TEMPLATE	}o--||	MODEL_ROUTE	reaches model via
+relationship	TEMPLATE	}o--||	MODEL	defaults to
+relationship	TEMPLATE	}o--|{	MODEL	offers
 relationship	TEMPLATE	}o--o{	TOOLKIT	references
 relationship	PROVISIONER	||--o{	TRANSCRIPT	preserves
 relationship	PROVISIONER	||--o{	SANDBOX	places
@@ -92,6 +92,7 @@ relationship	HARNESS_ADAPTER	||--||	STATE_HOOK	installs
 relationship	STATE_HOOK	}o--||	DISPATCHER	reports to
 relationship	STATE_HOOK	||--o{	INVOCATION	reports state of
 relationship	MODEL	}o--o{	HARNESS	runs through
+relationship	MODEL	}o--||	MODEL_ROUTE	is reached via
 relationship	SANDBOX	}o--||	SANDBOX_RUNTIME	is of kind
 relationship	SANDBOX	}o--o|	COMPUTE_SURFACE	placed on
 relationship	SANDBOX	}o--o|	SNAPSHOT	starts from
