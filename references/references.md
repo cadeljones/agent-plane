@@ -15,3 +15,4 @@ Systems that implement one or more layers of agent-plane, for design inspiration
 - [boxery](https://github.com/benvinegar/boxery)
 - [Orca](https://github.com/stablyai/orca)
 - [SuperPlane](https://github.com/superplanehq/superplane)
+- [Background Agents (Open-Inspect)](https://backgroundagents.dev/)
