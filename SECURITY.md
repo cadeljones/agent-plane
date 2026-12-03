@@ -27,7 +27,7 @@ In order of value:
 
 ## Trust
 
-The access broker is the one trusted component. It holds every credential, issues and closes identities, keeps and enforces grants, and asks an operator to decide access requests. Compromising it is a total loss, so it is small, does only that, and runs apart from any harness or sandbox.
+The access broker is the one trusted component. It holds every credential, issues and closes identities, keeps and enforces grants, and asks an operator to decide access requests. Compromising it is a total loss, so it is small, does only that, and runs in its own isolated container or host apart from any harness or sandbox — never sharing a sandbox VM, credentials directory, or host socket with them. Single-machine deployments may run the access broker and hosted harnesses in separate unprivileged containers on the same host (while keeping untrusted sandbox code behind a VM boundary); larger deployments may additionally place them on separate hosts or VMs.
 
 Deciding an access request also trusts:
 
