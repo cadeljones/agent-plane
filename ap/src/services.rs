@@ -17,6 +17,7 @@ use std::{
 use uuid::Uuid;
 
 const ROLES: [&str; 4] = ["runtime", "provisioner", "broker", "dispatcher"];
+const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const CLIENT_FILES: [&str; 3] = ["operator.token", "operator-private.pem", "client.json"];
 const BOOT: &str = r#"require "json"
 ENV.update(JSON.parse(File.read("/config/settings.json")))
@@ -90,10 +91,6 @@ impl Services {
         ensure!(
             socket.as_os_str().len() < 100 && !dir.to_string_lossy().contains([':', '$', '%']),
             "use a short appliance path without :, $ or %"
-        );
-        ensure!(
-            !dir.try_exists()?,
-            "services already installed; use ap start"
         );
         for name in CLIENT_FILES {
             ensure!(
@@ -285,7 +282,7 @@ impl Services {
                     spec.to_str().context("invalid job path")?,
                 ])?;
             }
-            self.check(role, Duration::from_secs(90))?;
+            self.check(role, READY_TIMEOUT)?;
         }
         Ok(())
     }
@@ -321,7 +318,7 @@ impl Services {
         appliance
             .job(&["restart", "-yes", &format!("ap-{role}")])
             .with_context(|| format!("{role} replaced on disk; restart failed"))?;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             let current = appliance.task_start(role)?;
             if current.is_some() && current != previous {

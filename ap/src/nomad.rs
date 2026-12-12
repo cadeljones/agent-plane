@@ -136,6 +136,15 @@ impl Appliance {
     }
 
     pub fn start(&self) -> Result<()> {
+        let (process, node) = self.start_node()?;
+        self.print_running(process.pid, &node);
+        if let Some(services) = Services::load(&self.root)? {
+            services.start(self, node.id)?;
+        }
+        Ok(())
+    }
+
+    fn start_node(&self) -> Result<(Process, Node)> {
         let previous = self.process()?;
         let mut child = None;
         let process = match previous {
@@ -194,11 +203,7 @@ impl Appliance {
                         if expected.is_none() {
                             self.write_state(NODE_ID, node.id.to_string().as_bytes())?;
                         }
-                        self.print_running(process.pid, &node);
-                        if let Some(services) = Services::load(&self.root)? {
-                            services.start(self, node.id)?;
-                        }
-                        return Ok(());
+                        return Ok((process, node));
                     }
                     anyhow::anyhow!("node status is {}", node.status)
                 }
@@ -218,7 +223,48 @@ impl Appliance {
         );
         let node = self.node(false)?;
         node.check_id(Some(self.node_id()?.context("missing appliance node")?))?;
+        ensure!(
+            Services::load(&self.root)?.is_none(),
+            "services already installed; use ap start"
+        );
+        if node.node_resources.cpu.cpu_shares == 0 {
+            self.set_compute_capacity(&node)?;
+        }
         Services::install(&self.root, bundle, repo)?.start(self, node.id)
+    }
+
+    fn set_compute_capacity(&self, node: &Node) -> Result<()> {
+        let cores = node.node_resources.cpu.total_cpu_cores;
+        ensure!(cores > 0, "Nomad detected no CPU cores");
+        let jobs = self.api("/v1/jobs", false)?;
+        ensure!(
+            jobs.as_array().is_some_and(Vec::is_empty),
+            "cannot restart Nomad with registered jobs"
+        );
+        let mut config: Value = serde_json::from_slice(&fs::read(self.root.join(CONFIG))?)?;
+        ensure!(
+            config["client"].get("cpu_total_compute").is_none(),
+            "Nomad still reports zero CPU after configuration"
+        );
+        let shares = cores.checked_mul(1000).context("invalid core count")?;
+        eprintln!(
+            "Nomad detected no CPU frequency; using {shares} scheduling units for {cores} cores"
+        );
+        config["client"]["cpu_total_compute"] = json!(shares);
+        self.stop()?;
+        self.write_state(CONFIG, &serde_json::to_vec_pretty(&config)?)?;
+        let (_, mut registered) = self.start_node()?;
+        let deadline = Instant::now() + WAIT;
+        while registered.node_resources.cpu.cpu_shares == 0 {
+            ensure!(
+                Instant::now() < deadline,
+                "Nomad did not register CPU capacity"
+            );
+            thread::sleep(POLL);
+            registered = self.node(false)?;
+            registered.check_id(Some(node.id))?;
+        }
+        Ok(())
     }
 
     pub fn upgrade(&self, role: &str, bundle: &Path) -> Result<()> {
@@ -478,6 +524,20 @@ struct Node {
     #[serde(rename = "ID")]
     id: Uuid,
     status: String,
+    node_resources: NodeResources,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct NodeResources {
+    cpu: Cpu,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Cpu {
+    cpu_shares: u32,
+    total_cpu_cores: u32,
 }
 
 impl Node {
