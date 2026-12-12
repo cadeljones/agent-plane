@@ -11,7 +11,7 @@ A harness host runs harnesses and nothing a session asks it to run. It holds no 
 
 ## Tools
 
-The harness uses its session identity for inference. Sandbox and MCP tools are optional and independent. Without an interactive sandbox the adapter omits shell and workspace tools; it never falls back to local execution. Without a toolkit it exposes no MCP tools.
+The harness uses its session identity for inference. Sandbox and MCP tools are optional and independent. Without a sandbox endpoint the adapter omits shell and workspace tools; it never falls back to local execution. Without a toolkit it exposes no MCP tools.
 
 - **The sandbox endpoint,** for every shell command, file read, file write and edit. A hosted harness has no local filesystem or shell tool; a harness adapter turns those tools into sandbox calls. A client-run harness is configured the same way, so its operator's machine runs none of the agent's commands.
 - **The MCP gateway,** for upstream tools under the session's grants.

@@ -13,13 +13,13 @@ This includes:
 
 A capability names what can be used; a provider implements it. The dispatcher requests operations through the broker, not a privileged provider API. The broker checks the caller, action and scope, reserves capacity where required and forwards only the authorized operation to the provider. Results and resource handles return to the dispatcher. A handle identifies a resource; it is not authority to operate on it.
 
-For example, a client-run chatbot needs no provisioner call. A hosted chatbot needs only harness placement. An interactive coding session also needs sandbox compute. The broker checks each operation separately:
+For example, a client-run chatbot needs no provisioner call. A hosted chatbot needs only harness placement. A coding session with a workspace also needs sandbox compute. The broker checks each operation separately:
 
 - Starting or recovering a hosted harness uses the dispatcher's service grant bound to a verified hosted session, not a grant available to the agent. It permits one current harness for that session, not arbitrary code execution.
 - Starting or waking a session sandbox draws on the session's compute grant, even when the dispatcher arranges the initial allocation before the harness starts. Standalone work uses its own verified launch.
 - Service grants for suspension, cancellation and cleanup are confined to the recorded resources. They survive session closure for cleanup but cannot start work. Retries cannot duplicate resources.
 
-A session can also invoke the sandbox compute tool through the MCP gateway. The broker reserves capacity and authorizes the one-shot operation under the calling session, not the gateway. It reports the operation and its outcome to the dispatcher for tracking.
+A session can also invoke the sandbox compute tool through the MCP gateway. The broker reserves capacity and authorizes the allocation under the calling session, not the gateway. It reports the operation and its outcome to the dispatcher for tracking.
 
 The provider owns placement and reports resource state. The broker owns authorization, not scheduling. Tool calls to a running sandbox still go directly to its endpoint.
 
@@ -92,7 +92,7 @@ The broker pins the resolved policy revision to the session, issues its `given` 
 
 For reusable capacity the broker checks and reserves all dimensions atomically before authorizing work. The broker persists the reservation before returning authorization. A lease binds one operation to its session, grant, exact scope and expiry. Retries with the same operation ID and arguments return the existing lease or its terminal status. Reusing that ID with different arguments is refused. Queued and starting operations count too. Identity rotation does not create a second pool.
 
-In the example, the initial interactive sandbox and additional sandboxes share 2 vCPU and 4 GiB. One sandbox using both CPUs leaves none free; two using 1 vCPU and 2 GiB each fit. Initial size is a launch choice, not the limit. The session holds the compute grant; a sandbox's own Git grant is unrelated. A standalone launch has no session to draw on: the broker checks its single allocation against the launch policy's `given` scope, with no access request path.
+In the example, the initial sandbox and additional sandboxes share 2 vCPU and 4 GiB. One sandbox using both CPUs leaves none free; two using 1 vCPU and 2 GiB each fit. Initial size is a launch choice, not the limit. The session holds the compute grant; a sandbox's own Git grant is unrelated. A standalone launch has no session to draw on: the broker checks its single allocation against the launch policy's `given` scope, with no access request path.
 
 Quantities in `requestable` are maximum concurrent totals, not increments. An approval for 8 vCPU raises the total to 8, not 10. The broker counts all outstanding leases against the proposed total, never adds overlapping limits, and checks each new allocation against one covering scope. If committed capacity already exceeds the given limits, new reservations must fit an active exception. An exception cannot extend the lifetime of existing work. A lease cannot outlive its grant; renewal requires a fresh check.
 

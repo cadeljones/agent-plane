@@ -24,7 +24,7 @@ entity	HARNESS_HOST	harness	string kind "plane or client machine"
 entity	HARNESS	harness
 entity	HARNESS_ADAPTER	harness
 entity	STATE_HOOK	harness
-entity	SANDBOX	sandbox	string mode "interactive or one-shot" string state "queued, running, suspended, finished, failed, cancelled"
+entity	SANDBOX	sandbox	string state "queued, running, suspended, finished, failed, cancelled"
 entity	SANDBOX_RUNTIME	sandbox	string kind "native, VM, microVM" string isolation string lifecycle_ops
 entity	SANDBOX_ENDPOINT	sandbox
 entity	WORKSPACE	sandbox
@@ -57,7 +57,7 @@ relationship	PROJECT_RULE	|o--o{	PROJECT	creates
 relationship	LAUNCH	}o--||	PROJECT	targets
 relationship	LAUNCH	}o--||	TEMPLATE	built from
 relationship	LAUNCH	||--o|	SESSION	starts for a prompt
-relationship	LAUNCH	|o--o|	SANDBOX	starts standalone for a command
+relationship	LAUNCH	|o--o|	SANDBOX	starts without a session
 relationship	SESSION	||--o{	INVOCATION	contains
 relationship	SESSION	||--||	TRANSCRIPT	recorded in
 relationship	SESSION	}o--o|	INTERCOM	talks over its project's
@@ -101,7 +101,7 @@ relationship	MODEL	}o--||	MODEL_ROUTE	is reached via
 relationship	SANDBOX	}o--||	SANDBOX_RUNTIME	is of kind
 relationship	SANDBOX	}o--o|	COMPUTE_SURFACE	placed on
 relationship	SANDBOX	}o--o|	SNAPSHOT	starts from
-relationship	SANDBOX	||--o|	SANDBOX_ENDPOINT	answers through if interactive
+relationship	SANDBOX	||--o|	SANDBOX_ENDPOINT	exposes to its harness when needed
 relationship	SANDBOX	||--||	WORKSPACE	holds
 relationship	SANDBOX	||--||	IDENTITY	acts as its own
 relationship	SANDBOX	}o--||	ACCESS_BROKER	sends upstream requests through

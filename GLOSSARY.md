@@ -90,7 +90,7 @@ One user message or other non-agent turn within a session, ending when the harne
 
 **Launch**
 
-A project, a template, any overrides and either a prompt to start a session or a bounded command to run in a standalone one-shot sandbox. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
+A project, a template, any overrides and either a prompt to start a session or a command to start in a sandbox without a session. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
 
 **Lease**
 
@@ -134,12 +134,12 @@ The provider of sandbox compute and hosted harness placement. It manages these r
 
 **Sandbox**
 
-An isolated runtime holding a workspace, where untrusted commands execute. Everything in it is hostile. Belongs to a project and optionally a session; may be interactive (a session's hands, kept alive behind a sandbox endpoint) or one-shot (runs a bounded command to completion and cleans up).
+An isolated runtime holding a workspace, where untrusted commands execute. Everything in it is hostile. Belongs to a project and optionally a session.
 _Avoid_: worker, container, VM
 
 **Sandbox endpoint**
 
-The one interface into an interactive sandbox: run a command, read a file, write a file. Only its session's identity can call it.
+The interface a harness uses to work in a sandbox: run a command, read a file, write a file. Only its session's identity can call it.
 
 **Sandbox grant**
 
@@ -173,7 +173,7 @@ A per-harness hook that reports invocation state to the dispatcher.
 
 **Template**
 
-Reusable configuration for a session or a standalone one-shot sandbox. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
+Reusable configuration for a session or a standalone sandbox. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
 
 **Template catalog**
 

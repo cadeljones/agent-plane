@@ -5,10 +5,10 @@ The dispatcher is the one network entry point and the one source of truth about 
 It owns:
 
 - The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session.
-- The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, suspend, archive, end. A harness client starts a client-run session through the same API and gets back the session's identity and any configured sandbox endpoint instead of an attach handle. A client may also start, list, inspect, and cancel standalone one-shot sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project.
+- The session API: start, list, inspect, send an invocation, read the transcript, get an attach handle, suspend, archive, end. A harness client starts a client-run session through the same API and gets back the session's identity and any configured sandbox endpoint instead of an attach handle. A client may also start, list, inspect, and cancel standalone sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project.
 - The project list. Each project belongs to one compartment, carries its own repositories, default template, setup and resume scripts, and the template its snapshots are built with, and tracks its associated sessions and sandboxes. A project is declared in the template catalog or created from a [project rule](#launching-by-repository).
 - The template catalog (a stand-alone Git repository). A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments. Templates are validated by a set of plane-wide rules (e.g. every model in a template's model set must be one the model gateway serves, and its default model must be in its model set). A session launch may pick any model in its template's model set; the dispatcher refuses any other.
-- Notifications out: finished, needs input, needs approval, failed—for invocations and for one-shot sandboxes. Goes to clients that support them, or to the session that requested a sandbox.
+- Notifications out: finished, needs input, needs approval, failed—for invocations and for sandbox commands. Goes to clients that support them, or to the session that requested a sandbox.
 - The state of its sessions' access requests, as the access broker reports them. An invocation waiting on one is in needs approval.
 - Tunnels and adapts clients to send and receive results of invocations to their harnesses.
 - Session and sandbox identities. The dispatcher is the only component that knows which session or sandbox is about to start, so at launch it forwards the authenticated launch and policy reference to the [access broker](6_capabilities.md#who-grants), which verifies them, opens only the required identities and issues their grants. For an additional or standalone sandbox, it opens a separate sandbox identity with the template's sandbox grants (or a narrower subset). It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch. When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed.
@@ -27,7 +27,7 @@ A project is declared only when a rule's defaults are not enough, such as for se
 
 With the corresponding toolkit and grant, a session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), to schedule a follow-up session. A follow-up session gets its own template's grants and new identities, in the scheduling session's compartment, and records the same operator as who started it. It inherits no grants from the session that scheduled it and cannot override its template's grants. The same holds for anything a session asks of another over the intercom.
 
-The sandbox compute tool is a separate capability, not a dispatcher tool. An additional sandbox requires a [compute lease](6_capabilities.md#leases) against the requesting session's grant, gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, checks out its code via Git, and notifies the session when it finishes or fails.
+The sandbox compute tool is a separate capability, not a dispatcher tool. An additional sandbox requires a [compute lease](6_capabilities.md#leases) against the requesting session's grant, gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, and checks out its code via Git. The dispatcher reports completion or failure to the requesting session.
 
 <!-- diagram: dispatcher -->
 ```mermaid
@@ -50,7 +50,7 @@ erDiagram
     LAUNCH }o--|| PROJECT : "targets"
     LAUNCH }o--|| TEMPLATE : "built from"
     LAUNCH ||--o| SESSION : "starts for a prompt"
-    LAUNCH |o--o| SANDBOX_LAYER : "starts standalone for a command sandbox"
+    LAUNCH |o--o| SANDBOX_LAYER : "starts without a session sandbox"
     SESSION ||--o{ INVOCATION : "contains"
     SESSION ||--|| TRANSCRIPT : "recorded in"
     SESSION }o--o| INTERCOM : "talks over its project's"

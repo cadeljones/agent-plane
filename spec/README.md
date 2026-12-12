@@ -4,14 +4,20 @@ The design for agent-plane: a plane that runs code and agent sessions for any cl
 
 ## Workloads
 
-| Example | Harness and inference | Sandbox compute | External tools via MCP |
+| Example | Sandbox compute | Harness + inference | External tools or secrets |
 |---|---|---|---|
-| Run a test command | No | One-shot | No |
-| Chatbot | Yes | None | No |
-| Coding agent | Yes | Interactive | No |
-| Coding agent with issue tracking | Yes | Interactive | Yes |
+| Test command | Yes | No | No |
+| App that syncs invoices to a database | Yes | No | Yes |
+| Plain chatbot | No | Yes | No |
+| Chat agent that looks up support tickets | No | Yes | Yes |
+| Coding agent | Yes | Yes | No |
+| Coding agent that updates issues | Yes | Yes | Yes |
 
-These are examples, not four workload types. A chatbot can use an issue tracker without a shell. A test job needs neither a model nor a conversation. A template selects what starts; its [grant policy](6_capabilities.md#grant-policies) bounds what may be used. Hosting the harness on the plane or on a client is a separate choice.
+These are combinations, not workload types. Running one command and keeping a workspace for many commands use the same sandbox compute. Neither implies a harness. Hosting a harness on the plane or on a client is a separate choice.
+
+External access goes to the identity doing the work. An app can use a [sandbox grant](5_sandbox.md#sandbox-identity) for a brokered API or a temporary database login without a model. A chat agent can call a tool through the MCP gateway without a shell. Neither inherits the other's grants.
+
+A template selects what starts; its [grant policy](6_capabilities.md#grant-policies) bounds what may be used.
 
 A session has a head and may have hands. The head is the harness, the agent loop that sends a model its context and acts on the reply. The hands are the sandbox, where the commands the agent runs execute and its files live. agent-plane keeps them apart:
 
@@ -31,7 +37,7 @@ agent-plane runs:
 
 ## Scope
 
-agent-plane runs sessions and standalone one-shot sandboxes. It does not decide when to start one or what to do with its result. Schedules, webhooks, workflows and pipelines belong to clients that call the session API, such as a [Fabro](https://fabro.sh) workflow that starts a session for one of its steps. [Clients](1_client.md#support) says what each kind of client gets.
+agent-plane runs sessions and standalone sandboxes. It does not decide when to start one or what to do with its result. Schedules, webhooks, workflows and pipelines belong to clients that call the session API, such as a [Fabro](https://fabro.sh) workflow that starts a session for one of its steps. [Clients](1_client.md#support) says what each kind of client gets.
 
 ## Layers
 
@@ -41,7 +47,7 @@ agent-plane runs sessions and standalone one-shot sandboxes. It does not decide 
 | Dispatcher | Accepts launches, tracks sessions and jobs, and requests capabilities through the broker. |
 | Provisioner | Provides sandbox compute and hosted harness placement as independent capabilities. |
 | Harness | The session's head: trusted code outside the sandbox that holds the session's identity and runs the agent loop. |
-| Sandbox | Runs a standalone command or supplies a session with a workspace and code execution. |
+| Sandbox | Provides an isolated workspace for code execution, with or without a session. |
 | Capabilities | Grant policies, identities, grants, leases and credentials, and access to capabilities through the MCP gateway, the model gateway, and the access broker. |
 
 
@@ -112,7 +118,7 @@ flowchart LR
     LAUNCH -- "N:1 targets" --- PROJECT
     LAUNCH -- "N:1 built from" --- TEMPLATE
     LAUNCH -- "1:0..1 starts for a prompt" --- SESSION
-    LAUNCH -- "0..1:0..1 starts standalone for a command" --- SANDBOX
+    LAUNCH -- "0..1:0..1 starts without a session" --- SANDBOX
     SESSION -- "1:N contains" --- INVOCATION
     SESSION -- "1:1 recorded in" --- TRANSCRIPT
     SESSION -- "N:0..1 talks over its project's" --- INTERCOM
@@ -156,7 +162,7 @@ flowchart LR
     SANDBOX -- "N:1 is of kind" --- SANDBOX_RUNTIME
     SANDBOX -- "N:0..1 placed on" --- COMPUTE_SURFACE
     SANDBOX -- "N:0..1 starts from" --- SNAPSHOT
-    SANDBOX -- "1:0..1 answers through if interactive" --- SANDBOX_ENDPOINT
+    SANDBOX -- "1:0..1 exposes to its harness when needed" --- SANDBOX_ENDPOINT
     SANDBOX -- "1:1 holds" --- WORKSPACE
     SANDBOX -- "1:1 acts as its own" --- IDENTITY
     SANDBOX -- "N:1 sends upstream requests through" --- ACCESS_BROKER
