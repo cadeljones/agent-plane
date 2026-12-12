@@ -1,3 +1,4 @@
+require "base64"
 require "openssl"
 require "uri"
 
@@ -36,6 +37,10 @@ class BrokerSettings
     @operator_key = read_key(env, "BROKER_OPERATOR_PUBLIC_KEY_FILE", private_key: false)
     @lease_key = read_key(env, "BROKER_LEASE_PRIVATE_KEY_FILE", private_key: true)
     raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
+  end
+
+  def workspace_token(session_id, placement)
+    Base64.urlsafe_encode64(lease_key.sign(nil, "ap-tools-v1:#{session_id}:#{placement}"), padding: false)
   end
 
   def self.current

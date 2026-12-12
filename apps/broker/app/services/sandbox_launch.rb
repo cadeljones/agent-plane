@@ -20,16 +20,25 @@ class SandboxLaunch
     end
 
     status = ProvisionerClient.new(@settings).start_sandbox(lease)
-    SandboxLease.transaction do
-      now = Time.now.to_i
-      SandboxLease.expire_due!(now)
-      eligible = status == "exited" ? %w[reserved running] : ["reserved"]
-      SandboxLease.where(operation_id: lease.operation_id, status: eligible).update_all(status: status, signed_lease: nil, updated_at: Time.now)
-      lease.reload
-    end
+    lease.confirm!(status)
   end
 
   private
+
+  def workspace_for(launch, sandbox_id)
+    return unless launch.session_id
+    unless launch.resume_from
+      raise OperationConflict if SandboxLease.exists?(session_id: launch.session_id)
+      return sandbox_id
+    end
+
+    prior = SandboxLease.authorized(@settings).find_by(session_id: launch.session_id, sandbox_id: launch.resume_from,
+      cpus: launch.cpus, memory_mib: launch.memory_mib)
+    raise LaunchAuthorization::Invalid unless prior&.placed_on?(@settings)
+    raise OperationConflict unless prior.status == "suspended" && !prior.successor?
+
+    prior.workspace_id
+  end
 
   def reserve(launch)
     SandboxLease.transaction do
@@ -38,6 +47,7 @@ class SandboxLaunch
       existing = SandboxLease.find_by(operation_id: launch.operation_id)
       if existing
         raise OperationConflict unless existing.launch_digest == launch.digest
+        raise LaunchAuthorization::Invalid unless SandboxLease.authorized(@settings).exists?(operation_id: existing.operation_id)
         next existing
       end
 
@@ -49,12 +59,14 @@ class SandboxLaunch
       end
 
       sandbox_id = SecureRandom.hex(16)
+      workspace_id = workspace_for(launch, sandbox_id)
       SandboxLease.create!(
+        session_id: launch.session_id, workspace_id: workspace_id, resume_from: launch.resume_from,
         operation_id: launch.operation_id, sandbox_id: sandbox_id, launch_digest: launch.digest,
         project: @settings.project, compartment: @settings.compartment, policy_revision: @settings.policy_revision,
         repository: @settings.repository, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
         cpus: launch.cpus, memory_mib: launch.memory_mib, status: "reserved", expires_at: now + launch.lease_seconds,
-        signed_lease: CompactJws.sign(launch.lease_claims(@settings, sandbox_id, now), @settings.lease_key)
+        signed_lease: CompactJws.sign(launch.lease_claims(@settings, sandbox_id, workspace_id, now), @settings.lease_key)
       )
     end
   end

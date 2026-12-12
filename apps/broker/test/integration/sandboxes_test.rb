@@ -224,7 +224,7 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "command exit is cached but capacity is held until lease expiry" do
+  test "confirmed command exit releases capacity without allowing another execution" do
     freeze_time do
       token = launch({"cpus" => 2, "lease_seconds" => 3})
       @provider.replies << ->(request) { ["200 OK", JSON.generate(sandbox_id: payload(request.body.fetch("lease")).fetch("sub"), status: "exited")] }
@@ -233,7 +233,8 @@ class SandboxesTest < ActionDispatch::IntegrationTest
       assert_equal "exited", response.parsed_body.fetch("status")
       @provider.requests.pop(true)
       submit(launch)
-      assert_error 409, "capacity_exhausted"
+      assert_response :ok
+      @provider.requests.pop(true)
       travel 3.seconds
       submit(token)
       assert_response :ok
@@ -322,7 +323,135 @@ class SandboxesTest < ActionDispatch::IntegrationTest
       [request.method, request.path, request.headers.fetch("authorization")]
   end
 
+  test "a workspace can wake only after confirmed suspension and only with its pinned owner" do
+    session = SecureRandom.hex(16)
+    token = workspace_launch(session)
+    @provider.replies << ->(req) { reply(payload(req.body.fetch("lease")).fetch("sub"), "starting") }
+    submit(token)
+    assert_response :ok
+    id = response.parsed_body.fetch("sandbox_id")
+    assert_equal "starting", response.parsed_body.fetch("status")
+    lease = CompactJws.verify(@provider.requests.pop(true).body.fetch("lease"), @runtime_key)
+    secret = BrokerSettings.current.workspace_token(session, id)
+    assert_equal({"session_id" => session, "id" => id, "resume_from" => nil, "project" => "example",
+      "compartment" => "lab", "token_sha256" => Digest::SHA256.hexdigest(secret)}, lease.fetch("workspace"))
+    refute_includes response.body, secret
+    refute_includes SandboxLease.sole.attributes.to_json, secret
+    submit(workspace_launch(session, id))
+    assert_error 409, "operation_conflict"
+    submit(workspace_launch(session))
+    assert_error 409, "operation_conflict"
+    @provider.replies << ->(_) { reply(id, "running") }
+    lifecycle(id, "suspend", session)
+    assert_response :ok
+    req = @provider.requests.pop(true)
+    assert_equal "/v1/sandboxes/#{id}/suspend", req.path
+    grant = CompactJws.verify(req.body.fetch("lease"), @runtime_key, type: "ap-suspend+jwt")
+    assert_equal ["lab-runtime", id], grant.values_at("aud", "sub")
+    assert_operator grant["exp"] - grant["iat"], :<=, 60
+    submit(workspace_launch(session, id))
+    assert_error 409, "operation_conflict"
+
+    @provider.replies << ->(_) { reply(id, "suspended") }
+    get "/v1/sandboxes/#{id}", headers: headers
+    assert_response :ok
+    @provider.requests.pop(true)
+    assert_empty SandboxLease.active_at(Time.now.to_i)
+    submit(workspace_launch(SecureRandom.hex(16), id))
+    assert_error 403, "launch_not_authorized"
+    @env["BROKER_RUNTIME_ID"] = "another"
+    configure
+    submit(workspace_launch(session, id))
+    assert_error 403, "launch_not_authorized"
+    @env["BROKER_RUNTIME_ID"] = "lab-runtime"
+    configure
+    submit(workspace_launch(session, id))
+    assert_response :ok
+    wake = CompactJws.verify(@provider.requests.pop(true).body.fetch("lease"), @runtime_key)
+    refute_equal id, wake.fetch("sub")
+    assert_equal [id, session, id], wake["workspace"].values_at("id", "session_id", "resume_from")
+    refute_equal lease["workspace"]["token_sha256"], wake["workspace"]["token_sha256"]
+    lifecycle(id, "archive", session)
+    assert_error 409, "operation_conflict"
+    submit(workspace_launch(session, id))
+    assert_error 409, "operation_conflict"
+    submit(token)
+    assert_response :ok
+    assert_equal "suspended", response.parsed_body.fetch("status")
+    assert @provider.requests.empty?
+  end
+
+  test "an ambiguous archive cannot race a wake and a fresh grant can retry it" do
+    session = SecureRandom.hex(16)
+    submit(workspace_launch(session))
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    lifecycle(id, "archive", session)
+    assert_error 409, "operation_conflict"
+    @provider.replies << ->(_) { reply(id, "suspended") }
+    lifecycle(id, "suspend", session)
+    assert_response :ok
+    @provider.requests.pop(true)
+    @provider.replies << ->(_) { [nil, nil] }
+    lifecycle(id, "archive", session)
+    assert_error 502, "provisioner_unconfirmed"
+    grant = @provider.requests.pop(true).body.fetch("lease")
+    assert_equal id, CompactJws.verify(grant, @runtime_key, type: "ap-archive+jwt").fetch("sub")
+    submit(workspace_launch(session, id))
+    assert_error 409, "operation_conflict"
+    @provider.replies << ->(_) { reply(id, "archived") }
+    lifecycle(id, "archive", session)
+    assert_response :ok
+    @provider.requests.pop(true)
+    assert_equal "archived", SandboxLease.sole.status
+    submit(workspace_launch(session, id))
+    assert_error 409, "operation_conflict"
+    assert @provider.requests.empty?
+  end
+
+  test "Dispatcher cannot substitute workspace credentials, lifecycle verbs, owners or targets" do
+    session = SecureRandom.hex(16)
+    token = workspace_launch(session)
+    claims = payload(token)
+    %w[token_sha256 compartment id].each do |field|
+      changed = claims.merge("workspace" => claims.fetch("workspace").merge(field => "untrusted"))
+      submit(CompactJws.sign(changed, @operator))
+      assert_error 403, "launch_not_authorized"
+    end
+    submit(CompactJws.sign(claims.merge("command" => "true"), @operator))
+    assert_error 403, "launch_not_authorized"
+    submit(token)
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    lifecycle(id, "archive", session, type: "ap-suspend+jwt")
+    assert_error 403, "launch_not_authorized"
+    lifecycle(id, "suspend", SecureRandom.hex(16))
+    assert_error 403, "launch_not_authorized"
+    [{"sub" => SecureRandom.hex(16)}, {"aud" => "other"}, {"exp" => Time.now.to_i + 90},
+      {"compartment" => "other"}, {"iat" => Time.now.to_i + 6}, {"extra" => true}].each do |override|
+      lifecycle(id, "suspend", session, overrides: override)
+      assert_error 403, "launch_not_authorized"
+    end
+    assert @provider.requests.empty?
+  end
+
   private
+
+  def workspace_launch(session, previous = nil)
+    claims = payload(launch).except("command").merge("workspace" => {"session_id" => session, "resume_from" => previous})
+    CompactJws.sign(claims, @operator)
+  end
+
+  def reply(id, state)
+    ["200 OK", JSON.generate(sandbox_id: id, status: state)]
+  end
+
+  def lifecycle(id, action, session, type: "ap-#{action}+jwt", overrides: {})
+    claims = payload(launch).slice("aud", "project", "compartment", "repository", "policy_revision", "iat")
+      .merge("exp" => Time.now.to_i + 30, "session_id" => session, "sub" => id).merge(overrides)
+    token = CompactJws.sign(claims, @operator, type: type)
+    post "/v1/sandboxes/#{id}/#{action}", params: JSON.generate(launch: token), headers: headers
+  end
 
   def configure
     Rails.application.config.x.broker.settings = BrokerSettings.new(@env)
