@@ -57,7 +57,7 @@ relationship	PROJECT_RULE	|o--o{	PROJECT	creates
 relationship	LAUNCH	}o--||	PROJECT	targets
 relationship	LAUNCH	}o--||	TEMPLATE	built from
 relationship	LAUNCH	||--o|	SESSION	starts for a prompt
-relationship	LAUNCH	|o--o|	SANDBOX	starts without a session
+relationship	LAUNCH	|o--o|	SANDBOX	starts {} without a session
 relationship	SESSION	||--o{	INVOCATION	contains
 relationship	SESSION	||--||	TRANSCRIPT	recorded in
 relationship	SESSION	}o--o|	INTERCOM	talks over its project's

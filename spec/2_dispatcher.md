@@ -50,7 +50,7 @@ erDiagram
     LAUNCH }o--|| PROJECT : "targets"
     LAUNCH }o--|| TEMPLATE : "built from"
     LAUNCH ||--o| SESSION : "starts for a prompt"
-    LAUNCH |o--o| SANDBOX_LAYER : "starts without a session sandbox"
+    LAUNCH |o--o| SANDBOX_LAYER : "starts sandbox without a session"
     SESSION ||--o{ INVOCATION : "contains"
     SESSION ||--|| TRANSCRIPT : "recorded in"
     SESSION }o--o| INTERCOM : "talks over its project's"
