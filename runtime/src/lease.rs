@@ -68,7 +68,7 @@ impl Lease {
         );
         let now = now()?;
         ensure!(
-            lease.iat <= now && now < lease.exp && lease.exp - lease.iat <= 3600,
+            lease.iat <= now && lease.exp > lease.iat && lease.exp - lease.iat <= 3600,
             "invalid lifetime"
         );
         ensure!(

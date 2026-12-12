@@ -117,6 +117,7 @@ pub async fn run(smolvm: &Path, lease: Lease) -> Result<Output> {
             Ok(Output::failure("compute lease expired"))
         }
         (status, sent, stdout, stderr) = finish => {
+            let status = status?;
             let stderr = stderr?;
             let text = String::from_utf8_lossy(&stderr);
             let Some((_, guest_errors)) = text.split_once("ap:guest-ready\n") else {
@@ -124,7 +125,7 @@ pub async fn run(smolvm: &Path, lease: Lease) -> Result<Output> {
             };
             sent?;
             Ok(Output {
-                exit_code: status?.code().unwrap_or(125),
+                exit_code: status.code().unwrap_or(125),
                 stdout: String::from_utf8_lossy(&stdout?).into_owned(),
                 stderr: guest_errors.to_owned(),
             })

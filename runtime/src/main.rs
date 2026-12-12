@@ -1,5 +1,6 @@
 mod lease;
 mod machine;
+mod reservations;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -13,16 +14,17 @@ use axum::{
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use lease::{Lease, valid_id};
 use machine::Output;
+use reservations::{MAX_CPUS, MAX_MEMORY_MIB, Reservations, active, durable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
 use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command};
@@ -32,12 +34,15 @@ use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command};
 struct Config {
     host_id: String,
     smolvm: PathBuf,
+    max_cpus: Option<u32>,
+    max_memory_mib: Option<u32>,
 }
 
 struct Runtime {
     config: Config,
     key: VerifyingKey,
     authorization: [u8; 32],
+    reservations: Mutex<Reservations>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +85,7 @@ fn result(id: &str, output: Output) -> Result<()> {
     serde_json::to_writer(&mut file, &output)?;
     file.sync_all()?;
     fs::rename(format!("jobs/{id}/result.tmp"), format!("jobs/{id}/result"))?;
+    durable(&File::open(format!("jobs/{id}"))?)?;
     Ok(())
 }
 
@@ -94,11 +100,7 @@ async fn status(Path(id): Path<String>) -> ApiResult {
             internal(e)
         }
     })?;
-    let active = match lock.try_lock() {
-        Ok(()) => false,
-        Err(fs::TryLockError::WouldBlock) => true,
-        Err(e) => return Err(internal(e)),
-    };
+    let active = active(&lock).map_err(internal)?;
     let output = match fs::read(format!("jobs/{id}/result")) {
         Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(internal)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound && active => None,
@@ -118,41 +120,17 @@ async fn status(Path(id): Path<String>) -> ApiResult {
     }))
 }
 
-fn reserve(lease: &Lease, signed: &str) -> Result<Option<File>, StatusCode> {
-    let job = PathBuf::from("jobs").join(&lease.sub);
-    let operation = PathBuf::from("operations").join(&lease.jti);
-    let digest = Sha256::digest(signed.as_bytes());
-    if operation.try_exists().map_err(internal)? {
-        if fs::read(operation).map_err(internal)? != digest.as_slice() {
-            return Err(StatusCode::CONFLICT);
-        }
-        return Ok(None);
-    }
-    fs::create_dir(&job).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            StatusCode::CONFLICT
-        } else {
-            internal(e)
-        }
-    })?;
-    let lock = File::create_new(job.join("active")).map_err(internal)?;
-    lock.try_lock().map_err(internal)?;
-    let mut claim = File::create_new(operation).map_err(internal)?;
-    claim.write_all(&digest).map_err(internal)?;
-    claim.sync_all().map_err(internal)?;
-    for dir in [job.as_path(), "jobs".as_ref(), "operations".as_ref()] {
-        File::open(dir)
-            .and_then(|file| file.sync_all())
-            .map_err(internal)?;
-    }
-    Ok(Some(lock))
-}
-
 async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
     let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let id = lease.sub.clone();
-    if let Some(lock) = reserve(&lease, &body.lease)? {
+    let lock = runtime.reservations.lock().map_err(internal)?.reserve(
+        &lease,
+        &body.lease,
+        runtime.config.max_cpus.unwrap_or(MAX_CPUS),
+        runtime.config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB),
+    )?;
+    if let Some(lock) = lock {
         let mut child = Command::new(env::current_exe().map_err(internal)?)
             .args([".", "supervise"])
             .env_clear()
@@ -191,13 +169,9 @@ async fn supervise(config: Config, key: VerifyingKey) -> Result<()> {
     io::stdin().take(65537).read_to_string(&mut signed)?;
     let lease = Lease::verify(&signed, &key, &config.host_id)?;
     let id = lease.sub.clone();
-    let output = match machine::run(&config.smolvm, lease).await {
-        Ok(output) => output,
-        Err(e) => {
-            eprintln!("sandbox {id}: {e}");
-            Output::failure("runtime error")
-        }
-    };
+    let output = machine::run(&config.smolvm, lease)
+        .await
+        .with_context(|| format!("sandbox {id}"))?;
     result(&id, output)
 }
 
@@ -216,7 +190,11 @@ async fn main() -> Result<()> {
     );
     let config: Config = serde_json::from_slice(&fs::read("runtime.json")?)?;
     ensure!(
-        config.smolvm.is_absolute() && config.smolvm.is_file() && !config.host_id.is_empty(),
+        config.smolvm.is_absolute()
+            && config.smolvm.is_file()
+            && !config.host_id.is_empty()
+            && (1..=MAX_CPUS).contains(&config.max_cpus.unwrap_or(MAX_CPUS))
+            && (1..=MAX_MEMORY_MIB).contains(&config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB)),
         "invalid runtime configuration"
     );
     let key = VerifyingKey::from_public_key_pem(&fs::read_to_string("broker.pem")?)?;
@@ -233,6 +211,8 @@ async fn main() -> Result<()> {
     for dir in ["jobs", "operations", "engine"] {
         fs::create_dir_all(dir)?;
     }
+    durable(&File::open(".")?)?;
+    let reservations = Mutex::new(Reservations::open()?);
     let token = fs::read_to_string("provisioner.token")?;
     let token = token.trim();
     ensure!(
@@ -244,6 +224,7 @@ async fn main() -> Result<()> {
         config,
         key,
         authorization,
+        reservations,
     });
     let routes = Router::new()
         .route("/v1/sandboxes", post(launch))
