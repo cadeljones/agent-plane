@@ -14,10 +14,14 @@ class SandboxesController < ActionController::API
     operation_id, sandbox_id, runtime_id = claims.values_at("jti", "sub", "aud")
     digest = Digest::SHA256.hexdigest(compact)
     operation = reserve(operation_id, sandbox_id, runtime_id, digest)
-    return replay(operation_id, digest) unless operation
+    return render_error(:operation_conflict, 409) unless operation&.lease_digest == digest
+    if operation.response_status
+      return forward(operation.response_status, operation.response_body, operation.response_content_type)
+    end
+    return render_error(:operation_pending, 503) unless operation.claim_dispatch
 
     result = runtime.create(compact, sandbox_id: sandbox_id)
-    operation.update!(response_status: result.status, response_body: result.body, response_content_type: result.content_type)
+    operation.finish_dispatch(result)
     forward(result.status, result.body, result.content_type)
   rescue JSON::ParserError
     render_error(:invalid_request, 400)
@@ -56,15 +60,7 @@ class SandboxesController < ActionController::API
   def reserve(operation_id, sandbox_id, runtime_id, digest)
     SandboxOperation.create!(operation_id: operation_id, sandbox_id: sandbox_id, runtime_id: runtime_id, lease_digest: digest)
   rescue ActiveRecord::RecordNotUnique
-    nil
-  end
-
-  def replay(operation_id, digest)
-    operation = SandboxOperation.find_by(operation_id: operation_id)
-    return render_error(:operation_conflict, 409) unless operation&.lease_digest == digest
-    return render_error(:operation_pending, 503) unless operation.response_status
-
-    forward(operation.response_status, operation.response_body, operation.response_content_type)
+    SandboxOperation.find_by(operation_id: operation_id, sandbox_id: sandbox_id, runtime_id: runtime_id)
   end
 
   def forward(status, body, content_type)

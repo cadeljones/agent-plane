@@ -4,7 +4,7 @@ require "json"
 class SandboxLease
   Invalid = Class.new(StandardError)
   ID = /\A[0-9a-f]{32}\z/
-  REPOSITORY = /\A[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\z/
+  REPOSITORY = /\A[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}\z/
   COMPACT_JWS = /\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/
   HEADER = {"alg" => "EdDSA", "typ" => "JWT"}.freeze
   CLAIMS = %w[aud command cpus exp iat jti memory_mib repository sub].freeze
@@ -24,7 +24,7 @@ class SandboxLease
     raise Invalid unless %w[jti sub].all? { |key| claims[key].is_a?(String) && ID.match?(claims[key]) }
     raise Invalid unless claims["repository"].is_a?(String) && REPOSITORY.match?(claims["repository"]) &&
       !%w[. ..].include?(claims["repository"].split("/").last)
-    raise Invalid unless claims["command"].is_a?(String) && !claims["command"].empty? && !claims["command"].include?("\0")
+    raise Invalid unless claims["command"].is_a?(String) && claims["command"].present? && claims["command"].bytesize <= 32_768 && !claims["command"].include?("\0")
     raise Invalid unless integer_between?(claims["cpus"], 1, 4) && integer_between?(claims["memory_mib"], 256, 4096)
 
     issued_at, expires_at = claims.values_at("iat", "exp")

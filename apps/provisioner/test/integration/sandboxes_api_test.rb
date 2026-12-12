@@ -80,7 +80,7 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
 
   test "forwards runtime errors and never reuses either operation or sandbox ID for changed claims" do
     runtime_error = {error: "capacity_exhausted"}
-    serve([429, runtime_error], [404, {error: "missing"}])
+    serve([429, runtime_error], [429, runtime_error], [404, {error: "missing"}])
     submit
     assert_response :too_many_requests
     assert_equal runtime_error, response.parsed_body.symbolize_keys
@@ -97,19 +97,30 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     assert_response :not_found
     assert_equal({"error" => "missing"}, response.parsed_body)
     assert_equal "POST /v1/sandboxes HTTP/1.1", received_request.first
+    assert_equal "POST /v1/sandboxes HTTP/1.1", received_request.first
     assert_equal "GET /v1/sandboxes/#{SANDBOX_ID} HTTP/1.1", received_request.first
   end
 
-  test "does not resend POST after the runtime consumes the request and drops its response" do
+  test "resends only the same signed operation after a dropped reply" do
     serve(nil, [200, {sandbox_id: SANDBOX_ID, status: "running"}])
     submit
     assert_response :bad_gateway
+    submit(sign(claims.merge("command" => "changed")))
+    assert_response :conflict
     submit
-    assert_response :bad_gateway
-    get "/v1/sandboxes/#{SANDBOX_ID}", headers: broker_headers
     assert_response :ok
-    assert_equal "POST /v1/sandboxes HTTP/1.1", received_request.first
-    assert_equal "GET /v1/sandboxes/#{SANDBOX_ID} HTTP/1.1", received_request.first
+    assert_equal received_request, received_request
+    assert_equal 1, SandboxOperation.count
+  end
+
+  test "a crash before recording a response does not wedge an operation" do
+    SandboxOperation.create!(sandbox_id: SANDBOX_ID, operation_id: OPERATION_ID, runtime_id: RUNTIME_ID,
+      lease_digest: Digest::SHA256.hexdigest(@lease), dispatch_deadline: 1.minute.ago)
+    serve([200, {sandbox_id: SANDBOX_ID, status: "exited"}])
+    submit
+    assert_response :ok
+    assert_equal "exited", response.parsed_body.fetch("status")
+    assert_equal JSON.generate(lease: @lease), received_request.last
   end
 
   test "refuses to forward a mismatched runtime response" do
