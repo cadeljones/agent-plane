@@ -84,7 +84,7 @@ The broker obtains the current reviewed catalog revision independently of the di
 
 Before opening identities the broker verifies the initiating authority and its allowed project, compartment and template against broker-held launch permissions. It requires evidence independent of the dispatcher: a single-use authenticated launch from a client or a broker-authorized follow-up bound to those choices. A follow-up stays in the caller's compartment. For repository-only launches the broker checks the declared project or first matching project rule and default template in that revision. The broker consumes the launch authorization once; missing or mismatched bindings fail closed.
 
-The broker resolves reusable policies against the verified project and repositories and limits inference to providers serving the template's model set.
+The broker resolves reusable policies against the verified project and repositories and derives the effective inference policy from the verified project and template. It grants inference only for models in the template's model set on routes that accept that policy.
 
 The broker pins the resolved policy revision to the session, issues its `given` grants and assigns only the template's sandbox grants or a narrower subset to each sandbox. Waking or replacing an identity does not refresh the policy, restore spent approvals or reset reservations. A catalog edit affects new launches only. Tightening a ceiling revokes grants and cancels pending requests that no longer fit. Relaxing one never expands a pinned policy.
 
@@ -183,7 +183,7 @@ erDiagram
     GRANT { string scope string expires "optional" string delivery "brokered or disclosed" }
     ACCESS_REQUEST { string state "pending, approved, rejected" string scope "grant or single use" string reason }
     IDENTITY { string holder "session, sandbox, or service" string compartment }
-    MODEL_ROUTE { string billing "API key or subscription" }
+    MODEL_ROUTE { string billing "API key or subscription" string inference_policies }
     MODEL { string tags }
     classDef own fill:#fef3c7
     class GRANT_POLICY,LEASE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL own

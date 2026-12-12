@@ -88,7 +88,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Confidential information
 
 17. A session's inference grants reach a model only through the model gateway, under a grant that names the inference provider.
-18. A session's inference grants name only the inference providers that serve its template's model set, so an operator decides which providers see a compartment's confidential information by choosing the templates and model sets allowed in it. An inference provider sees everything its sessions send it.
+18. A session's inference grants permit only models in its template's model set on routes that accept its effective inference policy. A template cannot waive a project's inference restriction. An inference provider sees everything its sessions send it.
 19. Storage that holds confidential information is encrypted at rest, and transcripts are copied only to such storage.
 20. agent-plane's own channels between sessions, the intercom and follow-up sessions, stay within one compartment.
 
