@@ -13,6 +13,10 @@ class RuntimeClient
     request(:post, PATH, sandbox_id, json: {lease: lease})
   end
 
+  def lifecycle(action, lease, sandbox_id:)
+    request(:post, "#{PATH}/#{sandbox_id}/#{action}", sandbox_id, json: {lease: lease})
+  end
+
   def show(sandbox_id)
     request(:get, "#{PATH}/#{sandbox_id}", sandbox_id)
   end
@@ -51,7 +55,7 @@ class RuntimeClient
 
   def valid_success?(body, sandbox_id, output:)
     result = JSON.parse(body, allow_duplicate_key: false)
-    return false unless result.is_a?(Hash) && result["sandbox_id"] == sandbox_id && %w[running exited].include?(result["status"])
+    return false unless result.is_a?(Hash) && result["sandbox_id"] == sandbox_id && %w[starting running suspended archived exited].include?(result["status"])
     return true unless output && result["status"] == "exited"
 
     result["exit_code"].is_a?(Integer) && result["stdout"].is_a?(String) && result["stderr"].is_a?(String)
