@@ -2,6 +2,7 @@ mod engine;
 mod lease;
 mod machine;
 mod reservations;
+mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -99,7 +100,13 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
     Ok(Json(Sandbox {
         sandbox_id: id,
         status: if output.is_some() {
-            "exited"
+            if job.join("suspended").is_file() {
+                "suspended"
+            } else {
+                "exited"
+            }
+        } else if job.join("workspace").is_file() && !job.join("ready").is_file() {
+            "starting"
         } else {
             "running"
         },
@@ -165,7 +172,11 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
             lease.sub == id && claim.matches(&lease, &signed),
             "lease does not match its claim"
         );
-        machine::run(&job, &config.smolvm, lease).await
+        if let Some(space) = &lease.workspace {
+            workspace::run(&job, &config.smolvm, &lease, space).await
+        } else {
+            machine::run(&job, &config.smolvm, lease).await
+        }
     };
     let output = match start.await {
         Ok(output) => output,
@@ -261,6 +272,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let routes = Router::new()
         .route("/v1/sandboxes", post(launch))
         .route("/v1/sandboxes/{id}", get(status))
+        .route("/v1/sandboxes/{id}/suspend", post(workspace::suspend))
         .layer(DefaultBodyLimit::max(65536))
         .layer(middleware::from_fn_with_state(
             runtime.clone(),

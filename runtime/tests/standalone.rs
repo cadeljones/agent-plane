@@ -77,7 +77,11 @@ impl Server {
     }
 
     fn sign(&self, data: &Value) -> String {
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        self.sign_as("JWT", data)
+    }
+
+    fn sign_as(&self, typ: &str, data: &Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(json!({"alg":"EdDSA","typ":typ}).to_string());
         let body = URL_SAFE_NO_PAD.encode(data.to_string());
         let payload = format!("{header}.{body}");
         let signature = self.signer.sign(payload.as_bytes());
@@ -89,13 +93,33 @@ impl Server {
     }
 
     fn request_for(&self, token: &str, id: &str, lease: Option<&str>, expected: u16) -> Value {
-        let mut sock = UnixStream::connect(self.dir.path().join("runtime.sock")).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (verb, suffix, body) = match lease {
             Some(lease) => ("POST", String::new(), json!({"lease":lease}).to_string()),
             None => ("GET", format!("/{id}"), String::new()),
         };
-        write!(sock,"{verb} /v1/sandboxes{suffix} HTTP/1.1\r\nHost: runtime\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        self.http(
+            "runtime.sock",
+            token,
+            verb,
+            &format!("/v1/sandboxes{suffix}"),
+            &body,
+            expected,
+        )
+    }
+
+    fn http(
+        &self,
+        socket: &str,
+        token: &str,
+        verb: &str,
+        path: &str,
+        body: &str,
+        expected: u16,
+    ) -> Value {
+        let mut sock = UnixStream::connect(self.dir.path().join(socket)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(sock,"{verb} {path} HTTP/1.1\r\nHost: runtime\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
         let mut result = String::new();
         sock.read_to_string(&mut result).unwrap();
         let (head, body) = result.split_once("\r\n\r\n").unwrap();
@@ -507,6 +531,118 @@ fn lost_supervisor_does_not_release_a_live_vm_or_extend_its_deadline() {
 
 fn real_engine() -> PathBuf {
     fs::canonicalize(env::var_os("AP_SMOLVM").unwrap()).unwrap()
+}
+
+fn wait_status(server: &Server, id: &str, status: &str) {
+    let start = Instant::now();
+    loop {
+        let data = server.request_for(TOKEN, id, None, 200);
+        if data["status"] == status {
+            return;
+        }
+        assert!(
+            data["status"] != "exited" && start.elapsed() < Duration::from_secs(100),
+            "{data}"
+        );
+        sleep(Duration::from_millis(150));
+    }
+}
+
+fn suspend(server: &Server, id: &str) {
+    let now = claims()["iat"].as_u64().unwrap();
+    let grant = server.sign_as(
+        "ap-suspend+jwt",
+        &json!({"sub":id,"aud":"lab","iat":now,"exp":now+30}),
+    );
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        &format!("/v1/sandboxes/{id}/suspend"),
+        &json!({"lease":grant}).to_string(),
+        200,
+    );
+    wait_status(server, id, "suspended");
+}
+
+fn workspace(id: &str, previous: Option<&str>, token: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut data = claims();
+    data.as_object_mut().unwrap().remove("command");
+    data["sub"] = json!(id);
+    data["jti"] = json!(id);
+    data["exp"] = json!(data["iat"].as_u64().unwrap() + 160);
+    data["workspace"] = json!({"id":ID,"session_id":"cccccccccccccccccccccccccccccccc","project":"octocat","compartment":"lab",
+        "token_sha256":format!("{:x}",Sha256::digest(token.as_bytes())),"resume_from":previous});
+    data
+}
+
+#[test]
+#[ignore = "requires AP_SMOLVM and outbound HTTPS"]
+fn workspace_tools_follow_the_signed_placement_across_suspend_and_wake() {
+    let mut server = Server::new(real_engine());
+    let key = "first-session-identity";
+    let wake_key = "replacement-session-identity";
+    let first = server.sign(&workspace(ID, None, key));
+    server.request(TOKEN, Some(&first), 200);
+    wait_status(&server, ID, "running");
+    server.restart();
+    let call = |id: &str, token: &str, tool: &str, args: Value, code: u16| {
+        server.http(
+            &format!("tools/{id}"),
+            token,
+            "POST",
+            "/v1/tools",
+            &json!({"tool":tool,"arguments":args}).to_string(),
+            code,
+        )
+    };
+    call(ID, TOKEN, "read", json!({"path":"README"}), 401);
+    let read = call(ID, key, "read", json!({"path":"README"}), 200);
+    assert_eq!(read["stdout"], "Hello World!\n", "{read}");
+    let edit = call(
+        ID,
+        key,
+        "edit",
+        json!({"path":"README","oldText":"World","newText":"workspace"}),
+        200,
+    );
+    assert_eq!(edit["exit_code"], 0, "{edit}");
+    let hook = call(
+        ID,
+        key,
+        "write",
+        json!({"path":".agents/resume","content":"#!/bin/sh\necho resumed >ran\n"}),
+        200,
+    );
+    assert_eq!(hook["exit_code"], 0, "{hook}");
+    let run = call(
+        ID,
+        key,
+        "bash",
+        json!({"command":"chmod +x .agents/resume; git diff --name-only; echo command >&2; exit 19"}),
+        200,
+    );
+    assert_eq!(
+        run,
+        json!({"stdout":"README\n","stderr":"command\n","exit_code":19})
+    );
+    suspend(&server, ID);
+    assert!(UnixStream::connect(server.dir.path().join("tools").join(ID)).is_err());
+    let next = "22222222222222222222222222222222";
+    let wake = server.sign(&workspace(next, Some(ID), wake_key));
+    server.request(TOKEN, Some(&wake), 200);
+    wait_status(&server, next, "running");
+    call(next, key, "read", json!({"path":"README"}), 401);
+    let result = call(
+        next,
+        wake_key,
+        "bash",
+        json!({"command":"cat README ran"}),
+        200,
+    );
+    assert_eq!(result["stdout"], "Hello workspace!\nresumed\n", "{result}");
+    suspend(&server, next);
 }
 
 fn child_pid(parent: u32, matches: impl Fn(&[&str]) -> bool) -> u32 {

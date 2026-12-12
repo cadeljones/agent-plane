@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Deserialize)]
@@ -20,9 +20,68 @@ pub struct Lease {
     pub iat: u64,
     pub exp: u64,
     pub repository: String,
-    pub command: String,
+    pub command: Option<String>,
+    pub workspace: Option<Workspace>,
     pub cpus: u8,
     pub memory_mib: u32,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub id: String,
+    pub session_id: String,
+    pub project: String,
+    pub compartment: String,
+    pub token_sha256: String,
+    pub resume_from: Option<String>,
+}
+
+impl Workspace {
+    fn validate(&self, placement: &str) -> bool {
+        valid_id(&self.id)
+            && valid_id(&self.session_id)
+            && [&self.project, &self.compartment]
+                .iter()
+                .all(|s| !s.trim().is_empty() && s.len() <= 256)
+            && self.token_sha256.len() == 64
+            && self
+                .token_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && match &self.resume_from {
+                Some(previous) => {
+                    valid_id(previous) && previous != placement && self.id != placement
+                }
+                None => self.id == placement,
+            }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suspend {
+    aud: String,
+    sub: String,
+    iat: u64,
+    exp: u64,
+}
+
+impl Suspend {
+    pub fn verify(token: &str, key: &VerifyingKey, host: &str, id: &str) -> Result<()> {
+        let grant: Self = signed(token, key, "ap-suspend+jwt")?;
+        let time = now()?;
+        ensure!(
+            grant.aud == host
+                && grant.sub == id
+                && valid_id(id)
+                && grant.iat <= time
+                && time < grant.exp
+                && grant.exp - grant.iat <= 60,
+            "invalid suspension grant"
+        );
+        Ok(())
+    }
 }
 
 pub fn now() -> Result<u64> {
@@ -45,22 +104,23 @@ fn github_name(name: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
 
+fn signed<T: DeserializeOwned>(token: &str, key: &VerifyingKey, typ: &str) -> Result<T> {
+    let (message, signature) = token
+        .rsplit_once('.')
+        .ok_or_else(|| anyhow::anyhow!("missing signature"))?;
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature)?)?;
+    key.verify_strict(message.as_bytes(), &signature)?;
+    let (head, body) = message
+        .split_once('.')
+        .ok_or_else(|| anyhow::anyhow!("missing payload"))?;
+    let header: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(head)?)?;
+    ensure!(header.alg == "EdDSA" && header.typ == typ, "invalid header");
+    Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body)?)?)
+}
+
 impl Lease {
     pub async fn verify(token: &str, key: &VerifyingKey, host: &str) -> Result<Self> {
-        let (message, signature) = token
-            .rsplit_once('.')
-            .ok_or_else(|| anyhow::anyhow!("missing signature"))?;
-        let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature)?)?;
-        key.verify_strict(message.as_bytes(), &signature)?;
-        let (head, body) = message
-            .split_once('.')
-            .ok_or_else(|| anyhow::anyhow!("missing payload"))?;
-        let header: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(head)?)?;
-        ensure!(
-            header.alg == "EdDSA" && header.typ == "JWT",
-            "invalid header"
-        );
-        let lease: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body)?)?;
+        let lease: Self = signed(token, key, "JWT")?;
         ensure!(lease.aud == host && !host.is_empty(), "wrong host");
         ensure!(
             valid_id(&lease.sub) && valid_id(&lease.jti),
@@ -83,10 +143,13 @@ impl Lease {
             "invalid repository"
         );
         ensure!(
-            !lease.command.trim().is_empty()
-                && !lease.command.contains('\0')
-                && lease.command.len() <= 32768,
-            "invalid command"
+            match (&lease.command, &lease.workspace) {
+                (Some(command), None) =>
+                    !command.trim().is_empty() && !command.contains('\0') && command.len() <= 32768,
+                (None, Some(space)) => space.validate(&lease.sub),
+                _ => false,
+            },
+            "expected one command or workspace"
         );
         let issued_at = Duration::from_secs(lease.iat);
         let wait = issued_at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?);

@@ -205,7 +205,8 @@ impl Reservations {
             boot: self.boot.clone(),
             exp: lease.exp,
         };
-        let lock = prepare(&job, &claim, supervisor).map_err(internal)?;
+        let lock =
+            prepare(&job, &claim, supervisor, lease.workspace.is_some()).map_err(internal)?;
         self.operations.insert(claim.jti.clone(), digest);
         self.live.push(Live { job, claim });
         durable(&File::open("jobs").map_err(internal)?).map_err(internal)?;
@@ -213,12 +214,15 @@ impl Reservations {
     }
 }
 
-fn prepare(job: &Path, claim: &Claim, supervisor: &Path) -> Result<File> {
+fn prepare(job: &Path, claim: &Claim, supervisor: &Path, workspace: bool) -> Result<File> {
     let pending = TempDir::new_in("pending")?;
     let path = pending.path();
     let lock = File::create_new(path.join("active"))?;
     lock.try_lock()?;
     File::create_new(path.join("gate"))?;
+    if workspace {
+        File::create_new(path.join("workspace"))?;
+    }
     let file = File::create_new(path.join("claim"))?;
     serde_json::to_writer(&file, claim)?;
     durable(&file)?;
