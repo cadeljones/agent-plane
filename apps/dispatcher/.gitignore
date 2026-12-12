@@ -1,0 +1,5 @@
+/.bundle/
+/.env*
+/log/
+/storage/
+/vendor/
