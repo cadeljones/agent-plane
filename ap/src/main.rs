@@ -1,0 +1,187 @@
+mod client;
+mod install;
+mod nomad;
+mod services;
+mod worker;
+
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, DirBuilder, File, TryLockError},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Output},
+};
+
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+
+fn main() -> Result<ExitCode> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h") {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (home, args) = match args.as_slice() {
+        [flag, path, rest @ ..] if flag == "--home" => (Some(PathBuf::from(path)), rest),
+        _ => (None, args.as_slice()),
+    };
+    let action = match args {
+        [verb] if verb == "install" => Action::Install(nomad::Ports::new(14646)?),
+        [verb, flag, port] if verb == "install" && flag == "--port" => Action::Install(
+            nomad::Ports::new(port.parse().context("invalid HTTP port")?)?,
+        ),
+        [verb, opt, bundle, github, repo]
+            if verb == "deploy" && opt == "--bundle" && github == "--github" =>
+        {
+            Action::Deploy(Path::new(bundle), repo, None)
+        }
+        [verb, opt, bundle, github, repo, flag, path]
+            if verb == "deploy"
+                && opt == "--bundle"
+                && github == "--github"
+                && flag == "--worker" =>
+        {
+            Action::Deploy(Path::new(bundle), repo, Some(Path::new(path)))
+        }
+        [verb, opt, bundle] if verb == "worker" && opt == "--bundle" => {
+            Action::Worker(Path::new(bundle))
+        }
+        [verb, role, opt, bundle] if verb == "upgrade" && opt == "--bundle" => {
+            Action::Upgrade(role, Path::new(bundle))
+        }
+        [verb] if verb == "start" => Action::Start,
+        [verb] if verb == "status" => Action::Status,
+        [verb] if verb == "stop" => Action::Stop,
+        [verb, flag, repository, separator, command]
+            if verb == "run" && flag == "--github" && separator == "--" =>
+        {
+            Action::Run(repository, command)
+        }
+        [verb, id] if verb == "sandbox" => Action::Sandbox(id),
+        _ => bail!("{USAGE}"),
+    };
+    let home = match home {
+        Some(home) => home,
+        None => PathBuf::from(env::var_os("HOME").context("set HOME or pass --home")?)
+            .join(".agent-plane-appliance"),
+    };
+
+    let uid = unsafe { libc::geteuid() };
+    ensure!(uid != 0, "run ap as an unprivileged user");
+    unsafe { libc::umask(0o077) };
+    match action {
+        Action::Run(repository, command) => return client::run(&home, uid, repository, command),
+        Action::Sandbox(id) => return client::sandbox(&home, uid, id),
+        _ => (),
+    }
+
+    install::Release::host()?;
+    let (home, _lock) = lock_home(&home, uid, matches!(action, Action::Install(_)))?;
+    let root = home.join("cluster");
+    match action {
+        Action::Install(ports) => {
+            ensure!(
+                fs::read_dir(&home)?.next().is_none(),
+                "installation requires an empty appliance home; use start on an existing installation"
+            );
+            ports.ensure_available()?;
+            install::prepare(&home, &root, ports)?;
+            nomad::Appliance::open(root)?.start()
+        }
+        Action::Deploy(bundle, repo, target) => {
+            let worker = target.map(worker::Worker::load).transpose()?;
+            nomad::Appliance::open(root)?.deploy(bundle, repo, worker)
+        }
+        Action::Worker(bundle) => {
+            nomad::Appliance::open(root)?.enroll(bundle, worker::Enrollment::receive()?)
+        }
+        Action::Upgrade(role, bundle) => nomad::Appliance::open(root)?.upgrade(role, bundle),
+        Action::Start => nomad::Appliance::open(root)?.start(),
+        Action::Status => nomad::Appliance::open(root)?.status(),
+        Action::Stop => nomad::Appliance::open(root)?.stop(),
+        Action::Run(..) | Action::Sandbox(_) => unreachable!(),
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
+enum Action<'a> {
+    Install(nomad::Ports),
+    Deploy(&'a Path, &'a str, Option<&'a Path>),
+    Worker(&'a Path),
+    Upgrade(&'a str, &'a Path),
+    Start,
+    Status,
+    Stop,
+    Run(&'a str, &'a str),
+    Sandbox(&'a str),
+}
+
+fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {
+    ensure!(
+        home.is_absolute(),
+        "appliance home must be an absolute path"
+    );
+    let name = home
+        .file_name()
+        .context("appliance home requires a directory name")?;
+    let parent = home
+        .parent()
+        .context("appliance home requires a parent directory")?;
+    let home = parent.canonicalize()?.join(name);
+    ensure!(
+        home.to_str()
+            .is_some_and(|path| !path.chars().any(char::is_control)),
+        "appliance home must be UTF-8 without control characters"
+    );
+    if install {
+        match DirBuilder::new().mode(0o700).create(&home) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error).context("creating appliance home"),
+        }
+    }
+    let meta =
+        fs::symlink_metadata(&home).context("opening appliance home; run ap install first")?;
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o777 == 0o700 && meta.uid() == uid,
+        "appliance home must be a directory owned by the current user with mode 0700"
+    );
+    let lock = File::open(&home)?;
+    match lock.try_lock() {
+        Ok(()) => Ok((home, lock)),
+        Err(TryLockError::WouldBlock) => bail!("another ap command is using this appliance home"),
+        Err(TryLockError::Error(error)) => Err(error).context("locking appliance home"),
+    }
+}
+
+fn command(root: &Path, program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", root)
+        .env("TMPDIR", root.join("tmp"))
+        .env("LC_ALL", "C");
+    command
+}
+
+fn run(command: &mut Command) -> Result<String> {
+    let program = command.get_program().to_owned();
+    let output = command
+        .output()
+        .with_context(|| format!("running {program:?}"))?;
+    checked_output(&program.to_string_lossy(), output)
+}
+
+fn checked_output(program: &str, output: Output) -> Result<String> {
+    ensure!(
+        output.status.success(),
+        "{program} exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}

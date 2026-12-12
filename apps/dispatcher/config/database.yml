@@ -1,0 +1,7 @@
+<%= Rails.env %>:
+  adapter: sqlite3
+  database: <%= File.join(ENV.fetch("DISPATCHER_DATA_DIR", "storage"), "#{Rails.env}.sqlite3").to_json %>
+  max_connections: 5
+  timeout: 5000
+  pragmas:
+    synchronous: full
