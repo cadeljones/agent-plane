@@ -1,3 +1,4 @@
+mod client;
 mod install;
 mod nomad;
 
@@ -9,16 +10,16 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] start|status|stop\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
     if matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h") {
         println!("{USAGE}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let (home, args) = match args.as_slice() {
         [flag, path, rest @ ..] if flag == "--home" => (Some(PathBuf::from(path)), rest),
@@ -32,9 +33,14 @@ fn main() -> Result<()> {
         [verb] if verb == "start" => Action::Start,
         [verb] if verb == "status" => Action::Status,
         [verb] if verb == "stop" => Action::Stop,
+        [verb, flag, repository, separator, command]
+            if verb == "run" && flag == "--github" && separator == "--" =>
+        {
+            Action::Run(repository, command)
+        }
+        [verb, id] if verb == "sandbox" => Action::Sandbox(id),
         _ => bail!("{USAGE}"),
     };
-    install::Release::host()?;
     let home = match home {
         Some(home) => home,
         None => PathBuf::from(env::var_os("HOME").context("set HOME or pass --home")?)
@@ -44,6 +50,13 @@ fn main() -> Result<()> {
     let uid = unsafe { libc::geteuid() };
     ensure!(uid != 0, "run ap as an unprivileged user");
     unsafe { libc::umask(0o077) };
+    match action {
+        Action::Run(repository, command) => return client::run(&home, uid, repository, command),
+        Action::Sandbox(id) => return client::sandbox(&home, uid, id),
+        _ => (),
+    }
+
+    install::Release::host()?;
     let (home, _lock) = lock_home(&home, uid, matches!(action, Action::Install(_)))?;
     let root = home.join("cluster");
     match action {
@@ -59,14 +72,18 @@ fn main() -> Result<()> {
         Action::Start => nomad::Appliance::open(root)?.start(),
         Action::Status => nomad::Appliance::open(root)?.status(),
         Action::Stop => nomad::Appliance::open(root)?.stop(),
-    }
+        Action::Run(..) | Action::Sandbox(_) => unreachable!(),
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
-enum Action {
+enum Action<'a> {
     Install(nomad::Ports),
     Start,
     Status,
     Stop,
+    Run(&'a str, &'a str),
+    Sandbox(&'a str),
 }
 
 fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {
