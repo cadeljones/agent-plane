@@ -1,0 +1,143 @@
+use crate::{engine, lease::Lease};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::Path,
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::sleep,
+};
+
+const IMAGE: &str =
+    "buildpack-deps@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d";
+const LIMIT: usize = 256 * 1024;
+const START: &str = r#"cat >/tmp/ap-command
+test "$(wc -c </tmp/ap-command)" = "$2"
+printf 'ap:guest-ready\n' >&2
+git clone --quiet --depth 1 "$1" /workspace/repo </dev/null
+cd /workspace/repo
+exec /bin/sh /tmp/ap-command </dev/null"#;
+
+#[derive(Deserialize, Serialize)]
+pub struct Output {
+    pub exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    pub fn failure(reason: &str) -> Self {
+        Self {
+            exit_code: 125,
+            stdout: String::new(),
+            stderr: reason.to_owned(),
+        }
+    }
+}
+
+async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        let keep = n.min(LIMIT.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&buf[..keep]);
+        if keep < n && bytes.len() == LIMIT {
+            bytes.extend_from_slice(b"\n[output truncated]\n");
+        }
+    }
+}
+
+async fn expiry(deadline: SystemTime) {
+    while let Ok(left) = deadline.duration_since(SystemTime::now()) {
+        sleep(left.min(Duration::from_millis(250))).await;
+    }
+}
+
+pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
+    let home = engine::State::path(job);
+    let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
+    let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
+    ensure!(seconds > 0, "lease too short to start");
+    let entry = job.join(engine::ENTRY);
+    let mut child = Command::new(&entry)
+        .current_dir(&home)
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("TMPDIR", home.join("tmp"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("SMOLVM_BOOT_BINARY", &entry)
+        .env("SMOLVM_IMAGE_SEEDS", "0")
+        .env("AP_RUNTIME_SMOLVM", smolvm)
+        .args([
+            "machine",
+            "run",
+            "--image",
+            IMAGE,
+            "--block-private",
+            "--allow-host",
+            "github.com",
+            "--storage",
+            "2",
+            "--overlay",
+            "2",
+            "--cpus",
+            &lease.cpus.to_string(),
+            "--mem",
+            &lease.memory_mib.to_string(),
+            "--timeout",
+            &format!("{seconds}s"),
+            "-i",
+            "--",
+            "/bin/sh",
+            "-ec",
+            START,
+            "sh",
+            &format!("https://github.com/{}.git", lease.repository),
+            &lease.command.len().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let mut input = child.stdin.take().context("missing stdin")?;
+    let output = child.stdout.take().context("missing stdout")?;
+    let errors = child.stderr.take().context("missing stderr")?;
+    let send = async move { input.write_all(lease.command.as_bytes()).await };
+    let finish = async { tokio::join!(child.wait(), send, drain(output), drain(errors)) };
+    tokio::select! {
+        biased;
+        _ = expiry(deadline) => {
+            child.kill().await?;
+            Ok(Output::failure("compute lease expired"))
+        }
+        (status, sent, stdout, stderr) = finish => {
+            let status = status?;
+            if SystemTime::now() >= deadline {
+                return Ok(Output::failure("compute lease expired"));
+            }
+            let stderr = stderr?;
+            let text = String::from_utf8_lossy(&stderr);
+            let Some((_, guest_errors)) = text.split_once("ap:guest-ready\n") else {
+                return Ok(Output::failure("sandbox failed to start"));
+            };
+            sent?;
+            Ok(Output {
+                exit_code: status.code().unwrap_or(125),
+                stdout: String::from_utf8_lossy(&stdout?).into_owned(),
+                stderr: guest_errors.to_owned(),
+            })
+        }
+    }
+}

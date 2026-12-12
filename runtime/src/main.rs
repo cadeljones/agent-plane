@@ -1,0 +1,291 @@
+mod engine;
+mod lease;
+mod machine;
+mod reservations;
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+};
+use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
+use lease::{Lease, valid_id};
+use machine::Output;
+use reservations::{Claim, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, finish, reconcile};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path as FsPath, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    host_id: String,
+    smolvm: PathBuf,
+    max_cpus: Option<u32>,
+    max_memory_mib: Option<u32>,
+}
+
+struct Runtime {
+    config: Config,
+    key: VerifyingKey,
+    authorization: [u8; 32],
+    boot: String,
+    executable: PathBuf,
+    reservations: Mutex<Reservations>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    lease: String,
+}
+
+#[derive(Serialize)]
+struct Sandbox {
+    sandbox_id: String,
+    status: &'static str,
+    #[serde(flatten)]
+    output: Option<Output>,
+}
+
+type ApiResult = Result<Json<Sandbox>, StatusCode>;
+
+fn internal(error: impl std::fmt::Display) -> StatusCode {
+    eprintln!("runtime: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+async fn authenticate(
+    State(runtime): State<Arc<Runtime>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let mut headers = req.headers().get_all(AUTHORIZATION).iter();
+    let actual = headers.next().ok_or(StatusCode::UNAUTHORIZED)?;
+    let hash = Sha256::digest(actual.as_bytes());
+    if headers.next().is_some() || !bool::from(runtime.authorization.ct_eq(&hash)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
+}
+
+async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> ApiResult {
+    if !valid_id(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let job = FsPath::new("jobs").join(&id);
+    if !job.try_exists().map_err(internal)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let claim = Claim::read(&job).map_err(internal)?;
+    let output = reconcile(&job, &claim, &runtime.boot).map_err(internal)?;
+    Ok(Json(Sandbox {
+        sandbox_id: id,
+        status: if output.is_some() {
+            "exited"
+        } else {
+            "running"
+        },
+        output,
+    }))
+}
+
+async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
+    let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let id = lease.sub.clone();
+    let lock = runtime.reservations.lock().map_err(internal)?.reserve(
+        &lease,
+        &body.lease,
+        runtime.config.max_cpus.unwrap_or(MAX_CPUS),
+        runtime.config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB),
+        &runtime.executable,
+    )?;
+    if let Some(lock) = lock {
+        let mut child = Command::new(&runtime.executable)
+            .args([".", "supervise", &id])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(lock))
+            .process_group(0)
+            .spawn()
+            .map_err(internal)?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        tokio::spawn(async move {
+            if let Err(error) = input.write_all(body.lease.as_bytes()).await {
+                internal(error);
+            }
+            drop(input);
+            match child.wait().await {
+                Ok(exit) if exit.success() => (),
+                Ok(exit) => {
+                    internal(exit);
+                }
+                Err(e) => {
+                    internal(e);
+                }
+            }
+        });
+    }
+    let mut response = status(State(runtime), Path(id)).await?;
+    response.0.output = None;
+    Ok(response)
+}
+
+async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
+    ensure!(valid_id(id), "invalid sandbox ID");
+    let job = env::current_dir()?.join("jobs").join(id);
+    let claim = Claim::read(&job)?;
+    let start = async {
+        let mut signed = String::new();
+        io::stdin().take(65537).read_to_string(&mut signed)?;
+        let lease = Lease::verify(&signed, &key, &config.host_id).await?;
+        ensure!(
+            lease.sub == id && claim.matches(&lease, &signed),
+            "lease does not match its claim"
+        );
+        machine::run(&job, &config.smolvm, lease).await
+    };
+    let output = match start.await {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("sandbox {id}: {error}");
+            Output::failure(if lease::now()? >= claim.exp {
+                "compute lease expired"
+            } else {
+                "sandbox failed to start"
+            })
+        }
+    };
+    while !finish(&job, &claim, true, &output)? {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args_os();
+    let executable = PathBuf::from(args.next().context("missing executable")?);
+    if executable
+        .file_name()
+        .is_some_and(|name| name == engine::ENTRY)
+    {
+        return engine::enter(&executable, args);
+    }
+    serve(args)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let dir = args
+        .next()
+        .context("usage: ap-runtime <private directory>")?;
+    env::set_current_dir(&dir)?;
+    let meta = fs::metadata(".")?;
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        uid != 0 && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "use a private directory owned by a non-root user"
+    );
+    let config: Config = serde_json::from_slice(&fs::read("runtime.json")?)?;
+    ensure!(
+        config.smolvm.is_absolute()
+            && config.smolvm.is_file()
+            && !config.host_id.is_empty()
+            && (1..=MAX_CPUS).contains(&config.max_cpus.unwrap_or(MAX_CPUS))
+            && (1..=MAX_MEMORY_MIB).contains(&config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB)),
+        "invalid runtime configuration"
+    );
+    let key = VerifyingKey::from_public_key_pem(&fs::read_to_string("broker.pem")?)?;
+    if let Some(mode) = args.next() {
+        let id = args.next().context("missing sandbox ID")?;
+        ensure!(
+            mode == "supervise" && args.next().is_none(),
+            "unknown arguments"
+        );
+        return supervise(config, key, id.to_str().context("invalid sandbox ID")?).await;
+    }
+    let lock = File::create("runtime.lock")?;
+    lock.try_lock()
+        .context("another runtime owns this directory")?;
+    for dir in ["jobs", "pending", engine::IMAGE_CACHE] {
+        fs::create_dir_all(dir)?;
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "unexpected runtime directory at {dir}"
+        );
+    }
+    engine::check_version(&config.smolvm)?;
+    let boot = engine::boot_id()?;
+    let executable = env::current_exe()?;
+    durable(&File::open(".")?)?;
+    let reservations = Mutex::new(Reservations::open(boot.clone())?);
+    let token = fs::read_to_string("provisioner.token")?;
+    let token = token.trim();
+    ensure!(
+        token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid provisioner token"
+    );
+    let authorization = Sha256::digest(format!("Bearer {token}")).into();
+    let runtime = Arc::new(Runtime {
+        config,
+        key,
+        authorization,
+        boot,
+        executable,
+        reservations,
+    });
+    let reaper = runtime.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match reaper.reservations.lock() {
+                Ok(mut reservations) => reservations.reap(),
+                Err(error) => {
+                    internal(error);
+                    return;
+                }
+            }
+        }
+    });
+    let routes = Router::new()
+        .route("/v1/sandboxes", post(launch))
+        .route("/v1/sandboxes/{id}", get(status))
+        .layer(DefaultBodyLimit::max(65536))
+        .layer(middleware::from_fn_with_state(
+            runtime.clone(),
+            authenticate,
+        ))
+        .with_state(runtime);
+    if fs::exists("runtime.sock")? {
+        ensure!(
+            fs::symlink_metadata("runtime.sock")?
+                .file_type()
+                .is_socket(),
+            "unexpected file at runtime.sock"
+        );
+        fs::remove_file("runtime.sock")?;
+    }
+    let listener = UnixListener::bind("runtime.sock")?;
+    axum::serve(listener, routes).await?;
+    Ok(())
+}

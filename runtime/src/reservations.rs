@@ -1,0 +1,259 @@
+use crate::{
+    engine, internal,
+    lease::{self, Lease, valid_id},
+    machine::Output,
+};
+use anyhow::{Context, Result, ensure};
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
+use tempfile::{NamedTempFile, TempDir};
+
+pub const MAX_CPUS: u32 = 8;
+pub const MAX_MEMORY_MIB: u32 = 16 * 1024;
+const PENDING_RESULT: &str = "pending-result";
+const RESULT: &str = "result";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Claim {
+    jti: String,
+    digest: [u8; 32],
+    cpus: u32,
+    memory_mib: u32,
+    pub boot: String,
+    pub exp: u64,
+    pub engine: engine::State,
+}
+
+impl Claim {
+    pub fn read(job: &Path) -> Result<Self> {
+        ensure!(
+            fs::symlink_metadata(job)?.is_dir(),
+            "unexpected runtime job directory"
+        );
+        let claim: Self = serde_json::from_slice(&fs::read(job.join("claim"))?)?;
+        ensure!(
+            valid_id(&claim.jti)
+                && engine::valid_boot_id(&claim.boot)
+                && (1..=4).contains(&claim.cpus)
+                && (256..=4096).contains(&claim.memory_mib),
+            "invalid runtime claim"
+        );
+        Ok(claim)
+    }
+
+    pub fn matches(&self, lease: &Lease, signed: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(signed.as_bytes()).into();
+        self.digest == digest && self.jti == lease.jti && self.exp == lease.exp
+    }
+}
+
+struct Live {
+    job: PathBuf,
+    claim: Claim,
+}
+
+pub struct Reservations {
+    boot: String,
+    operations: HashMap<String, [u8; 32]>,
+    live: Vec<Live>,
+}
+
+fn unlocked(lock: &File) -> io::Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+pub fn durable(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()
+}
+
+fn read_result(job: &Path) -> Result<Option<Output>> {
+    match fs::read(job.join(RESULT)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn ending(job: &Path) -> Result<bool> {
+    Ok(job.join(RESULT).try_exists()? || job.join(PENDING_RESULT).try_exists()?)
+}
+
+fn stage_result(job: &Path, output: &Output) -> Result<()> {
+    let mut file = NamedTempFile::new_in(job)?;
+    serde_json::to_writer(&mut file, output)?;
+    durable(file.as_file())?;
+    file.persist_noclobber(job.join(PENDING_RESULT))?;
+    durable(&File::open(job)?)?;
+    Ok(())
+}
+
+pub fn finish(job: &Path, claim: &Claim, same_boot: bool, output: &Output) -> Result<bool> {
+    let Some(_gate) = engine::idle_gate(job, same_boot)? else {
+        return Ok(false);
+    };
+    if job.join(RESULT).try_exists()? {
+        return Ok(true);
+    }
+    let pending = job.join(PENDING_RESULT);
+    if !pending.try_exists()? {
+        stage_result(job, output)?;
+    }
+    if same_boot && !engine::stop_cli(job)? {
+        return Ok(false);
+    }
+    claim
+        .engine
+        .cleanup(job)
+        .with_context(|| format!("cleaning engine state for {}", job.display()))?;
+    fs::rename(pending, job.join(RESULT))?;
+    durable(&File::open(job)?)?;
+    Ok(true)
+}
+
+pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Output>> {
+    if let Some(output) = read_result(job)? {
+        return Ok(Some(output));
+    }
+    let old_boot = claim.boot != boot;
+    let expired = lease::now()? >= claim.exp;
+    let supervisor = File::open(job.join("active"))?;
+    if !old_boot && !expired && !unlocked(&supervisor)? && !ending(job)? {
+        return read_result(job);
+    }
+    let output = Output::failure(if old_boot {
+        "sandbox interrupted by host restart"
+    } else if expired {
+        "compute lease expired"
+    } else {
+        "sandbox supervisor lost"
+    });
+    if finish(job, claim, !old_boot, &output)? {
+        return read_result(job);
+    }
+    Ok(None)
+}
+
+impl Reservations {
+    pub fn open(boot: String) -> Result<Self> {
+        let mut reservations = Self {
+            boot,
+            operations: HashMap::new(),
+            live: Vec::new(),
+        };
+        for entry in fs::read_dir("jobs")? {
+            let entry = entry?;
+            ensure!(
+                entry.file_name().to_str().is_some_and(valid_id) && entry.file_type()?.is_dir(),
+                "unexpected runtime job directory"
+            );
+            let job = entry.path();
+            let claim = Claim::read(&job)?;
+            ensure!(
+                reservations
+                    .operations
+                    .insert(claim.jti.clone(), claim.digest)
+                    .is_none(),
+                "duplicate runtime operation"
+            );
+            reservations.live.push(Live { job, claim });
+        }
+        reservations.reap();
+        Ok(reservations)
+    }
+
+    pub fn reap(&mut self) {
+        self.live
+            .retain(|live| match reconcile(&live.job, &live.claim, &self.boot) {
+                Ok(output) => output.is_none(),
+                Err(error) => {
+                    internal(error);
+                    true
+                }
+            });
+    }
+
+    pub fn reserve(
+        &mut self,
+        lease: &Lease,
+        signed: &str,
+        max_cpus: u32,
+        max_memory_mib: u32,
+        supervisor: &Path,
+    ) -> Result<Option<File>, StatusCode> {
+        let job = Path::new("jobs").join(&lease.sub);
+        let digest: [u8; 32] = Sha256::digest(signed.as_bytes()).into();
+        if let Some(existing) = self.operations.get(&lease.jti) {
+            return if *existing == digest {
+                Ok(None)
+            } else {
+                Err(StatusCode::CONFLICT)
+            };
+        }
+        if lease::now().map_err(internal)? >= lease.exp {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if job.try_exists().map_err(internal)? {
+            return Err(StatusCode::CONFLICT);
+        }
+        self.reap();
+        let mut cpus = u32::from(lease.cpus);
+        let mut memory_mib = lease.memory_mib;
+        for live in &self.live {
+            cpus = cpus.saturating_add(live.claim.cpus);
+            memory_mib = memory_mib.saturating_add(live.claim.memory_mib);
+        }
+        if cpus > max_cpus || memory_mib > max_memory_mib {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let pending = TempDir::new_in("pending").map_err(internal)?;
+        let claim = Claim {
+            jti: lease.jti.clone(),
+            digest,
+            cpus: lease.cpus.into(),
+            memory_mib: lease.memory_mib,
+            boot: self.boot.clone(),
+            exp: lease.exp,
+            engine: engine::State::prepare(pending.path()).map_err(internal)?,
+        };
+        let lock = prepare(pending.path(), &job, &claim, supervisor).map_err(internal)?;
+        self.operations.insert(claim.jti.clone(), digest);
+        self.live.push(Live { job, claim });
+        durable(&File::open("jobs").map_err(internal)?).map_err(internal)?;
+        Ok(Some(lock))
+    }
+}
+
+fn prepare(path: &Path, job: &Path, claim: &Claim, supervisor: &Path) -> Result<File> {
+    let lock = File::create_new(path.join("active"))?;
+    lock.try_lock()?;
+    File::create_new(path.join("gate"))?;
+    let file = File::create_new(path.join("claim"))?;
+    serde_json::to_writer(&file, claim)?;
+    durable(&file)?;
+    symlink(supervisor, path.join(engine::ENTRY))?;
+    durable(&File::open(path)?)?;
+    fs::rename(path, job)?;
+    Ok(lock)
+}
