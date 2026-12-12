@@ -2,13 +2,14 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey, pkcs8::DecodePrivateKey};
 use http::{
-    Uri,
+    StatusCode, Uri,
     header::{AUTHORIZATION, HeaderValue},
 };
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
+    error::Error as _,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::Ipv6Addr,
@@ -25,6 +26,7 @@ const LEASE_SECONDS: u64 = 300;
 const WAIT_LIMIT: Duration = Duration::from_secs(LEASE_SECONDS + 10);
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_POLL_RETRIES: u8 = 5;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -51,15 +53,18 @@ impl ClientConfig {
             .all(|value| !value.trim().is_empty()),
             "client.json launch bindings cannot be blank"
         );
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let issued_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs()
+            .saturating_sub(2);
         let claims = json!({
             "aud": self.broker_id,
             "jti": Uuid::new_v4().simple().to_string(),
             "project": self.project,
             "compartment": self.compartment,
             "policy_revision": self.policy_revision,
-            "iat": now,
-            "exp": now + 120,
+            "iat": issued_at,
+            "exp": issued_at + 120,
             "repository": self.repository,
             "command": command,
             "cpus": 1,
@@ -204,7 +209,8 @@ impl Dispatcher {
             .timeout(REQUEST_LIMIT)
             .json(&json!({ "launch": launch }))
             .send();
-        let receipt: LaunchReceipt = read_response("launch", response)?;
+        let receipt: LaunchReceipt =
+            read_response(response).map_err(|error| error.for_operation("launch"))?;
         ensure!(
             valid_id(&receipt.sandbox_id),
             "Dispatcher returned an invalid sandbox ID"
@@ -212,32 +218,38 @@ impl Dispatcher {
         Ok(receipt.sandbox_id)
     }
 
-    fn inspect(&self, id: &str, timeout: Duration) -> Result<SandboxStatus> {
+    fn inspect(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> std::result::Result<SandboxStatus, DispatcherError> {
         let response = self
             .client
             .get(format!("{}{SANDBOXES}/{id}", self.origin))
             .header(AUTHORIZATION, self.authorization.clone())
             .timeout(timeout)
             .send();
-        let sandbox: Sandbox = read_response("status lookup", response)?;
-        ensure!(
-            sandbox.sandbox_id == id,
-            "Dispatcher returned a mismatched sandbox ID"
-        );
+        let sandbox: Sandbox = read_response(response)?;
+        if sandbox.sandbox_id != id {
+            return Err(DispatcherError::MismatchedId);
+        }
         Ok(sandbox.status)
     }
 
     fn wait(&self, id: &str, limit: Duration) -> Result<SandboxStatus> {
         let deadline = Instant::now() + limit;
+        let mut retries = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(
                 !remaining.is_zero(),
                 "timed out waiting for sandbox {id}; use ap sandbox {id} to check again"
             );
-            let status = self.inspect(id, remaining.min(REQUEST_LIMIT))?;
-            if !matches!(status, SandboxStatus::Running) {
-                return Ok(status);
+            match self.inspect(id, remaining.min(REQUEST_LIMIT)) {
+                Ok(SandboxStatus::Running) => retries = 0,
+                Ok(status) => return Ok(status),
+                Err(error) if retries < MAX_POLL_RETRIES && error.is_retryable() => retries += 1,
+                Err(error) => return Err(error.for_operation("status lookup")),
             }
             thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -295,32 +307,89 @@ fn dispatcher_origin(input: &str) -> Result<String> {
     Ok(format!("{scheme}://{authority}"))
 }
 
+enum DispatcherError {
+    Request(reqwest::Error),
+    Status(StatusCode),
+    Body,
+    OversizedBody,
+    InvalidJson,
+    MismatchedId,
+}
+
+impl DispatcherError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Request(error) if error.is_timeout() => true,
+            Self::Request(error) => {
+                let mut source = error.source();
+                while let Some(cause) = source {
+                    if let Some(io) = cause.downcast_ref::<io::Error>() {
+                        return matches!(
+                            io.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::NetworkDown
+                                | io::ErrorKind::NetworkUnreachable
+                                | io::ErrorKind::HostUnreachable
+                                | io::ErrorKind::NotConnected
+                                | io::ErrorKind::NotFound
+                                | io::ErrorKind::UnexpectedEof
+                        );
+                    }
+                    source = cause.source();
+                }
+                error.is_request() && !error.is_connect()
+            }
+            Self::Status(status) => matches!(
+                *status,
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ),
+            Self::Body => true,
+            Self::OversizedBody | Self::InvalidJson | Self::MismatchedId => false,
+        }
+    }
+
+    fn for_operation(self, operation: &str) -> anyhow::Error {
+        match self {
+            Self::Request(error) if error.is_timeout() => {
+                anyhow::anyhow!("Dispatcher {operation} timed out")
+            }
+            Self::Request(_) => anyhow::anyhow!("Dispatcher {operation} request failed"),
+            Self::Status(status) => {
+                anyhow::anyhow!("Dispatcher {operation} returned HTTP {}", status.as_u16())
+            }
+            Self::Body => anyhow::anyhow!("Dispatcher {operation} response could not be read"),
+            Self::OversizedBody => anyhow::anyhow!("Dispatcher {operation} response is too large"),
+            Self::InvalidJson => {
+                anyhow::anyhow!("Dispatcher {operation} response could not be read as valid JSON")
+            }
+            Self::MismatchedId => anyhow::anyhow!("Dispatcher returned a mismatched sandbox ID"),
+        }
+    }
+}
+
 fn read_response<T: DeserializeOwned>(
-    operation: &str,
     response: reqwest::Result<Response>,
-) -> Result<T> {
-    let response = match response {
-        Ok(response) => response,
-        Err(error) if error.is_timeout() => bail!("Dispatcher {operation} timed out"),
-        Err(_) => bail!("Dispatcher {operation} request failed"),
-    };
-    ensure!(
-        response.status().is_success(),
-        "Dispatcher {operation} returned HTTP {}",
-        response.status().as_u16()
-    );
+) -> std::result::Result<T, DispatcherError> {
+    let response = response.map_err(DispatcherError::Request)?;
+    if !response.status().is_success() {
+        return Err(DispatcherError::Status(response.status()));
+    }
     let mut body = Vec::new();
     response
         .take(MAX_RESPONSE_BYTES + 1)
         .read_to_end(&mut body)
-        .map_err(|_| anyhow::anyhow!("Dispatcher {operation} response could not be read"))?;
-    ensure!(
-        body.len() as u64 <= MAX_RESPONSE_BYTES,
-        "Dispatcher {operation} response is too large"
-    );
-    serde_json::from_slice(&body).map_err(|_| {
-        anyhow::anyhow!("Dispatcher {operation} response could not be read as valid JSON")
-    })
+        .map_err(|_| DispatcherError::Body)?;
+    if body.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(DispatcherError::OversizedBody);
+    }
+    serde_json::from_slice(&body).map_err(|_| DispatcherError::InvalidJson)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -411,7 +480,10 @@ pub fn sandbox(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
     let dispatcher = Dispatcher::open(&home, &config)?;
-    report(id, dispatcher.inspect(id, REQUEST_LIMIT)?)
+    let status = dispatcher
+        .inspect(id, REQUEST_LIMIT)
+        .map_err(|error| error.for_operation("status lookup"))?;
+    report(id, status)
 }
 
 #[cfg(test)]
@@ -437,7 +509,10 @@ mod tests {
             )
             .err()
             .expect("a stalled request should time out");
-        assert_eq!(error.to_string(), "Dispatcher status lookup timed out");
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for sandbox 4547abb6cb6945be9ab06ddab9cb5775; use ap sandbox 4547abb6cb6945be9ab06ddab9cb5775 to check again"
+        );
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

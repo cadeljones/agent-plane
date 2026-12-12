@@ -10,7 +10,7 @@ use std::{
         net::UnixListener,
     },
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -70,6 +70,36 @@ impl Lab {
             .env_remove("NO_PROXY")
             .env_remove("no_proxy");
         command
+    }
+
+    fn start_run(&self) -> Child {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        write_private(
+            &self.home.path().join("operator-private.pem"),
+            &key.to_pkcs8_pem(Default::default()).unwrap(),
+        );
+        self.ap(&["run", "--github", REPO, "--", "exit 4"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn finish_without_another_request(&self, mut child: Child) -> Output {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if self.dispatcher.accept().is_ok() || Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("client did not finish without another Dispatcher request");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            self.dispatcher.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        child.wait_with_output().unwrap()
     }
 
     fn request(&self, expected_path: &str) -> (TcpStream, String) {
@@ -197,7 +227,7 @@ fn run_signs_broker_claims_polls_without_home_lock_and_relays_the_command_result
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    assert!((before..=now).contains(&issued));
+    assert!((before - 2..=now - 2).contains(&issued));
     assert_eq!(
         claims,
         json!({
@@ -257,6 +287,109 @@ fn run_signs_broker_claims_polls_without_home_lock_and_relays_the_command_result
     assert_eq!(recovered.stdout, output.stdout);
     assert_eq!(recovered.stderr, remaining.as_bytes());
     assert!(!lab.home.path().join("cluster").exists());
+}
+
+#[test]
+fn run_recovers_from_interrupted_and_overloaded_status_lookups_without_relaunching() {
+    let lab = Lab::new();
+    let mut child = lab.start_run();
+    let (request, _) = lab.request("POST /v1/sandboxes");
+    respond(request, "200 OK", "", json!({"sandbox_id": ID}));
+
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let status_path = format!("GET /v1/sandboxes/{ID}");
+    let (request, _) = lab.request(&status_path);
+    let mut early = String::new();
+    stderr.read_line(&mut early).unwrap();
+    assert_eq!(early, format!("Sandbox: {ID}\n"));
+    drop(request);
+    let (mut request, _) = lab.request(&status_path);
+    request
+        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100\r\n\r\n{")
+        .unwrap();
+    drop(request);
+    for status in [
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "429 Too Many Requests",
+    ] {
+        let (request, _) = lab.request(&status_path);
+        respond(request, status, "", json!({}));
+    }
+    let (request, _) = lab.request(&status_path);
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id": ID, "status": "exited", "exit_code": 4, "stdout": "done\n", "stderr": ""}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stdout, b"done\n");
+    assert_eq!(stderr.read_line(&mut early).unwrap(), 0);
+}
+
+#[test]
+fn run_stops_after_five_retries_and_preserves_the_sandbox_id() {
+    let lab = Lab::new();
+    let child = lab.start_run();
+    let (request, _) = lab.request("POST /v1/sandboxes");
+    respond(request, "200 OK", "", json!({"sandbox_id": ID}));
+    for _ in 0..6 {
+        let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+        respond(request, "504 Gateway Timeout", "", json!({}));
+    }
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output
+            .stderr
+            .starts_with(format!("Sandbox: {ID}\n").as_bytes())
+    );
+    failure(output, "Dispatcher status lookup returned HTTP 504");
+}
+
+#[test]
+fn run_does_not_retry_permanent_status_lookup_failures() {
+    for status in [
+        "401 Unauthorized",
+        "403 Forbidden",
+        "404 Not Found",
+        "500 Internal Server Error",
+    ] {
+        let lab = Lab::new();
+        let child = lab.start_run();
+        let (request, _) = lab.request("POST /v1/sandboxes");
+        respond(request, "200 OK", "", json!({"sandbox_id": ID}));
+        let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+        respond(request, status, "", json!({}));
+        let output = lab.finish_without_another_request(child);
+        assert!(
+            output
+                .stderr
+                .starts_with(format!("Sandbox: {ID}\n").as_bytes())
+        );
+        failure(
+            output,
+            &format!("Dispatcher status lookup returned HTTP {}", &status[..3]),
+        );
+    }
+}
+
+#[test]
+fn run_does_not_retry_a_failed_launch() {
+    for disconnected in [false, true] {
+        let lab = Lab::new();
+        let child = lab.start_run();
+        let (request, _) = lab.request("POST /v1/sandboxes");
+        let message = if disconnected {
+            drop(request);
+            "Dispatcher launch request failed"
+        } else {
+            respond(request, "503 Service Unavailable", "", json!({}));
+            "Dispatcher launch returned HTTP 503"
+        };
+        failure(lab.finish_without_another_request(child), message);
+    }
 }
 
 #[test]
