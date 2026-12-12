@@ -11,7 +11,7 @@ It owns:
 - Notifications out: finished, needs input, needs approval, failed—for invocations and for one-shot sandboxes. Goes to clients that support them, or to the session that requested a sandbox.
 - The state of its sessions' access requests, as the access broker reports them. An invocation waiting on one is in needs approval.
 - Tunnels and adapts clients to send and receive results of invocations to their harnesses.
-- Session and sandbox identities. The dispatcher is the only component that knows which session or sandbox is about to start, so at launch it asks the access broker to open the session's identity with its template's grants, and the sandbox's identity with its template's sandbox grants, both within [the dispatcher's ceiling](6_capabilities.md#who-grants). For an additional or standalone sandbox, it opens a separate sandbox identity with the template's sandbox grants (or a narrower subset). It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch. When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed.
+- Session and sandbox identities. The dispatcher is the only component that knows which session or sandbox is about to start, so at launch it forwards the authenticated launch and policy reference to the [access broker](6_capabilities.md#who-grants), which verifies them, opens both identities and issues their grants. For an additional or standalone sandbox, it opens a separate sandbox identity with the template's sandbox grants (or a narrower subset). It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch. When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed.
 - Intercom state and discovery, similar to `pi-intercom`.
 
 It hands each launch and standalone sandbox request, with its identities and model route, to the provisioner. When a terminal client asks to attach, it returns an attach handle and tunnels the connection to that one pane. No client reaches a harness host any other way.
@@ -25,7 +25,7 @@ A client starts a session with as little as a repository and a prompt. The dispa
 
 A project is declared only when a rule's defaults are not enough, such as for several repositories, its own scripts, or a pinned template.
 
-A session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), so it can schedule a follow-up session or request an additional sandbox (such as a larger or specialized one-shot sandbox for tests or builds). A follow-up session gets its own template's grants and new identities, in the scheduling session's compartment, and records the same operator as who started it. It inherits no grants from the session that scheduled it and cannot override its template's grants. The same holds for anything a session asks of another over the intercom. An additional sandbox is bounded by the requesting session's template (runtime policy, resource limits, and concurrency), gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, checks out its code via Git, and notifies the session when it finishes or fails.
+A session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), so it can schedule a follow-up session or request an additional sandbox (such as a larger or specialized one-shot sandbox for tests or builds). A follow-up session gets its own template's grants and new identities, in the scheduling session's compartment, and records the same operator as who started it. It inherits no grants from the session that scheduled it and cannot override its template's grants. The same holds for anything a session asks of another over the intercom. An additional sandbox requires a [compute lease](6_capabilities.md#leases) against the requesting session's grant, gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, checks out its code via Git, and notifies the session when it finishes or fails.
 
 <!-- diagram: dispatcher -->
 ```mermaid
@@ -58,7 +58,7 @@ erDiagram
     DISPATCHER ||--o{ SESSION : "records state of"
     DISPATCHER ||--o{ SANDBOX_LAYER : "records state of sandbox"
     DISPATCHER ||--o{ INVOCATION : "records state of"
-    DISPATCHER ||--o{ CAPABILITIES_LAYER : "opens / closes identity with template grants"
+    DISPATCHER ||--o{ CAPABILITIES_LAYER : "requests opening / closing identity"
     DISPATCHER ||--|| PROVISIONER_LAYER : "hands launches and sandbox requests to provisioner"
     TEMPLATE }o--|| HARNESS_LAYER : "uses harness"
     TEMPLATE }o--|| SANDBOX_LAYER : "requires sandbox runtime"
@@ -70,12 +70,14 @@ erDiagram
     PROVISIONER_LAYER }o--|| PROJECT : "snapshot built for"
     HARNESS_LAYER }o--|| DISPATCHER : "state hook reports to"
     HARNESS_LAYER ||--o{ INVOCATION : "state hook reports state of"
+    TEMPLATE ||--|{ CAPABILITIES_LAYER : "declares revisions of grant policy"
+    SESSION }o--|| CAPABILITIES_LAYER : "pins grant policy"
     CAPABILITIES_LAYER ||--|| DISPATCHER : "mcp gateway exposes as MCP tool"
     COMPARTMENT { string name }
     PROJECT { string name string repositories string default_template string scripts "setup and resume, optional" string snapshot_template }
     SESSION { string state string cost_usage string started_by string harness_placement "hosted or client-run" }
     INVOCATION { string state "running, needs input, needs approval, finished, failed, cancelled" string result }
-    TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string model_set }
+    TEMPLATE { string scope "reusable or project-pinned" string instructions string skills string runtime_policy string compute_surfaces "optional" string model_set }
     PROJECT_RULE { string owner string visibility "optional" string default_template }
     LAUNCH { string overrides string prompt }
     classDef own fill:#dbeafe

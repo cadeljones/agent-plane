@@ -1,6 +1,6 @@
 # Provisioner
 
-The provisioner owns where sessions and sandboxes run. For each launch from the dispatcher, it:
+The provisioner owns where sessions and sandboxes run. For session sandboxes it requires a valid [lease](6_capabilities.md#leases) before starting or waking work, places only within its constraints and stops work at expiry unless renewed. It reports failure, suspension and termination for release. For each launch from the dispatcher, it:
 
 1. chooses a compute surface for the sandbox
 2. sets up a sandbox of the template's sandbox runtime there, with the sandbox's identity

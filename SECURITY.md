@@ -36,11 +36,11 @@ Deciding an access request also trusts:
 
 Notification services only say that a request is waiting. They are trusted with nothing but its metadata.
 
-The dispatcher is trusted with the grants it can attach without a person: everything within the ceiling an operator sets for it in the access broker. Every other component is assumed compromisable, and each promise below bounds what its compromise can do: the provisioner, the MCP and model gateways, harness hosts, sandboxes and the compute surfaces that run them.
+The broker verifies launch authority and policy independently of the dispatcher. Catalog reviewers are trusted to choose policy within operator-set compartment ceilings, not to change those ceilings. The following components are assumed compromisable: the dispatcher, the provisioner, the MCP and model gateways, harness hosts, sandboxes and the compute surfaces that run them.
 
 A harness is trusted to carry out the agent's requests only as tool calls, and to keep its identity out of the sandbox. A harness that does not, through a malicious release or a bug, can do whatever its session's grants allow, and no more. A harness client's machine is trusted the same way as the client itself.
 
-A client, whether an operator's device or their account on a message service such as Slack, acts with its operator's full authority, up to the dispatcher's ceiling, until its sign-in expires or is revoked. agent-plane sets no rules for clients, so the tenant must secure every device and message account its operators use as one.
+A client, whether an operator's device or their account on a message service such as Slack, acts with its operator's full authority, within that operator's launch permissions, until its sign-in expires or is revoked. agent-plane sets no rules for clients, so the tenant must secure every device and message account its operators use as one.
 
 ## Threats
 
@@ -70,18 +70,18 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 4. Each session has its own identity, held by its harness, and each sandbox has its own identity. A session's identity and its initial sandbox's identity are opened at launch with the template's grants and sandbox grants; each additional or standalone sandbox gets its own identity with the template's sandbox grants or a narrower subset. A sandbox's identity is closed when that sandbox suspends, ends, fails to start, or its parent session suspends or ends, and a session's identity is closed when the session suspends, ends, or fails to launch. An identity is also closed when its holder is replaced; waking a suspended session opens fresh identities. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
 5. A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool.
-6. The dispatcher can attach grants only within its ceiling, which excludes static credentials, services' grants and broker administration. A compromised dispatcher can use access through its sessions and sandboxes but cannot take a credential or create access beyond that ceiling.
+6. The broker binds each launch to an independently authorized project, compartment and policy revision. A compromised dispatcher cannot substitute a policy, mint grants or replay a launch. Concurrent leases cannot exceed authorized capacity, even across identity changes.
 7. A session's grants, and each sandbox's grants, reach only their own compartment.
 8. A sandbox never holds a session's identity. A sandbox's identity reaches neither gateway, cannot call the dispatcher, and cannot file an access request, so code in a sandbox reaches upstream only through its sandbox grants.
 9. A session that schedules a follow-up session, or asks another session for something over the intercom, passes no useful privileges or credentials: the other session acts only with its own grants, never ones inherited from the caller.
 
 ### Approvals
 
-10. Most access is granted by the dispatcher at launch, narrowly, within its ceiling, with no person involved. An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights. A session reaches one only through an access request an operator approves. The ceiling does not reach a stand-in's traffic, which the access broker does not check: the operator's choice of credential is its only limit. An operator who wants a narrower limit chooses a narrower credential or offers the service through an MCP server instead.
+10. The broker grants only the pinned policy's given scope at launch, within the compartment's automatic ceiling. An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights. A session reaches one only if requestable and approved. The ceiling does not reach a stand-in's traffic, which the access broker does not check: the operator's choice of credential is its only limit. An operator who wants a narrower limit chooses a narrower credential or offers the service through an MCP server instead.
 11. An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request. Tapping a notification approves nothing.
 12. The approval shows what the action does: the session, the project, the compartment, the capability and the exact action with its arguments. It never shows the agent's explanation as fact.
 13. An approval grants that one action, or a short-lived grant within the session's compartment, and nothing else. It cannot be replayed for another request.
-14. An action needs approval when no grant covers it. Only an operator changes grants, the dispatcher's ceiling and enrolled authenticators, directly in the access broker and with the same assertion as an approval. No session, gateway, dispatcher or template can widen a grant, raise the ceiling or decide an access request.
+14. When no grant covers an action, the broker accepts an access request only within both the pinned requestable scope and the compartment's requestable ceiling. Otherwise it refuses without prompting. Only an operator can change ceilings or enrolled authenticators, directly in the broker with the same assertion as an approval. No session, gateway, dispatcher or catalog edit can widen a live grant or decide an access request.
 15. A gateway may hold a call while its session's access request is decided, but it decides nothing. If a compromised gateway forwards the call anyway, the access broker refuses it, because no grant covers it.
 16. Repeated requests are rate-limited per session, so a session cannot wear an operator down. An unanswered request expires and counts as refused.
 
@@ -124,7 +124,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 - **Sessions talking to each other.** agent-plane does not stop two sessions, even in different compartments, from passing information through any service or network path both can reach, such as a shared issue tracker, a public message board or the same MCP tool. Only a template that turns off the intercom, network access and the MCP gateway closes these paths.
 - **Sandbox runtime escape.** Code that escapes its sandbox runs on the compute surface. Promises 1, 14 and 24 still hold, because the compute surface holds no credentials and cannot change grants, but it may reach other sandboxes and hosted harnesses on the same surface. A harness never shares a VM with a sandbox, so an escape must break out of the sandbox's VM to reach it.
-- **The dispatcher's ceiling.** A compromised dispatcher, or a compromised client, can steer any session and use everything within the dispatcher's ceiling across every compartment.
+- **Steering and resource use.** A compromised dispatcher can steer existing sessions and exercise their grants. A compromised client can initiate any launch it is allowed. Per-session leases bound broker authorizations, not aggregate spend across sessions or the physical behavior of a compromised provider.
 - **An operator approving the wrong thing.** Promises 11 to 13 make each approval specific and deliberate; they cannot make it wise. A compromised device showing the request can show something other than what is signed.
 - **What upstream services see.** Inference providers retain what their terms allow, and services agent-plane calls see the requests it makes.
 - **Data a session may read.** A session can send what its grants let it read to anywhere its network allows, by writing it into the sandbox.

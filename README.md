@@ -49,13 +49,21 @@ repositories:
   - github.com/acme/web-app
 
 grants:
-  - github: { repo: acme/web-app, allow: [read, push_branch, open_pr, comment] }
-  - sentry: { project: web-app, allow: [read] }
-  - linear: { team: WEB, allow: [read, comment] }
-  - git: { sandbox: true, remote: github.com/acme/web-app, allow: [fetch, push_branch] }
+  sandbox:
+    given: {cpu: 2, memory: 4GiB, surfaces: [owned]}
+    requestable: {cpu: 8, memory: 16GiB, surfaces: [owned]}
+  github:
+    given: {repositories: [acme/web-app], actions: [read, push_branch, open_pr, comment]}
+  sentry:
+    given: {project: web-app, actions: [read]}
+  linear:
+    given: {team: WEB, actions: [read, comment]}
+  git:
+    sandbox: true
+    given: {remote: github.com/acme/web-app, actions: [fetch, push_branch]}
 ```
 
-With this template file, anyone on your team can launch a Claude Code session, from anywhere, to any compute on the agent-plane, with this particular set of tools and grants. You can be 100% sure that nothing else is available to the agent other than what is in this file.
+This session starts with all its `given` compute in one sandbox. It may ask an operator for up to 8 CPUs and 16 GiB total on owned hardware, but cannot ask for an elastic surface. See [grant policies](spec/6_capabilities.md#grant-policies).
 
 Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a webhook) can launch a session using this template.
 

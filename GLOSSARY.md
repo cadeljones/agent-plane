@@ -14,7 +14,7 @@ What the dispatcher gives a terminal client to attach to one hosted harness's pa
 
 **Capability**
 
-An upstream service a grant can name. Example: Datadog, Fastmail, a GitHub repository, a staging database, an inference provider's API.
+A service or resource an identity can use through a grant, such as a GitHub repository, an inference provider or sandbox compute.
 
 **Channel adapter**
 
@@ -46,7 +46,11 @@ The one component clients can reach, and the source of truth about sessions.
 
 **Grant**
 
-Permission for one identity to take some actions on some resources of one capability, possibly until it expires. Brokered, so the holder never sees the credential, or disclosed.
+Permission for one identity to use one capability within a scope, possibly until it expires.
+
+**Grant policy**
+
+The part of a template that says what the access broker grants at launch (`given`) and what else a session may ask an operator to approve (`requestable`).
 
 **Harness**
 
@@ -87,6 +91,10 @@ One user message or other non-agent turn within a session, ending when the harne
 **Launch**
 
 A project, a template, any per-session overrides, and a prompt. One launch starts one session. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
+
+**Lease**
+
+A time-limited reservation against a grant for one use of a capability. It counts against available capacity until released or expired.
 
 **MCP gateway**
 
@@ -140,6 +148,10 @@ A grant a template marks for the sandbox's identity rather than the session's: t
 **Sandbox runtime**
 
 A kind of OS environment for sandboxes: the host directly, a VM, or a microVM, with different levels of isolation and lifecycle capabilities.
+
+**Scope**
+
+The limits on use of a capability, such as actions, resources and concurrent quantities. Each capability defines which limits it can enforce.
 
 **Session**
 

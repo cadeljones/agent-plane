@@ -31,7 +31,7 @@ agent-plane runs sessions. It does not decide when to start one or what to do wi
 | Provisioner | Places sandboxes and hosted harnesses on compute surfaces, and cleans them up. Called only by the dispatcher. |
 | Harness | The session's head: trusted code outside the sandbox that holds the session's identity and runs the agent loop. |
 | Sandbox | The session's hands: an isolated runtime with the workspace, reached only through its sandbox endpoint. |
-| Capabilities | Identities, grants and credentials, and access to upstream services through the MCP gateway, the model gateway, and the access broker. |
+| Capabilities | Grant policies, identities, grants, leases and credentials, and access to capabilities through the MCP gateway, the model gateway, and the access broker. |
 
 
 <!-- diagram: system -->
@@ -71,6 +71,8 @@ flowchart LR
         WORKSPACE
     end
     subgraph capabilities[Capabilities layer]
+        GRANT_POLICY
+        LEASE
         GRANT
         ACCESS_REQUEST
         MCP_GATEWAY
@@ -110,7 +112,7 @@ flowchart LR
     DISPATCHER -- "1:N records state of" --- SESSION
     DISPATCHER -- "1:N records state of" --- SANDBOX
     DISPATCHER -- "1:N records state of" --- INVOCATION
-    DISPATCHER -- "1:N opens / closes with template grants" --- IDENTITY
+    DISPATCHER -- "1:N requests opening / closing {}" --- IDENTITY
     DISPATCHER -- "1:1 hands launches and sandbox requests to" --- PROVISIONER
     TEMPLATE -- "N:1 uses" --- HARNESS
     TEMPLATE -- "N:1 requires" --- SANDBOX_RUNTIME
@@ -146,6 +148,10 @@ flowchart LR
     SANDBOX -- "N:1 sends upstream requests through" --- ACCESS_BROKER
     SANDBOX_RUNTIME -- "N:1..N supported by" --- COMPUTE_SURFACE
     ACCESS_BROKER -- "1:N issues" --- IDENTITY
+    TEMPLATE -- "1:1..N declares revisions of" --- GRANT_POLICY
+    SESSION -- "N:1 pins" --- GRANT_POLICY
+    ACCESS_BROKER -- "1:N validates" --- GRANT_POLICY
+    GRANT -- "1:N reserves capacity for" --- LEASE
     ACCESS_BROKER -- "1:N enforces" --- GRANT
     ACCESS_BROKER -- "1:N keeps for a person to decide" --- ACCESS_REQUEST
     IDENTITY -- "1:N holds" --- GRANT
@@ -168,6 +174,6 @@ flowchart LR
     style sandbox fill:#dcfce7,stroke:#888
     style capabilities fill:#fef3c7,stroke:#888
     classDef entity fill:#fff,stroke:#666
-    class CLIENT,OPERATOR,DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,PROJECT_RULE,LAUNCH,INTERCOM,TRANSCRIPT,PROVISIONER,COMPUTE_SURFACE,SNAPSHOT,HARNESS_HOST,HARNESS,HARNESS_ADAPTER,STATE_HOOK,SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL entity
+    class CLIENT,OPERATOR,DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,PROJECT_RULE,LAUNCH,INTERCOM,TRANSCRIPT,PROVISIONER,COMPUTE_SURFACE,SNAPSHOT,HARNESS_HOST,HARNESS,HARNESS_ADAPTER,STATE_HOOK,SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE,GRANT_POLICY,LEASE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL entity
 ```
 <!-- /diagram -->

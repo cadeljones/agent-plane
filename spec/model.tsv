@@ -12,7 +12,7 @@ entity	COMPARTMENT	dispatcher	string name
 entity	PROJECT	dispatcher	string name string repositories string default_template string scripts "setup and resume, optional" string snapshot_template
 entity	SESSION	dispatcher	string state string cost_usage string started_by string harness_placement "hosted or client-run"
 entity	INVOCATION	dispatcher	string state "running, needs input, needs approval, finished, failed, cancelled" string result
-entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string model_set
+entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string runtime_policy string compute_surfaces "optional" string model_set
 entity	PROJECT_RULE	dispatcher	string owner string visibility "optional" string default_template
 entity	LAUNCH	dispatcher	string overrides string prompt
 entity	INTERCOM	dispatcher
@@ -28,7 +28,9 @@ entity	SANDBOX	sandbox	string mode "interactive or one-shot" string state "queue
 entity	SANDBOX_RUNTIME	sandbox	string kind "native, VM, microVM" string isolation string lifecycle_ops
 entity	SANDBOX_ENDPOINT	sandbox
 entity	WORKSPACE	sandbox
-entity	GRANT	capabilities	string resources string actions string expires "optional" string delivery "brokered or disclosed"
+entity	GRANT_POLICY	capabilities	string revision string given string requestable
+entity	LEASE	capabilities	string operation string scope string expires
+entity	GRANT	capabilities	string scope string expires "optional" string delivery "brokered or disclosed"
 entity	ACCESS_REQUEST	capabilities	string state "pending, approved, rejected" string scope "grant or single use" string reason
 entity	MCP_GATEWAY	capabilities
 entity	MODEL_GATEWAY	capabilities
@@ -66,7 +68,7 @@ relationship	ACCESS_REQUEST	|o--o|	GRANT	becomes when approved
 relationship	DISPATCHER	||--o{	SESSION	records state of
 relationship	DISPATCHER	||--o{	SANDBOX	records state of
 relationship	DISPATCHER	||--o{	INVOCATION	records state of
-relationship	DISPATCHER	||--o{	IDENTITY	opens / closes {} with template grants
+relationship	DISPATCHER	||--o{	IDENTITY	requests opening / closing {}
 relationship	DISPATCHER	||--||	PROVISIONER	hands launches and sandbox requests to
 relationship	TEMPLATE	}o--||	HARNESS	uses
 relationship	TEMPLATE	}o--||	SANDBOX_RUNTIME	requires
@@ -102,6 +104,10 @@ relationship	SANDBOX	||--||	IDENTITY	acts as its own
 relationship	SANDBOX	}o--||	ACCESS_BROKER	sends upstream requests through
 relationship	SANDBOX_RUNTIME	}o--|{	COMPUTE_SURFACE	supported by
 relationship	ACCESS_BROKER	||--o{	IDENTITY	issues
+relationship	TEMPLATE	||--|{	GRANT_POLICY	declares revisions of
+relationship	SESSION	}o--||	GRANT_POLICY	pins
+relationship	ACCESS_BROKER	||--o{	GRANT_POLICY	validates
+relationship	GRANT	||--o{	LEASE	reserves capacity for
 relationship	ACCESS_BROKER	||--o{	GRANT	enforces
 relationship	ACCESS_BROKER	||--o{	ACCESS_REQUEST	keeps for a person to decide
 relationship	IDENTITY	||--o{	GRANT	holds
