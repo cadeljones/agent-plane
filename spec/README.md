@@ -1,8 +1,25 @@
 # Spec
 
-The design for agent-plane: a plane that runs agent sessions for any client. This is an abstract specification and research idea.
+The design for agent-plane: a plane that runs code and agent sessions for any client. This is an abstract specification and research idea.
 
-A session has a head and hands. The head is the harness, the agent loop that sends a model its context and acts on the reply. The hands are the sandbox, where the commands the agent runs execute and its files live. agent-plane keeps them apart:
+## Workloads
+
+| Example | Sandbox compute | Harness + inference | External tools or secrets |
+|---|---|---|---|
+| Test command | Yes | No | No |
+| App that syncs invoices to a database | Yes | No | Yes |
+| Plain chatbot | No | Yes | No |
+| Chat agent that looks up support tickets | No | Yes | Yes |
+| Coding agent | Yes | Yes | No |
+| Coding agent that updates issues | Yes | Yes | Yes |
+
+These are combinations, not workload types. Running one command and keeping a workspace for many commands use the same sandbox compute. Neither implies a harness. Hosting a harness on the plane or on a client is a separate choice.
+
+External access goes to the identity doing the work. An app can use a [sandbox grant](5_sandbox.md#sandbox-identity) for a brokered API or a temporary database login without a model. A chat agent can call a tool through the MCP gateway without a shell. Neither inherits the other's grants.
+
+A template selects what starts; its [grant policy](6_capabilities.md#grant-policies) bounds what may be used.
+
+A session has a head and may have hands. The head is the harness, the agent loop that sends a model its context and acts on the reply. The hands are the sandbox, where the commands the agent runs execute and its files live. agent-plane keeps them apart:
 
 - The harness is trusted code that runs outside the sandbox, either on a harness host the plane provisions or on a client's machine.
 - The sandbox runs every command, read and edit the agent asks for, and everything in it is hostile.
@@ -20,18 +37,18 @@ agent-plane runs:
 
 ## Scope
 
-agent-plane runs sessions. It does not decide when to start one or what to do with its result. Schedules, webhooks, workflows and pipelines belong to clients that call the session API, such as a [Fabro](https://fabro.sh) workflow that starts a session for one of its steps. [Clients](1_client.md#support) says what each kind of client gets.
+agent-plane runs sessions and standalone sandboxes. It does not decide when to start one or what to do with its result. Schedules, webhooks, workflows and pipelines belong to clients that call the session API, such as a [Fabro](https://fabro.sh) workflow that starts a session for one of its steps. [Clients](1_client.md#support) says what each kind of client gets.
 
 ## Layers
 
 | Layer | Does |
 |---|---|
 | Client | Starts, watches, and steers sessions. Talks only to the dispatcher. A harness client also runs a session's harness. |
-| Dispatcher | The one entry point and source of truth about sessions. Talks to clients and the provisioner. |
-| Provisioner | Places sandboxes and hosted harnesses on compute surfaces, and cleans them up. Called only by the dispatcher. |
+| Dispatcher | Accepts launches, tracks sessions and jobs, and requests capabilities through the broker. |
+| Provisioner | Provides sandbox compute and hosted harness placement as independent capabilities. |
 | Harness | The session's head: trusted code outside the sandbox that holds the session's identity and runs the agent loop. |
-| Sandbox | The session's hands: an isolated runtime with the workspace, reached only through its sandbox endpoint. |
-| Capabilities | Identities, grants and credentials, and access to upstream services through the MCP gateway, the model gateway, and the access broker. |
+| Sandbox | Provides an isolated workspace for code execution, with or without a session. |
+| Capabilities | Grant policies, identities, grants, leases and credentials, and access to capabilities through the MCP gateway, the model gateway, and the access broker. |
 
 
 <!-- diagram: system -->
@@ -71,6 +88,8 @@ flowchart LR
         WORKSPACE
     end
     subgraph capabilities[Capabilities layer]
+        GRANT_POLICY
+        LEASE
         GRANT
         ACCESS_REQUEST
         MCP_GATEWAY
@@ -98,7 +117,8 @@ flowchart LR
     PROJECT_RULE -- "0..1:N creates" --- PROJECT
     LAUNCH -- "N:1 targets" --- PROJECT
     LAUNCH -- "N:1 built from" --- TEMPLATE
-    LAUNCH -- "1:1 starts" --- SESSION
+    LAUNCH -- "1:0..1 starts for a prompt" --- SESSION
+    LAUNCH -- "0..1:0..1 starts without a session" --- SANDBOX
     SESSION -- "1:N contains" --- INVOCATION
     SESSION -- "1:1 recorded in" --- TRANSCRIPT
     SESSION -- "N:0..1 talks over its project's" --- INTERCOM
@@ -110,13 +130,15 @@ flowchart LR
     DISPATCHER -- "1:N records state of" --- SESSION
     DISPATCHER -- "1:N records state of" --- SANDBOX
     DISPATCHER -- "1:N records state of" --- INVOCATION
-    DISPATCHER -- "1:N opens / closes with template grants" --- IDENTITY
-    DISPATCHER -- "1:1 hands launches and sandbox requests to" --- PROVISIONER
-    TEMPLATE -- "N:1 uses" --- HARNESS
-    TEMPLATE -- "N:1 requires" --- SANDBOX_RUNTIME
+    DISPATCHER -- "1:N requests opening / closing {}" --- IDENTITY
+    DISPATCHER -- "1:1 requests operations through" --- ACCESS_BROKER
+    PROVISIONER -- "0..1:1..N provides compute and hosting" --- CAPABILITY
+    ACCESS_BROKER -- "1:N authorizes use of" --- CAPABILITY
+    TEMPLATE -- "N:0..1 uses for sessions" --- HARNESS
+    TEMPLATE -- "N:0..1 selects for sandbox work" --- SANDBOX_RUNTIME
     TEMPLATE -- "N:N may require" --- COMPUTE_SURFACE
-    TEMPLATE -- "N:1 defaults to" --- MODEL
-    TEMPLATE -- "N:1..N offers" --- MODEL
+    TEMPLATE -- "N:0..1 defaults to" --- MODEL
+    TEMPLATE -- "N:N offers" --- MODEL
     TEMPLATE -- "N:N references" --- TOOLKIT
     PROVISIONER -- "1:N preserves" --- TRANSCRIPT
     PROVISIONER -- "1:N places" --- SANDBOX
@@ -130,7 +152,7 @@ flowchart LR
     HARNESS -- "1:1 configured by" --- HARNESS_ADAPTER
     HARNESS -- "N:1 acts as its session's" --- IDENTITY
     HARNESS -- "1:N runs every code and file tool through" --- SANDBOX_ENDPOINT
-    HARNESS -- "N:1 reaches tools through" --- MCP_GATEWAY
+    HARNESS -- "N:0..1 reaches tools through" --- MCP_GATEWAY
     HARNESS -- "N:1 reaches models through" --- MODEL_GATEWAY
     HARNESS_ADAPTER -- "1:1 installs" --- STATE_HOOK
     STATE_HOOK -- "N:1 reports to" --- DISPATCHER
@@ -140,12 +162,16 @@ flowchart LR
     SANDBOX -- "N:1 is of kind" --- SANDBOX_RUNTIME
     SANDBOX -- "N:0..1 placed on" --- COMPUTE_SURFACE
     SANDBOX -- "N:0..1 starts from" --- SNAPSHOT
-    SANDBOX -- "1:0..1 answers through if interactive" --- SANDBOX_ENDPOINT
+    SANDBOX -- "1:0..1 exposes to its harness when needed" --- SANDBOX_ENDPOINT
     SANDBOX -- "1:1 holds" --- WORKSPACE
     SANDBOX -- "1:1 acts as its own" --- IDENTITY
     SANDBOX -- "N:1 sends upstream requests through" --- ACCESS_BROKER
     SANDBOX_RUNTIME -- "N:1..N supported by" --- COMPUTE_SURFACE
     ACCESS_BROKER -- "1:N issues" --- IDENTITY
+    TEMPLATE -- "1:1..N declares revisions of" --- GRANT_POLICY
+    SESSION -- "N:1 pins" --- GRANT_POLICY
+    ACCESS_BROKER -- "1:N validates" --- GRANT_POLICY
+    GRANT -- "1:N reserves capacity for" --- LEASE
     ACCESS_BROKER -- "1:N enforces" --- GRANT
     ACCESS_BROKER -- "1:N keeps for a person to decide" --- ACCESS_REQUEST
     IDENTITY -- "1:N holds" --- GRANT
@@ -168,6 +194,6 @@ flowchart LR
     style sandbox fill:#dcfce7,stroke:#888
     style capabilities fill:#fef3c7,stroke:#888
     classDef entity fill:#fff,stroke:#666
-    class CLIENT,OPERATOR,DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,PROJECT_RULE,LAUNCH,INTERCOM,TRANSCRIPT,PROVISIONER,COMPUTE_SURFACE,SNAPSHOT,HARNESS_HOST,HARNESS,HARNESS_ADAPTER,STATE_HOOK,SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL entity
+    class CLIENT,OPERATOR,DISPATCHER,COMPARTMENT,PROJECT,SESSION,INVOCATION,TEMPLATE,PROJECT_RULE,LAUNCH,INTERCOM,TRANSCRIPT,PROVISIONER,COMPUTE_SURFACE,SNAPSHOT,HARNESS_HOST,HARNESS,HARNESS_ADAPTER,STATE_HOOK,SANDBOX,SANDBOX_RUNTIME,SANDBOX_ENDPOINT,WORKSPACE,GRANT_POLICY,LEASE,GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL entity
 ```
 <!-- /diagram -->

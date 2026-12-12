@@ -1,16 +1,11 @@
 # Provisioner
 
-The provisioner owns where sessions and sandboxes run. For each launch from the dispatcher, it:
+The provisioner supplies two [capabilities](6_capabilities.md#capability-providers). It receives an authorized operation, not a launch. It does not select a grant policy, route inference or decide whether a session needs a sandbox.
 
-1. chooses a compute surface for the sandbox
-2. sets up a sandbox of the template's sandbox runtime there, with the sandbox's identity
-3. prepares the workspace from the project's newest snapshot for that sandbox runtime, checking out the requested refs through the sandbox's git grant, running the project's setup script again if any checked-out commit differs from the snapshot's, then running its resume script
-4. opens the sandbox endpoint
-5. and, for a hosted session, places the harness on a harness host, on a compute surface the template allows, and starts it through the harness adapter, with the session's identity and the sandbox endpoint.
+- **Sandbox compute.** Choose a qualifying compute surface, start the requested runtime with the sandbox's own identity and prepare its workspace. Start from the project's newest snapshot for that runtime, check out the requested refs through the sandbox's git grant, rerun setup if any commit differs and run resume. Run any requested command and report its state and output. Return an endpoint if a harness needs access. Release the sandbox according to the requested lifetime, not on every command exit.
+- **Hosted harness placement.** Place the harness on a harness host on an allowed surface. Start it through the adapter with the session's identity and only the configured endpoints. This operation neither creates nor requires a sandbox. Client-run harnesses skip it.
 
-For a client-run session it stops after step 4, and the dispatcher returns the sandbox endpoint to the harness client.
-
-For an additional or standalone one-shot sandbox request, it runs steps 1 through 3, executes the requested bounded command to completion, reports the sandbox's state (`queued`, `running`, `finished`, `failed`, `cancelled`) and output to the dispatcher, and cleans up the sandbox when it exits.
+For leased work the provisioner checks the lease before starting or waking, places only within its constraints and stops work at expiry unless renewed. It reports failure, suspension and termination for release.
 
 It stops, suspends, wakes, and deletes sandboxes and hosted harnesses independently and releases their resources. Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface (without stopping an attached hosted harness); waking starts the sandbox from its saved disk, runs the project's resume script, and reopens the sandbox endpoint. A hosted harness stops on its own idle threshold once no client is attached, keeping its conversation state until woken or archived. When a suspended sandbox is archived—because it passed its configured archive threshold, because a compute surface crossed its configured disk-usage threshold (evicting least-recently-used suspended sandboxes first), or on explicit request—the provisioner deletes its disk and any saved harness state. Before cleanup it preserves the transcript of a hosted harness in durable storage. For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host.
 
@@ -21,11 +16,9 @@ A snapshot is the saved disk of a sandbox after a project's setup script ran on 
 - **Setup** does finite, repeatable work for a fresh workspace: installing dependencies, building, migrating, seeding. It must be safe to run again on a workspace it already prepared.
 - **Resume** does what a disk cannot keep, every time a sandbox starts from a snapshot or wakes: starting databases and dev servers, and anything that needs the sandbox's own identity.
 
-The provisioner builds a snapshot as a standalone one-shot sandbox in the project, launched with the template the project names for snapshot builds. The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity. Only then does the provisioner save its disk. A build that fails leaves the newest snapshot in place. Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule.
+The provisioner builds a snapshot as a standalone sandbox in the project, launched with the template the project names for snapshot builds. The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity. Only then does the provisioner save its disk. A build that fails leaves the newest snapshot in place. Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule.
 
 A snapshot belongs to one project and starts sandboxes only in that project. A sandbox keeps the snapshot it started from until it is archived or ends; a newer snapshot never changes a running or suspended sandbox. The provisioner deletes a snapshot only when it is not the newest for its project and runtime and no running or suspended sandbox started from it remains.
-
-It does not know why a session or sandbox exists, and it leaves harness configuration to the harness adapter. Only the dispatcher calls it.
 
 ## Compute surfaces and placement
 
@@ -43,10 +36,11 @@ A template that requires compute surfaces keeps its sandboxes and hosted harness
 ```mermaid
 erDiagram
     direction LR
+    CAPABILITIES_LAYER["Capabilities layer"]
     DISPATCHER_LAYER["Dispatcher layer"]
     SANDBOX_LAYER["Sandbox layer"]
     HARNESS_LAYER["Harness layer"]
-    DISPATCHER_LAYER ||--|| PROVISIONER : "dispatcher hands launches and sandbox requests to"
+    PROVISIONER |o--|{ CAPABILITIES_LAYER : "provides compute and hosting capability"
     DISPATCHER_LAYER }o--o{ COMPUTE_SURFACE : "template may require"
     PROVISIONER ||--o{ DISPATCHER_LAYER : "preserves transcript"
     PROVISIONER ||--o{ SANDBOX_LAYER : "places sandbox"
@@ -63,6 +57,8 @@ erDiagram
     SNAPSHOT { string built_from "default-branch commits, setup script, base" }
     classDef own fill:#ffedd5
     class PROVISIONER,COMPUTE_SURFACE,SNAPSHOT own
+    classDef capabilitiesLayer fill:#fef3c7,stroke:#333,stroke-width:3px
+    class CAPABILITIES_LAYER capabilitiesLayer
     classDef dispatcherLayer fill:#dbeafe,stroke:#333,stroke-width:3px
     class DISPATCHER_LAYER dispatcherLayer
     classDef sandboxLayer fill:#dcfce7,stroke:#333,stroke-width:3px

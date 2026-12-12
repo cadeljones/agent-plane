@@ -14,7 +14,7 @@ What the dispatcher gives a terminal client to attach to one hosted harness's pa
 
 **Capability**
 
-An upstream service a grant can name. Example: Datadog, Fastmail, a GitHub repository, a staging database, an inference provider's API.
+A service or resource an identity can use through a grant, such as a GitHub repository, an inference provider or sandbox compute.
 
 **Channel adapter**
 
@@ -46,7 +46,11 @@ The one component clients can reach, and the source of truth about sessions.
 
 **Grant**
 
-Permission for one identity to take some actions on some resources of one capability, possibly until it expires. Brokered, so the holder never sees the credential, or disclosed.
+Permission for one identity to use one capability within a scope, possibly until it expires.
+
+**Grant policy**
+
+The part of a template that says what the access broker grants at launch (`given`) and what else a session may ask an operator to approve (`requestable`).
 
 **Harness**
 
@@ -58,7 +62,7 @@ Our per-harness interface to a harness. It points the harness's tools at the san
 
 **Harness client**
 
-A client that runs a session's harness itself, on its operator's machine, with a sandbox from the plane. Claude Code on a laptop.
+A client that runs a session's harness itself, on its operator's machine, optionally with a sandbox from the plane. Claude Code on a laptop.
 
 **Harness host**
 
@@ -90,7 +94,11 @@ One user message or other non-agent turn within a session, ending when the harne
 
 **Launch**
 
-A project, a template, any per-session overrides, and a prompt. One launch starts one session. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
+A project, a template, any overrides and either a prompt to start a session or a command to start in a sandbox without a session. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
+
+**Lease**
+
+A time-limited reservation against a grant for one use of a capability. It counts against available capacity until released or expired.
 
 **MCP gateway**
 
@@ -126,16 +134,16 @@ A mapping from repositories, by owner and optionally by visibility, to a compart
 
 **Provisioner**
 
-Places sandboxes and hosted harnesses onto compute surfaces and cleans them up.
+The provider of sandbox compute and hosted harness placement. It manages these resources independently on compute surfaces.
 
 **Sandbox**
 
-An isolated runtime holding a workspace, where untrusted commands execute. Everything in it is hostile. Belongs to a project and optionally a session; may be interactive (a session's hands, kept alive behind a sandbox endpoint) or one-shot (runs a bounded command to completion and cleans up).
+An isolated runtime holding a workspace, where untrusted commands execute. Everything in it is hostile. Belongs to a project and optionally a session.
 _Avoid_: worker, container, VM
 
 **Sandbox endpoint**
 
-The one interface into an interactive sandbox: run a command, read a file, write a file. Only its session's identity can call it.
+The interface a harness uses to work in a sandbox: run a command, read a file, write a file. Only its session's identity can call it.
 
 **Sandbox grant**
 
@@ -144,6 +152,10 @@ A grant a template marks for the sandbox's identity rather than the session's: t
 **Sandbox runtime**
 
 A kind of OS environment for sandboxes: the host directly, a VM, or a microVM, with different levels of isolation and lifecycle capabilities.
+
+**Scope**
+
+The limits on use of a capability, such as actions, resources and concurrent quantities. Each capability defines which limits it can enforce.
 
 **Session**
 
@@ -165,7 +177,7 @@ A per-harness hook that reports invocation state to the dispatcher.
 
 **Template**
 
-Reusable config for starting a new session. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
+Reusable configuration for a session or a standalone sandbox. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
 
 **Template catalog**
 
