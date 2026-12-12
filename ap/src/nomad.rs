@@ -1,4 +1,8 @@
-use crate::{checked_output, command, run, services::Services};
+use crate::{
+    checked_output, command, run,
+    services::Services,
+    worker::{Enrollment, Worker},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -216,7 +220,17 @@ impl Appliance {
         }
     }
 
-    pub fn deploy(&self, bundle: &Path, repo: &str) -> Result<()> {
+    pub fn enroll(&self, bundle: &Path, enrollment: Enrollment) -> Result<()> {
+        if let Some(services) = Services::load(&self.root)? {
+            services.verify_worker(&enrollment)?;
+            return self.start();
+        }
+        let (_, node) = self.start_node()?;
+        self.prepare_deployment(&node)?;
+        Services::worker(&self.root, bundle, enrollment)?.start(self, node.id)
+    }
+
+    pub fn deploy(&self, bundle: &Path, repo: &str, worker: Option<Worker>) -> Result<()> {
         ensure!(
             self.active_process()?.is_some(),
             "start the appliance first"
@@ -227,13 +241,14 @@ impl Appliance {
             Services::load(&self.root)?.is_none(),
             "services already installed; use ap start"
         );
-        if node.node_resources.cpu.cpu_shares == 0 {
-            self.set_compute_capacity(&node)?;
-        }
-        Services::install(&self.root, bundle, repo)?.start(self, node.id)
+        self.prepare_deployment(&node)?;
+        Services::install(&self.root, bundle, repo, worker)?.start(self, node.id)
     }
 
-    fn set_compute_capacity(&self, node: &Node) -> Result<()> {
+    fn prepare_deployment(&self, node: &Node) -> Result<()> {
+        if node.node_resources.cpu.cpu_shares > 0 {
+            return Ok(());
+        }
         let cores = node.node_resources.cpu.total_cpu_cores;
         ensure!(cores > 0, "Nomad detected no CPU cores");
         let jobs = self.api("/v1/jobs", false)?;

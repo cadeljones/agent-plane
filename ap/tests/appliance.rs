@@ -252,6 +252,40 @@ fn managed_command_survives_restart() {
     assert_eq!(result.stderr, b"isolated\n");
 }
 
+#[test]
+fn rejects_unsafe_worker_commands_before_contacting_a_host() {
+    let lab = tempfile::tempdir().unwrap();
+    fs::set_permissions(lab.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let config = lab.path().join("worker.json");
+    let base = json!({"host":"worker.local","port":22,"user":"worker","identity":"/key",
+        "known_hosts":"/hosts","ap":"/bin/ap","home":"/home/worker/plane","bundle":"/release"});
+    for (field, input, message) in [
+        ("host", "-oProxyCommand=id", "invalid worker host or user"),
+        ("user", "not@worker", "invalid worker host or user"),
+        ("home", "/tmp/a;id", "worker paths must be absolute"),
+        ("ap", "/tmp/ap$(id)", "worker paths must be absolute"),
+        ("bundle", "/release\nid", "worker paths must be absolute"),
+        ("known_hosts", "/hosts%h", "worker paths must be absolute"),
+    ] {
+        let mut bad = base.clone();
+        bad[field] = json!(input);
+        fs::write(&config, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let output = ap(
+            lab.path(),
+            &[
+                "deploy",
+                "--bundle",
+                "/release",
+                "--github",
+                "octocat/Hello-World",
+                "--worker",
+                config.to_str().unwrap(),
+            ],
+        );
+        failure(output, message);
+    }
+}
+
 struct Lab(tempfile::TempDir);
 
 impl Drop for Lab {
