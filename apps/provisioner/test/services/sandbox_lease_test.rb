@@ -1,0 +1,62 @@
+require "test_helper"
+
+class SandboxLeaseTest < ActiveSupport::TestCase
+  include SignedLeaseFixture
+
+  setup do
+    @configuration = configure("/tmp/unused.sock")
+  end
+
+  test "checks the signed payload against the pinned public key" do
+    payload = claims
+    assert_equal payload, verify(sign(payload))
+
+    foreign_key = OpenSSL::PKey.generate_key("ED25519")
+    header, _, signature = sign(payload).split(".")
+    altered_payload = Base64.urlsafe_encode64(JSON.generate(payload.merge("command" => "printf altered")), padding: false)
+
+    [sign(payload, key: foreign_key), "#{header}.#{altered_payload}.#{signature}", "a.b.c", "", []].each do |value|
+      assert_raises(SandboxLease::Invalid) { verify(value) }
+    end
+  end
+
+  test "rejects unsupported or duplicate JOSE fields and duplicate claims" do
+    [
+      sign(claims, header: {alg: "none", typ: "JWT"}),
+      sign(claims, header: {alg: "EdDSA", typ: "JWT", crit: ["b64"], b64: false}),
+      sign(claims, header: '{"alg":"none","alg":"EdDSA","typ":"JWT"}'),
+      sign(JSON.generate(claims).sub("{", '{"command":"printf duplicate",'))
+    ].each { |lease| assert_raises(SandboxLease::Invalid) { verify(lease) } }
+  end
+
+  test "checks exact claims, host, IDs, repository, command and resource bounds" do
+    invalid = {
+      "aud" => ["other-host", [RUNTIME_ID]], "jti" => ["A" * 32, "123"], "sub" => ["a" * 31, "../"],
+      "repository" => ["https://github.com/owner/repo", "owner/..", "owner/repo/tree"],
+      "command" => [1, "", "puts\0hi"], "cpus" => [0, 5, 1.0, "1"], "memory_mib" => [255, 4097, 512.0]
+    }
+    invalid.each do |claim, values|
+      values.each { |value| assert_raises(SandboxLease::Invalid) { verify(sign(claims.merge(claim => value))) } }
+    end
+    assert_raises(SandboxLease::Invalid) { verify(sign(claims.except("command"))) }
+    assert_raises(SandboxLease::Invalid) { verify(sign(claims.merge("url" => "http://localhost"))) }
+
+    assert_equal 256, verify(sign(claims.merge("memory_mib" => 256)))["memory_mib"]
+    assert_equal 4096, verify(sign(claims.merge("memory_mib" => 4096)))["memory_mib"]
+    assert_equal 4, verify(sign(claims.merge("cpus" => 4)))["cpus"]
+  end
+
+  test "enforces issuance, expiration and the maximum duration in whole seconds" do
+    now = Time.now.to_i
+    assert_equal now + 3599, verify(sign(claims(now).merge("iat" => now - 1, "exp" => now + 3599)))["exp"]
+    [
+      {"exp" => now}, {"iat" => now + 30}, {"exp" => now + 3599}, {"iat" => (now - 2).to_f}, {"exp" => (now + 60).to_s}
+    ].each { |changes| assert_raises(SandboxLease::Invalid) { verify(sign(claims(now).merge(changes))) } }
+  end
+
+  private
+
+  def verify(lease)
+    SandboxLease.verify(lease, @configuration)
+  end
+end

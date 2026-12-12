@@ -1,0 +1,17 @@
+ARG RUBY_IMAGE=ruby:4.0.10-slim-bookworm
+FROM ${RUBY_IMAGE} AS build
+WORKDIR /app
+ENV BUNDLE_FROZEN=true BUNDLE_WITHOUT=test
+RUN apt-get update && apt-get install --no-install-recommends -y build-essential && rm -rf /var/lib/apt/lists/*
+COPY Gemfile Gemfile.lock ./
+RUN bundle install && rm -rf /usr/local/bundle/cache
+
+FROM ${RUBY_IMAGE}
+WORKDIR /app
+ENV RAILS_ENV=production BUNDLE_FROZEN=true BUNDLE_WITHOUT=test BIND_ADDRESS=0.0.0.0 PROVISIONER_DATA_DIR=/app/storage
+COPY --from=build /usr/local/bundle /usr/local/bundle
+COPY . .
+RUN groupadd --system --gid 10001 provisioner && useradd --system --uid 10001 --gid provisioner provisioner && install -d -m 0700 -o provisioner -g provisioner /app/storage
+USER 10001:10001
+EXPOSE 3000
+CMD ["sh", "-c", "bin/rails db:migrate && exec bundle exec puma"]

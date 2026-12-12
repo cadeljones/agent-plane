@@ -1,0 +1,7 @@
+.bundle
+.env*
+log
+storage
+test
+tmp
+vendor
