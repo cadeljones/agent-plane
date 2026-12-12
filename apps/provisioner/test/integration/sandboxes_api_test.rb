@@ -66,6 +66,22 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     assert_equal :wait_readable, @server.accept_nonblock(exception: false)
   end
 
+  test "does not forward a lease that expires while claiming dispatch" do
+    freeze_time
+    now = Time.now.to_i
+    lease = sign(claims(now).merge("exp" => now + 1))
+    expire_lease = ->(*, payload) do
+      travel_to(Time.at(now + 1)) if payload[:name] == "SandboxOperation Update All"
+    end
+
+    ActiveSupport::Notifications.subscribed(expire_lease, "sql.active_record") { submit(lease) }
+
+    assert_response :forbidden
+    assert_equal({"error" => "invalid_lease"}, response.parsed_body)
+    assert_nil SandboxOperation.find_by!(operation_id: OPERATION_ID).dispatch_deadline
+    assert_equal :wait_readable, @server.accept_nonblock(exception: false)
+  end
+
   test "does not route unrecorded IDs, invalid paths or a sandbox recorded on a different runtime" do
     get "/v1/sandboxes/#{SANDBOX_ID}", headers: broker_headers
     assert_response :not_found
