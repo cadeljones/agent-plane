@@ -1,4 +1,8 @@
-use crate::{client, nomad::Appliance};
+use crate::{
+    client,
+    nomad::Appliance,
+    worker::{Enrollment, Worker},
+};
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{
     SigningKey,
@@ -26,6 +30,15 @@ exec("bundle", "exec", "puma", "-C", "-", "-b", "unix:///tmp/http.sock")"#;
 
 pub struct Services {
     dir: PathBuf,
+    placement: Placement,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Placement {
+    Local,
+    Remote(Worker),
+    Worker,
 }
 
 fn token() -> String {
@@ -80,10 +93,63 @@ fn stage_artifact(bundle: &Path, dest: &Path, role: &str) -> Result<()> {
 impl Services {
     pub fn load(root: &Path) -> Result<Option<Self>> {
         let dir = root.join("services");
-        Ok(dir.try_exists()?.then_some(Self { dir }))
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        let placement = if dir.join("placement.json").try_exists()? {
+            let placement: Placement =
+                serde_json::from_slice(&fs::read(dir.join("placement.json"))?)?;
+            if let Placement::Remote(worker) = &placement {
+                worker.validate()?;
+            }
+            placement
+        } else {
+            ensure!(
+                dir.join("ap-runtime").is_file() && dir.join("dispatcher.tar").is_file(),
+                "missing service placement"
+            );
+            Placement::Local
+        };
+        Ok(Some(Self { dir, placement }))
     }
 
-    pub fn install(root: &Path, bundle: &Path, repo: &str) -> Result<Self> {
+    fn roles(&self) -> &'static [&'static str] {
+        if matches!(self.placement, Placement::Worker) {
+            &ROLES[..1]
+        } else {
+            &ROLES
+        }
+    }
+
+    pub fn verify_worker(&self, enrollment: &Enrollment) -> Result<()> {
+        ensure!(
+            matches!(self.placement, Placement::Worker)
+                && Enrollment::load(&self.dir)? == *enrollment,
+            "refusing to change existing enrollment"
+        );
+        Ok(())
+    }
+
+    pub fn worker(root: &Path, bundle: &Path, enrollment: Enrollment) -> Result<Self> {
+        let dir = root.join("services");
+        let tmp = tempfile::tempdir_in(root)?;
+        let stage = tmp.path();
+        let runtime = stage.join("runtime");
+        fs::create_dir(&runtime)?;
+        stage_artifact(bundle, stage, "runtime")?;
+        write(
+            &runtime.join("runtime.json"),
+            json!({"host_id":enrollment.host_id,"smolvm":root.join("runtime/smolvm")}),
+        )?;
+        fs::write(runtime.join("broker.pem"), enrollment.broker)?;
+        fs::write(runtime.join("provisioner.token"), enrollment.token)?;
+        let placement = Placement::Worker;
+        write(&stage.join("placement.json"), json!(placement))?;
+        fs::rename(stage, &dir)?;
+        Ok(Self { dir, placement })
+    }
+
+    pub fn install(root: &Path, bundle: &Path, repo: &str, worker: Option<Worker>) -> Result<Self> {
         ensure!(client::valid_repository(repo), "invalid GitHub repository");
         let home = root.parent().context("missing appliance home")?;
         let dir = root.join("services");
@@ -102,10 +168,16 @@ impl Services {
         let stage = tmp.path();
         fs::create_dir(stage.join("runtime"))?;
         fs::create_dir(stage.join("machines"))?;
-        for role in ROLES {
-            stage_artifact(bundle, stage, role)?;
-        }
+        let placement = match worker {
+            Some(worker) => Placement::Remote(worker),
+            None => {
+                stage_artifact(bundle, stage, "runtime")?;
+                Placement::Local
+            }
+        };
+        write(&stage.join("placement.json"), json!(placement))?;
         for role in &ROLES[1..] {
+            stage_artifact(bundle, stage, role)?;
             fs::create_dir_all(stage.join(role).join("config"))?;
             fs::create_dir(stage.join(role).join("data"))?;
         }
@@ -171,7 +243,7 @@ impl Services {
             }),
         )?;
         fs::rename(stage, &dir)?;
-        Ok(Self { dir })
+        Ok(Self { dir, placement })
     }
 
     fn socket(&self, role: &str) -> PathBuf {
@@ -187,7 +259,10 @@ impl Services {
         let dir = &self.dir;
         let id = format!("ap-{role}");
         let config = if index == 0 {
-            json!({"command":dir.join("ap-runtime"),"args":[dir.join("runtime")]})
+            match &self.placement {
+                Placement::Remote(worker) => worker.tunnel(&self.socket("runtime")),
+                _ => json!({"command":dir.join("ap-runtime"),"args":[dir.join("runtime")]}),
+            }
         } else {
             let dep = ROLES[index - 1];
             json!({"command":dir.parent().unwrap().join("runtime/smolvm"),"args":[
@@ -271,7 +346,10 @@ impl Services {
                 fs::rename(pending, home.join(name))?;
             }
         }
-        for (i, role) in ROLES.into_iter().enumerate() {
+        if let Placement::Remote(worker) = &self.placement {
+            worker.enroll(&self.dir)?;
+        }
+        for (i, &role) in self.roles().iter().enumerate() {
             if !appliance.registered(&format!("ap-{role}"))? {
                 let spec = self.dir.join(format!("{role}.json"));
                 write(&spec, self.job(i, node))?;
@@ -295,10 +373,14 @@ impl Services {
         running: bool,
     ) -> Result<()> {
         ensure!(
-            ROLES.contains(&role),
+            self.roles().contains(&role),
             "expected dispatcher, broker, provisioner or runtime"
         );
         if role == "runtime" {
+            ensure!(
+                !matches!(self.placement, Placement::Remote(_)),
+                "upgrade runtime on the worker host"
+            );
             ensure!(
                 !running,
                 "stop the appliance before replacing the host runtime"
@@ -333,7 +415,7 @@ impl Services {
     }
 
     pub fn status(&self) -> Result<()> {
-        for role in ROLES {
+        for role in self.roles() {
             self.check(role, Duration::ZERO)?;
         }
         Ok(())
@@ -355,7 +437,7 @@ impl Services {
 
     pub fn stop(&self, appliance: &Appliance) -> Result<()> {
         self.require_idle()?;
-        for role in ROLES.into_iter().rev() {
+        for &role in self.roles().iter().rev() {
             let name = format!("ap-{role}");
             if appliance.registered(&name)? {
                 if role == "runtime" {

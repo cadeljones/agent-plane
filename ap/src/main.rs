@@ -2,6 +2,7 @@ mod client;
 mod install;
 mod nomad;
 mod services;
+mod worker;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -14,7 +15,7 @@ use std::{
     process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -34,7 +35,18 @@ fn main() -> Result<ExitCode> {
         [verb, opt, bundle, github, repo]
             if verb == "deploy" && opt == "--bundle" && github == "--github" =>
         {
-            Action::Deploy(Path::new(bundle), repo)
+            Action::Deploy(Path::new(bundle), repo, None)
+        }
+        [verb, opt, bundle, github, repo, flag, path]
+            if verb == "deploy"
+                && opt == "--bundle"
+                && github == "--github"
+                && flag == "--worker" =>
+        {
+            Action::Deploy(Path::new(bundle), repo, Some(Path::new(path)))
+        }
+        [verb, opt, bundle] if verb == "worker" && opt == "--bundle" => {
+            Action::Worker(Path::new(bundle))
         }
         [verb, role, opt, bundle] if verb == "upgrade" && opt == "--bundle" => {
             Action::Upgrade(role, Path::new(bundle))
@@ -78,7 +90,13 @@ fn main() -> Result<ExitCode> {
             install::prepare(&home, &root, ports)?;
             nomad::Appliance::open(root)?.start()
         }
-        Action::Deploy(bundle, repo) => nomad::Appliance::open(root)?.deploy(bundle, repo),
+        Action::Deploy(bundle, repo, target) => {
+            let worker = target.map(worker::Worker::load).transpose()?;
+            nomad::Appliance::open(root)?.deploy(bundle, repo, worker)
+        }
+        Action::Worker(bundle) => {
+            nomad::Appliance::open(root)?.enroll(bundle, worker::Enrollment::receive()?)
+        }
         Action::Upgrade(role, bundle) => nomad::Appliance::open(root)?.upgrade(role, bundle),
         Action::Start => nomad::Appliance::open(root)?.start(),
         Action::Status => nomad::Appliance::open(root)?.status(),
@@ -90,7 +108,8 @@ fn main() -> Result<ExitCode> {
 
 enum Action<'a> {
     Install(nomad::Ports),
-    Deploy(&'a Path, &'a str),
+    Deploy(&'a Path, &'a str, Option<&'a Path>),
+    Worker(&'a Path),
     Upgrade(&'a str, &'a Path),
     Start,
     Status,
