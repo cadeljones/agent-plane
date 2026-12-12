@@ -151,6 +151,7 @@ fn only_authenticated_broker_authorizations_for_this_host_can_start_work() {
         ("repository", json!("../outside")),
         ("command", json!("")),
         ("exp", json!(0)),
+        ("iat", json!(data["iat"].as_u64().unwrap() + 30)),
         ("exp", json!(data["iat"].as_u64().unwrap() + 3601)),
         ("sub", json!("../x")),
         ("memory_mib", json!(65536)),
@@ -177,6 +178,24 @@ fn only_authenticated_broker_authorizations_for_this_host_can_start_work() {
             .count(),
         0
     );
+}
+
+#[test]
+fn waits_for_a_nearby_signed_issue_time_before_admission() {
+    let (_dir, vm) = engine("exit 1");
+    let server = Server::new(vm);
+    let mut data = claims();
+    let start = data["iat"].as_u64().unwrap() + 2;
+    data["iat"] = json!(start);
+    server.request(TOKEN, Some(&server.sign(&data)), 200);
+    assert!(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            >= start
+    );
+    assert_eq!(server.wait()["exit_code"], 125);
 }
 
 #[test]

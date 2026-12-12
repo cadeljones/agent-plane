@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +46,7 @@ fn github_name(name: &str, max: usize) -> bool {
 }
 
 impl Lease {
-    pub fn verify(token: &str, key: &VerifyingKey, host: &str) -> Result<Self> {
+    pub async fn verify(token: &str, key: &VerifyingKey, host: &str) -> Result<Self> {
         let (message, signature) = token
             .rsplit_once('.')
             .ok_or_else(|| anyhow::anyhow!("missing signature"))?;
@@ -66,9 +66,8 @@ impl Lease {
             valid_id(&lease.sub) && valid_id(&lease.jti),
             "invalid identifiers"
         );
-        let now = now()?;
         ensure!(
-            lease.iat <= now && lease.exp > lease.iat && lease.exp - lease.iat <= 3600,
+            lease.exp > lease.iat && lease.exp - lease.iat <= 3600,
             "invalid lifetime"
         );
         ensure!(
@@ -89,6 +88,13 @@ impl Lease {
                 && lease.command.len() <= 32768,
             "invalid command"
         );
+        let issued_at = Duration::from_secs(lease.iat);
+        let wait = issued_at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?);
+        ensure!(wait <= Duration::from_secs(2), "lease issued in the future");
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            ensure!(lease.iat <= now()?, "lease not yet valid");
+        }
         Ok(lease)
     }
 }

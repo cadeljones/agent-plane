@@ -109,6 +109,7 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
 
 async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
     let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
+        .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let id = lease.sub.clone();
     let lock = runtime.reservations.lock().map_err(internal)?.reserve(
@@ -159,7 +160,7 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
     let start = async {
         let mut signed = String::new();
         io::stdin().take(65537).read_to_string(&mut signed)?;
-        let lease = Lease::verify(&signed, &key, &config.host_id)?;
+        let lease = Lease::verify(&signed, &key, &config.host_id).await?;
         ensure!(
             lease.sub == id && claim.matches(&lease, &signed),
             "lease does not match its claim"
