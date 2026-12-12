@@ -1,6 +1,6 @@
 use crate::{
     ApiResult, Launch, Runtime, engine, internal,
-    lease::{Lease, Suspend, Workspace},
+    lease::{Lease, LifecycleGrant, Workspace, valid_id},
     machine::{self, Output},
     reservations::durable,
     status,
@@ -84,8 +84,14 @@ pub async fn suspend(
     RoutePath(id): RoutePath<String>,
     Json(body): Json<Launch>,
 ) -> ApiResult {
-    Suspend::verify(&body.lease, &runtime.key, &runtime.config.host_id, &id)
-        .map_err(|_| StatusCode::FORBIDDEN)?;
+    LifecycleGrant::verify(
+        &body.lease,
+        &runtime.key,
+        &runtime.config.host_id,
+        &id,
+        "ap-suspend+jwt",
+    )
+    .map_err(|_| StatusCode::FORBIDDEN)?;
     let job = Path::new("jobs").join(&id);
     if !job.join("workspace").is_file() {
         return Err(StatusCode::NOT_FOUND);
@@ -95,6 +101,59 @@ pub async fn suspend(
     }
     File::create(job.join("suspend")).map_err(internal)?;
     status(State(runtime), RoutePath(id)).await
+}
+
+pub async fn archive(
+    State(runtime): State<Arc<Runtime>>,
+    RoutePath(id): RoutePath<String>,
+    Json(body): Json<Launch>,
+) -> ApiResult {
+    LifecycleGrant::verify(
+        &body.lease,
+        &runtime.key,
+        &runtime.config.host_id,
+        &id,
+        "ap-archive+jwt",
+    )
+    .map_err(|_| StatusCode::FORBIDDEN)?;
+    let job = Path::new("jobs").join(&id);
+    if !job.join("workspace").is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !job.join("result").is_file() || !job.join("suspended").is_file() {
+        return Err(StatusCode::CONFLICT);
+    }
+    if job.join("archived").is_file() {
+        return status(State(runtime), RoutePath(id)).await;
+    }
+    let placement = id.clone();
+    tokio::task::spawn_blocking(move || discard(&job, &placement))
+        .await
+        .map_err(internal)??;
+    status(State(runtime), RoutePath(id)).await
+}
+
+fn discard(job: &Path, placement: &str) -> Result<(), StatusCode> {
+    let workspace = fs::read_to_string(job.join("workspace")).map_err(internal)?;
+    if !valid_id(&workspace) {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let dir = Path::new("spaces").join(workspace);
+    let lock = File::open(&dir).map_err(internal)?;
+    lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
+    if fs::read_to_string(dir.join("placement")).map_err(internal)? != placement {
+        return Err(StatusCode::CONFLICT);
+    }
+    File::create(job.join("archiving")).map_err(internal)?;
+    durable(&File::open(job).map_err(internal)?).map_err(internal)?;
+    let disk = dir.join("vm");
+    if disk.try_exists().map_err(internal)? {
+        fs::remove_dir_all(disk).map_err(internal)?;
+        durable(&lock).map_err(internal)?;
+    }
+    fs::rename(job.join("archiving"), job.join("archived")).map_err(internal)?;
+    durable(&File::open(job).map_err(internal)?).map_err(internal)?;
+    Ok(())
 }
 
 impl Guest {
@@ -266,13 +325,7 @@ fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<(PathBuf, Fil
         cpus: lease.cpus,
         memory_mib: lease.memory_mib,
     };
-    if let Some(previous) = &space.resume_from {
-        let prior = job.parent().context("missing job root")?.join(previous);
-        ensure!(
-            prior.join("result").is_file() && prior.join("suspended").is_file(),
-            "previous placement not suspended"
-        );
-    } else {
+    if space.resume_from.is_none() {
         fs::create_dir(&dir)?;
         fs::write(dir.join("owner"), serde_json::to_vec(&owner)?)?;
         durable(&File::open(dir.join("owner"))?)?;
@@ -283,9 +336,15 @@ fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<(PathBuf, Fil
     let stored: Owner = serde_json::from_slice(&fs::read(dir.join("owner"))?)?;
     ensure!(stored == owner, "workspace owner mismatch");
     if let Some(previous) = &space.resume_from {
+        let prior = job.parent().context("missing job root")?.join(previous);
         ensure!(
-            fs::read_to_string(dir.join("placement"))? == *previous,
-            "stale placement"
+            prior.join("result").is_file()
+                && prior.join("suspended").is_file()
+                && !prior.join("archiving").try_exists()?
+                && !prior.join("archived").try_exists()?
+                && fs::read_to_string(dir.join("placement"))? == *previous
+                && dir.join("vm").is_dir(),
+            "stale or unavailable placement"
         );
     }
     Ok((dir, lock))
@@ -311,19 +370,24 @@ pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) ->
             .route("/v1/tools", post(tool))
             .layer(DefaultBodyLimit::max(512 * 1024))
             .with_state(guest.clone());
-        fs::write(dir.join("placement"), &lease.sub)?;
-        durable(&File::open(dir.join("placement"))?)?;
+        let placement = tempfile::NamedTempFile::new_in(&dir)?;
+        fs::write(placement.path(), &lease.sub)?;
+        durable(placement.as_file())?;
+        placement.persist(dir.join("placement"))?;
         durable(&File::open(&dir)?)?;
         File::create_new(job.join("ready"))?;
         tokio::select! {
             result=axum::serve(listener,app)=>{result?;anyhow::bail!("tool listener stopped")},
-            result=wait_for_suspend(job)=>result,
+            result=wait_for_suspend(&guest)=>result,
         }
     };
     let result = tokio::select! {
         result=serve=>result,
         _=machine::expiry(deadline)=>Ok(()),
     };
+    if job.join("ready").is_file() {
+        fs::remove_file(Path::new("tools").join(&lease.sub))?;
+    }
     if engine::idle_gate(job, true)?.is_none() {
         timeout(Duration::from_secs(15), guest.manage("stop", &[])).await??;
     }
@@ -341,10 +405,12 @@ pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) ->
     })
 }
 
-async fn wait_for_suspend(job: &Path) -> Result<()> {
+async fn wait_for_suspend(guest: &Guest) -> Result<()> {
+    let job = &guest.job;
     loop {
         sleep(Duration::from_millis(250)).await;
         if job.join("suspend").try_exists()? {
+            let _idle = guest.busy.lock().await;
             return Ok(());
         }
         ensure!(

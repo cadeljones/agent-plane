@@ -60,16 +60,16 @@ impl Workspace {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Suspend {
+pub struct LifecycleGrant {
     aud: String,
     sub: String,
     iat: u64,
     exp: u64,
 }
 
-impl Suspend {
-    pub fn verify(token: &str, key: &VerifyingKey, host: &str, id: &str) -> Result<()> {
-        let grant: Self = signed(token, key, "ap-suspend+jwt")?;
+impl LifecycleGrant {
+    pub fn verify(token: &str, key: &VerifyingKey, host: &str, id: &str, typ: &str) -> Result<()> {
+        let grant: Self = signed(token, key, typ)?;
         let time = now()?;
         ensure!(
             grant.aud == host
@@ -78,7 +78,7 @@ impl Suspend {
                 && grant.iat <= time
                 && time < grant.exp
                 && grant.exp - grant.iat <= 60,
-            "invalid suspension grant"
+            "invalid lifecycle grant"
         );
         Ok(())
     }

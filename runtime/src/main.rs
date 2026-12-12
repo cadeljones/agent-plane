@@ -100,7 +100,9 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
     Ok(Json(Sandbox {
         sandbox_id: id,
         status: if output.is_some() {
-            if job.join("suspended").is_file() {
+            if job.join("archived").is_file() {
+                "archived"
+            } else if job.join("suspended").is_file() {
                 "suspended"
             } else {
                 "exited"
@@ -273,6 +275,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         .route("/v1/sandboxes", post(launch))
         .route("/v1/sandboxes/{id}", get(status))
         .route("/v1/sandboxes/{id}/suspend", post(workspace::suspend))
+        .route("/v1/sandboxes/{id}/archive", post(workspace::archive))
         .layer(DefaultBodyLimit::max(65536))
         .layer(middleware::from_fn_with_state(
             runtime.clone(),

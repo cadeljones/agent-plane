@@ -642,7 +642,36 @@ fn workspace_tools_follow_the_signed_placement_across_suspend_and_wake() {
         200,
     );
     assert_eq!(result["stdout"], "Hello workspace!\nresumed\n", "{result}");
+    let archive = |id: &str, typ: &str, code| {
+        let now = claims()["iat"].as_u64().unwrap();
+        let grant = server.sign_as(typ, &json!({"sub":id,"aud":"lab","iat":now,"exp":now+30}));
+        server.http(
+            "runtime.sock",
+            TOKEN,
+            "POST",
+            &format!("/v1/sandboxes/{id}/archive"),
+            &json!({"lease":grant}).to_string(),
+            code,
+        )
+    };
+    archive(next, "ap-archive+jwt", 409);
+    archive(next, "ap-suspend+jwt", 403);
     suspend(&server, next);
+    archive(ID, "ap-archive+jwt", 409);
+    let disk = server.dir.path().join("spaces").join(ID).join("vm");
+    assert!(disk.is_dir());
+    assert_eq!(archive(next, "ap-archive+jwt", 200)["status"], "archived");
+    assert!(!disk.exists());
+    assert_eq!(archive(next, "ap-archive+jwt", 200)["status"], "archived");
+    assert_eq!(
+        server.request(TOKEN, Some(&wake), 200)["status"],
+        "archived"
+    );
+    let third = "33333333333333333333333333333333";
+    let stale = server.sign(&workspace(third, Some(next), wake_key));
+    server.request(TOKEN, Some(&stale), 200);
+    assert_eq!(server.wait_for(third)["exit_code"], 125);
+    assert!(!disk.exists());
 }
 
 fn child_pid(parent: u32, matches: impl Fn(&[&str]) -> bool) -> u32 {
