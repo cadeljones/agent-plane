@@ -1,0 +1,20 @@
+default: &default
+  adapter: sqlite3
+  max_connections: <%= Integer(ENV.fetch("RAILS_MAX_THREADS", "5"), 10) %>
+  timeout: 5000
+  pragmas:
+    journal_mode: wal
+    synchronous: full
+    foreign_keys: true
+
+development:
+  <<: *default
+  database: <%= ENV.fetch("BROKER_DB_PATH", "storage/development.sqlite3").to_json %>
+
+test:
+  <<: *default
+  database: <%= ENV.fetch("BROKER_TEST_DB_PATH", "storage/test.sqlite3").to_json %>
+
+production:
+  <<: *default
+  database: <%= ENV.fetch("BROKER_DB_PATH", "storage/production.sqlite3").to_json %>
