@@ -1,0 +1,138 @@
+mod install;
+mod nomad;
+
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, DirBuilder, File, TryLockError},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] start|status|stop\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.";
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (home, args) = match args.as_slice() {
+        [flag, path, rest @ ..] if flag == "--home" => (Some(PathBuf::from(path)), rest),
+        _ => (None, args.as_slice()),
+    };
+    let action = match args {
+        [verb] if verb == "install" => Action::Install(nomad::Ports::new(14646)?),
+        [verb, flag, port] if verb == "install" && flag == "--port" => Action::Install(
+            nomad::Ports::new(port.parse().context("invalid HTTP port")?)?,
+        ),
+        [verb] if verb == "start" => Action::Start,
+        [verb] if verb == "status" => Action::Status,
+        [verb] if verb == "stop" => Action::Stop,
+        _ => bail!("{USAGE}"),
+    };
+    install::Release::host()?;
+    let home = match home {
+        Some(home) => home,
+        None => PathBuf::from(env::var_os("HOME").context("set HOME or pass --home")?)
+            .join(".agent-plane-appliance"),
+    };
+
+    let uid = unsafe { libc::geteuid() };
+    ensure!(uid != 0, "run ap as an unprivileged user");
+    unsafe { libc::umask(0o077) };
+    let (home, _lock) = lock_home(&home, uid, matches!(action, Action::Install(_)))?;
+    let root = home.join("cluster");
+    match action {
+        Action::Install(ports) => {
+            ensure!(
+                fs::read_dir(&home)?.next().is_none(),
+                "installation requires an empty appliance home; use start on an existing installation"
+            );
+            ports.ensure_available()?;
+            install::prepare(&home, &root, ports)?;
+            nomad::Appliance::open(root)?.start()
+        }
+        Action::Start => nomad::Appliance::open(root)?.start(),
+        Action::Status => nomad::Appliance::open(root)?.status(),
+        Action::Stop => nomad::Appliance::open(root)?.stop(),
+    }
+}
+
+enum Action {
+    Install(nomad::Ports),
+    Start,
+    Status,
+    Stop,
+}
+
+fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {
+    ensure!(
+        home.is_absolute(),
+        "appliance home must be an absolute path"
+    );
+    let name = home
+        .file_name()
+        .context("appliance home requires a directory name")?;
+    let parent = home
+        .parent()
+        .context("appliance home requires a parent directory")?;
+    let home = parent.canonicalize()?.join(name);
+    ensure!(
+        home.to_str()
+            .is_some_and(|path| !path.chars().any(char::is_control)),
+        "appliance home must be UTF-8 without control characters"
+    );
+    if install {
+        match DirBuilder::new().mode(0o700).create(&home) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error).context("creating appliance home"),
+        }
+    }
+    let meta =
+        fs::symlink_metadata(&home).context("opening appliance home; run ap install first")?;
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o777 == 0o700 && meta.uid() == uid,
+        "appliance home must be a directory owned by the current user with mode 0700"
+    );
+    let lock = File::open(&home)?;
+    match lock.try_lock() {
+        Ok(()) => Ok((home, lock)),
+        Err(TryLockError::WouldBlock) => bail!("another ap command is using this appliance home"),
+        Err(TryLockError::Error(error)) => Err(error).context("locking appliance home"),
+    }
+}
+
+fn command(root: &Path, program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", root)
+        .env("TMPDIR", root.join("tmp"))
+        .env("LC_ALL", "C");
+    command
+}
+
+fn run(command: &mut Command) -> Result<String> {
+    let program = command.get_program().to_owned();
+    let output = command
+        .output()
+        .with_context(|| format!("running {program:?}"))?;
+    checked_output(&program.to_string_lossy(), output)
+}
+
+fn checked_output(program: &str, output: Output) -> Result<String> {
+    ensure!(
+        output.status.success(),
+        "{program} exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}
