@@ -1,0 +1,100 @@
+import { createSandboxClient, sandboxToolFields, shellOutput } from './sandbox.mjs';
+
+const tuiCommands = new Set([
+  '/compact', '/copy', '/hotkeys', '/name', '/quit', '/session', '/tree',
+]);
+
+const toolDescriptions = {
+  read: 'Read a text file in the remote sandbox.',
+  write: 'Write text to a file in the remote sandbox.',
+  edit: 'Replace exact text in a file in the remote sandbox.',
+  bash: 'Run a shell command in the remote sandbox.',
+};
+
+export function hostedExtension(config, token, CustomEditor) {
+  const callSandbox = config.sandbox ? createSandboxClient(token) : undefined;
+  return pi => {
+    const fetch = globalThis.fetch;
+    const endpoint = `${config.modelUrl}/chat/completions`;
+    globalThis.fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url !== endpoint) {
+        return Promise.reject(new Error('Network request outside the configured model endpoint refused'));
+      }
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      headers.delete('authorization');
+      return fetch(input, { ...init, headers, redirect: 'error' });
+    };
+    pi.registerProvider('agent-plane', {
+      name: 'Agent Plane',
+      baseUrl: config.modelUrl,
+      api: 'openai-completions',
+      apiKey: 'unused-local-bridge-placeholder',
+      models: [{
+        id: config.modelId, name: config.modelId, input: ['text'], reasoning: false,
+        contextWindow: 32768, maxTokens: 4096,
+      }],
+    });
+
+    pi.on('session_before_switch', () => ({ cancel: true }));
+    pi.on('session_before_fork', () => ({ cancel: true }));
+    pi.on('session_start', (_event, ctx) => {
+      if (!ctx.hasUI) return;
+      ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+        const editor = new CustomEditor(tui, theme, keybindings);
+        let submit;
+        Object.defineProperty(editor, 'onSubmit', {
+          set(handler) { submit = handler; },
+          get() {
+            return text => {
+              const trimmed = text.trim();
+              if (trimmed.startsWith('/') && !tuiCommands.has(trimmed.split(' ')[0])) {
+                ctx.ui.notify('That command is disabled in hosted Pi.', 'warning');
+                return;
+              }
+              return submit?.(text);
+            };
+          },
+        });
+        return editor;
+      });
+    });
+
+    pi.on('user_bash', () => {
+      if (!callSandbox) throw new Error('Shell refused: no sandbox is configured');
+      return { operations: {
+        async exec(command, _cwd, { onData, signal }) {
+          const result = await callSandbox('bash', { command }, signal);
+          onData(Buffer.from(shellOutput(result)));
+          return { exitCode: result.exit_code };
+        },
+      } };
+    });
+
+    if (!callSandbox) return;
+    for (const [tool, fields] of Object.entries(sandboxToolFields)) {
+      pi.registerTool({
+        name: tool,
+        label: `Sandbox ${tool}`,
+        description: toolDescriptions[tool],
+        parameters: {
+          type: 'object',
+          properties: Object.fromEntries(fields.map(field => [field, { type: 'string' }])),
+          required: fields,
+          additionalProperties: false,
+        },
+        executionMode: 'sequential',
+        async execute(_id, args, signal) {
+          const result = await callSandbox(tool, args, signal);
+          if (result.exit_code !== 0) {
+            throw new Error(`Sandbox ${tool} exited with code ${result.exit_code}\n${shellOutput(result)}`);
+          }
+          return {
+            content: [{ type: 'text', text: tool === 'read' ? result.stdout : shellOutput(result) }],
+            details: {},
+          };
+        },
+      });
+    }
+  };
+}
