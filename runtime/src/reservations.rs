@@ -3,7 +3,7 @@ use crate::{
     lease::{self, Lease, valid_id},
     machine::Output,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,8 @@ use tempfile::{NamedTempFile, TempDir};
 
 pub const MAX_CPUS: u32 = 8;
 pub const MAX_MEMORY_MIB: u32 = 16 * 1024;
+const PENDING_RESULT: &str = "pending-result";
+const RESULT: &str = "result";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,10 +30,15 @@ pub struct Claim {
     memory_mib: u32,
     pub boot: String,
     pub exp: u64,
+    pub engine: engine::State,
 }
 
 impl Claim {
     pub fn read(job: &Path) -> Result<Self> {
+        ensure!(
+            fs::symlink_metadata(job)?.is_dir(),
+            "unexpected runtime job directory"
+        );
         let claim: Self = serde_json::from_slice(&fs::read(job.join("claim"))?)?;
         ensure!(
             valid_id(&claim.jti)
@@ -81,21 +88,48 @@ pub fn durable(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-pub fn read_result(job: &Path) -> Result<Option<Output>> {
-    match fs::read(job.join("result")) {
+fn read_result(job: &Path) -> Result<Option<Output>> {
+    match fs::read(job.join(RESULT)) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-pub fn record_result(job: &Path, output: &Output) -> Result<()> {
+pub fn ending(job: &Path) -> Result<bool> {
+    Ok(job.join(RESULT).try_exists()? || job.join(PENDING_RESULT).try_exists()?)
+}
+
+fn stage_result(job: &Path, output: &Output) -> Result<()> {
     let mut file = NamedTempFile::new_in(job)?;
     serde_json::to_writer(&mut file, output)?;
     durable(file.as_file())?;
-    file.persist_noclobber(job.join("result"))?;
+    file.persist_noclobber(job.join(PENDING_RESULT))?;
     durable(&File::open(job)?)?;
     Ok(())
+}
+
+pub fn finish(job: &Path, claim: &Claim, same_boot: bool, output: &Output) -> Result<bool> {
+    let Some(_gate) = engine::idle_gate(job, same_boot)? else {
+        return Ok(false);
+    };
+    if job.join(RESULT).try_exists()? {
+        return Ok(true);
+    }
+    let pending = job.join(PENDING_RESULT);
+    if !pending.try_exists()? {
+        stage_result(job, output)?;
+    }
+    if same_boot && !engine::stop_cli(job)? {
+        return Ok(false);
+    }
+    claim
+        .engine
+        .cleanup(job)
+        .with_context(|| format!("cleaning engine state for {}", job.display()))?;
+    fs::rename(pending, job.join(RESULT))?;
+    durable(&File::open(job)?)?;
+    Ok(true)
 }
 
 pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Output>> {
@@ -105,15 +139,8 @@ pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Output>
     let old_boot = claim.boot != boot;
     let expired = lease::now()? >= claim.exp;
     let supervisor = File::open(job.join("active"))?;
-    let lost = unlocked(&supervisor)?;
-    if !old_boot && !expired && !lost {
+    if !old_boot && !expired && !unlocked(&supervisor)? && !ending(job)? {
         return read_result(job);
-    }
-    let Some(_gate) = engine::idle_gate(job, !old_boot)? else {
-        return read_result(job);
-    };
-    if let Some(output) = read_result(job)? {
-        return Ok(Some(output));
     }
     let output = Output::failure(if old_boot {
         "sandbox interrupted by host restart"
@@ -122,8 +149,10 @@ pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Output>
     } else {
         "sandbox supervisor lost"
     });
-    record_result(job, &output)?;
-    Ok(Some(output))
+    if finish(job, claim, !old_boot, &output)? {
+        return read_result(job);
+    }
+    Ok(None)
 }
 
 impl Reservations {
@@ -148,11 +177,21 @@ impl Reservations {
                     .is_none(),
                 "duplicate runtime operation"
             );
-            if reconcile(&job, &claim, &reservations.boot)?.is_none() {
-                reservations.live.push(Live { job, claim });
-            }
+            reservations.live.push(Live { job, claim });
         }
+        reservations.reap();
         Ok(reservations)
+    }
+
+    pub fn reap(&mut self) {
+        self.live
+            .retain(|live| match reconcile(&live.job, &live.claim, &self.boot) {
+                Ok(output) => output.is_none(),
+                Err(error) => {
+                    internal(error);
+                    true
+                }
+            });
     }
 
     pub fn reserve(
@@ -178,25 +217,17 @@ impl Reservations {
         if job.try_exists().map_err(internal)? {
             return Err(StatusCode::CONFLICT);
         }
+        self.reap();
         let mut cpus = u32::from(lease.cpus);
         let mut memory_mib = lease.memory_mib;
-        let mut idx = 0;
-        while idx < self.live.len() {
-            let live = &self.live[idx];
-            if reconcile(&live.job, &live.claim, &self.boot)
-                .map_err(internal)?
-                .is_some()
-            {
-                self.live.swap_remove(idx);
-            } else {
-                cpus = cpus.saturating_add(live.claim.cpus);
-                memory_mib = memory_mib.saturating_add(live.claim.memory_mib);
-                idx += 1;
-            }
+        for live in &self.live {
+            cpus = cpus.saturating_add(live.claim.cpus);
+            memory_mib = memory_mib.saturating_add(live.claim.memory_mib);
         }
         if cpus > max_cpus || memory_mib > max_memory_mib {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+        let pending = TempDir::new_in("pending").map_err(internal)?;
         let claim = Claim {
             jti: lease.jti.clone(),
             digest,
@@ -204,8 +235,9 @@ impl Reservations {
             memory_mib: lease.memory_mib,
             boot: self.boot.clone(),
             exp: lease.exp,
+            engine: engine::State::prepare(pending.path()).map_err(internal)?,
         };
-        let lock = prepare(&job, &claim, supervisor).map_err(internal)?;
+        let lock = prepare(pending.path(), &job, &claim, supervisor).map_err(internal)?;
         self.operations.insert(claim.jti.clone(), digest);
         self.live.push(Live { job, claim });
         durable(&File::open("jobs").map_err(internal)?).map_err(internal)?;
@@ -213,9 +245,7 @@ impl Reservations {
     }
 }
 
-fn prepare(job: &Path, claim: &Claim, supervisor: &Path) -> Result<File> {
-    let pending = TempDir::new_in("pending")?;
-    let path = pending.path();
+fn prepare(path: &Path, job: &Path, claim: &Claim, supervisor: &Path) -> Result<File> {
     let lock = File::create_new(path.join("active"))?;
     lock.try_lock()?;
     File::create_new(path.join("gate"))?;

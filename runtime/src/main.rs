@@ -15,9 +15,7 @@ use axum::{
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use lease::{Lease, valid_id};
 use machine::Output;
-use reservations::{
-    Claim, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, read_result, reconcile, record_result,
-};
+use reservations::{Claim, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, finish, reconcile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -178,14 +176,8 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
             })
         }
     };
-    let _gate = loop {
-        if let Some(gate) = engine::idle_gate(&job, true)? {
-            break gate;
-        }
+    while !finish(&job, &claim, true, &output)? {
         tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    if read_result(&job)?.is_none() {
-        record_result(&job, &output)?;
     }
     Ok(())
 }
@@ -235,8 +227,12 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let lock = File::create("runtime.lock")?;
     lock.try_lock()
         .context("another runtime owns this directory")?;
-    for dir in ["jobs", "pending", "engine"] {
+    for dir in ["jobs", "pending", engine::IMAGE_CACHE] {
         fs::create_dir_all(dir)?;
+        ensure!(
+            fs::symlink_metadata(dir)?.is_dir(),
+            "unexpected runtime directory at {dir}"
+        );
     }
     engine::check_version(&config.smolvm)?;
     let boot = engine::boot_id()?;
@@ -257,6 +253,19 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         boot,
         executable,
         reservations,
+    });
+    let reaper = runtime.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match reaper.reservations.lock() {
+                Ok(mut reservations) => reservations.reap(),
+                Err(error) => {
+                    internal(error);
+                    return;
+                }
+            }
+        }
     });
     let routes = Router::new()
         .route("/v1/sandboxes", post(launch))
