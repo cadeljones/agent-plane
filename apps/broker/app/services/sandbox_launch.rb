@@ -13,9 +13,7 @@ class SandboxLaunch
     lease = reserve(launch)
     return lease unless lease.status == "reserved"
 
-    if lease.runtime_id != @settings.runtime_id || lease.provisioner_url != @settings.provisioner_uri.to_s
-      raise ProvisionerClient::Unconfirmed
-    end
+    raise ProvisionerClient::Unconfirmed unless lease.placed_on?(@settings)
     if lease.expires_at <= Time.now.to_i
       SandboxLease.expire_due!
       return lease.reload

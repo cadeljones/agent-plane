@@ -1,7 +1,7 @@
 require "net/http"
 
 class ProvisionerClient
-  MAX_REPLY_BYTES = 4096
+  MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
   class Unconfirmed < StandardError; end
 
@@ -12,10 +12,27 @@ class ProvisionerClient
 
   def start_sandbox(lease)
     request = Net::HTTP::Post.new(@uri)
-    request["Authorization"] = "Bearer #{@token}"
     request["Content-Type"] = "application/json"
-    request["Accept"] = "application/json"
     request.body = JSON.generate("lease" => lease.signed_lease)
+    perform(request, lease, 4096).fetch("status")
+  end
+
+  def inspect_sandbox(lease)
+    request = Net::HTTP::Get.new("#{@uri.path}/#{lease.sandbox_id}")
+    result = perform(request, lease, MAX_OUTPUT_BYTES)
+    return result.slice("sandbox_id", "status") if result["status"] == "running"
+
+    unless result["exit_code"].is_a?(Integer) && result["stdout"].is_a?(String) && result["stderr"].is_a?(String)
+      raise Unconfirmed
+    end
+    result.slice("sandbox_id", "status", "exit_code", "stdout", "stderr")
+  end
+
+  private
+
+  def perform(request, lease, limit)
+    request["Authorization"] = "Bearer #{@token}"
+    request["Accept"] = "application/json"
     http = Net::HTTP.new(@uri.hostname, @uri.port, nil)
     http.use_ssl = @uri.scheme == "https"
     http.open_timeout = 3
@@ -29,7 +46,7 @@ class ProvisionerClient
         session.request(request) do |response|
           raise Unconfirmed unless response.code == "200"
           response.read_body do |chunk|
-            raise Unconfirmed if body.bytesize + chunk.bytesize > MAX_REPLY_BYTES
+            raise Unconfirmed if body.bytesize + chunk.bytesize > limit
             body << chunk
           end
         end
@@ -39,7 +56,7 @@ class ProvisionerClient
     unless result.is_a?(Hash) && result["sandbox_id"] == lease.sandbox_id && %w[running exited].include?(result["status"])
       raise Unconfirmed
     end
-    result.fetch("status")
+    result
   rescue Timeout::Error, SocketError, SystemCallError, IOError, Net::ProtocolError, OpenSSL::SSL::SSLError, JSON::ParserError
     raise Unconfirmed
   end

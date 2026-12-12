@@ -38,7 +38,7 @@ class SandboxesTest < ActionDispatch::IntegrationTest
       file.close
       File.unlink(file.path)
     end
-    Rails.application.config.x.broker_settings = nil
+    Rails.application.config.x.broker.settings = nil
   end
 
   test "authorizes independently and sends only the signed lease over HTTP after the reservation commits" do
@@ -274,10 +274,48 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     assert @provider.requests.empty?
   end
 
+  test "read returns only the recorded sandbox output under the original project and target" do
+    submit(launch)
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    path = "/v1/sandboxes/#{id}"
+    get path
+    assert_error 401, "unauthorized"
+    @env["BROKER_COMPARTMENT"] = "another"
+    configure
+    get path, headers: headers
+    assert_error 404, "unknown_sandbox"
+    @env["BROKER_COMPARTMENT"] = "lab"
+    @env["BROKER_RUNTIME_ID"] = "other"
+    configure
+    get path, headers: headers
+    assert_error 502, "provisioner_unconfirmed"
+    assert @provider.requests.empty?
+    @env["BROKER_RUNTIME_ID"] = "lab-runtime"
+    configure
+
+    output = {"sandbox_id" => id, "status" => "exited", "exit_code" => 3, "stdout" => "ok", "stderr" => ""}
+    [output.merge("sandbox_id" => SecureRandom.hex(16)), output.except("stderr")].each do |bad|
+      @provider.replies << ->(_) { ["200 OK", JSON.generate(bad)] }
+      get path, headers: headers
+      assert_error 502, "provisioner_unconfirmed"
+      assert_equal "running", SandboxLease.sole.status
+      @provider.requests.pop(true)
+    end
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(output.merge("extra" => "private"))] }
+    get path, headers: headers
+    assert_response :ok
+    assert_equal output, response.parsed_body
+    assert_equal "exited", SandboxLease.sole.status
+    request = @provider.requests.pop(true)
+    assert_equal ["GET", path, "Bearer #{@env.fetch("BROKER_PROVISIONER_TOKEN")}"],
+      [request.method, request.path, request.headers.fetch("authorization")]
+  end
+
   private
 
   def configure
-    Rails.application.config.x.broker_settings = BrokerSettings.new(@env)
+    Rails.application.config.x.broker.settings = BrokerSettings.new(@env)
   end
 
   def launch(overrides = {}, key: @operator)

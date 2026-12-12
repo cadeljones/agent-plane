@@ -24,8 +24,8 @@ class LoopbackProvisioner
             key, value = line.split(":", 2)
             headers[key.downcase] = value.strip
           end
-          body = socket.read(Integer(headers.fetch("content-length")))
-          request = Request.new(method, path, headers, JSON.parse(body))
+          body = socket.read(Integer(headers.fetch("content-length", 0)))
+          request = Request.new(method, path, headers, body.empty? ? nil : JSON.parse(body))
           @requests << request
           reply = @replies.empty? ? default_reply : @replies.pop
           status, content = reply.call(request)

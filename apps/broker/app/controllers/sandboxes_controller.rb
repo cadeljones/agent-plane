@@ -1,13 +1,10 @@
 class SandboxesController < ActionController::API
   MAX_BODY_BYTES = CompactJws::MAX_LAUNCH_BYTES + 128
 
+  before_action :authenticate_dispatcher
+
   def create
-    response.headers["Cache-Control"] = "no-store"
     settings = BrokerSettings.current
-    unless authenticated?(settings)
-      response.headers["WWW-Authenticate"] = "Bearer"
-      return refuse("unauthorized", 401)
-    end
     return refuse("invalid_request", 400) unless request.media_type == "application/json" && request.query_string.empty?
 
     body = request.body.read(MAX_BODY_BYTES + 1)
@@ -30,7 +27,35 @@ class SandboxesController < ActionController::API
     refuse("provisioner_unconfirmed", 502)
   end
 
+  def show
+    settings = BrokerSettings.current
+    lease = SandboxLease.find_by(sandbox_id: request.path_parameters.fetch(:id),
+      project: settings.project, compartment: settings.compartment,
+      policy_revision: settings.policy_revision, repository: settings.repository)
+    return refuse("unknown_sandbox", 404) unless lease
+    return refuse("provisioner_unconfirmed", 502) unless lease.placed_on?(settings)
+
+    result = ProvisionerClient.new(settings).inspect_sandbox(lease)
+    if result.fetch("status") == "exited"
+      SandboxLease.where(operation_id: lease.operation_id, status: %w[reserved running])
+        .update_all(status: "exited", signed_lease: nil, updated_at: Time.now)
+    elsif lease.expires_at <= Time.now.to_i || lease.status == "expired"
+      result = {"sandbox_id" => lease.sandbox_id, "status" => "expired"}
+    end
+    render json: result
+  rescue ProvisionerClient::Unconfirmed
+    refuse("provisioner_unconfirmed", 502)
+  end
+
   private
+
+  def authenticate_dispatcher
+    response.headers["Cache-Control"] = "no-store"
+    return if authenticated?(BrokerSettings.current)
+
+    response.headers["WWW-Authenticate"] = "Bearer"
+    refuse("unauthorized", 401)
+  end
 
   def authenticated?(settings)
     candidate = /\ABearer (\S+)\z/i.match(request.authorization.to_s)&.[](1)

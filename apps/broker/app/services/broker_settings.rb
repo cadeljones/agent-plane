@@ -39,7 +39,7 @@ class BrokerSettings
   end
 
   def self.current
-    Rails.application.config.x.broker_settings ||= new(ENV)
+    Rails.application.config.x.broker.settings ||= new(ENV)
   end
 
   private
