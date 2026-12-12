@@ -5,8 +5,8 @@ use std::{
     env, fs,
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
-    path::PathBuf,
-    process::{Child, Command},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::Barrier,
     thread::{self, sleep},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -140,7 +140,8 @@ fn claims() -> Value {
 
 #[test]
 fn only_authenticated_broker_authorizations_for_this_host_can_start_work() {
-    let server = Server::new("/usr/bin/false".into());
+    let (_dir, vm) = engine("exit 1");
+    let server = Server::new(vm);
     let data = claims();
     let signed = server.sign(&data);
     server.request("wrong", Some(&signed), 401);
@@ -180,7 +181,8 @@ fn only_authenticated_broker_authorizations_for_this_host_can_start_work() {
 
 #[test]
 fn retries_cannot_reexecute_or_replace_a_failed_launch() {
-    let mut server = Server::new("/usr/bin/false".into());
+    let (_dir, vm) = engine("exit 1");
+    let mut server = Server::new(vm);
     let mut data = claims();
     let lease = server.sign(&data);
     server.request(TOKEN, Some(&lease), 200);
@@ -201,23 +203,46 @@ fn retries_cannot_reexecute_or_replace_a_failed_launch() {
     assert_eq!(server.wait(), output);
 }
 
-fn fake_machine() -> (TempDir, PathBuf) {
+fn engine(script: &str) -> (TempDir, PathBuf) {
     let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let vm = dir.path().join("machine");
     fs::write(
         &vm,
-        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$PPID\" >>invocations\nfor i in $(seq 1 100); do\n  test -f finish && break\n  sleep 0.1\ndone\nprintf 'ap:guest-ready\\n' >&2\nprintf 'ran once\\n'\n",
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'smolvm 1.41.0'; exit 0; fi\n{script}\n"),
     )
     .unwrap();
     fs::set_permissions(&vm, fs::Permissions::from_mode(0o700)).unwrap();
     (dir, vm)
 }
 
+fn fake_machine() -> (TempDir, PathBuf) {
+    engine(
+        r#"
+if [ "$1" = machine ]; then
+  printf '%s\n' "$PPID" >>invocations
+  cat >/dev/null
+  "$SMOLVM_BOOT_BINARY" _boot-vm-owned fake-config fake-token
+  exit $?
+fi
+printf '%s\n' "$$" >>boots
+for i in $(seq 1 150); do
+  test -f finish && break
+  sleep 0.1
+done
+printf 'ap:guest-ready\n' >&2
+printf 'ran once\n'
+"#,
+    )
+}
+
 fn wait_for_invocations(server: &Server, count: usize) -> Vec<i32> {
-    let path = server.dir.path().join("engine/invocations");
+    wait_for_pids(&server.dir.path().join("engine/invocations"), count)
+}
+
+fn wait_for_pids(path: &Path, count: usize) -> Vec<i32> {
     let start = Instant::now();
     loop {
-        match fs::read_to_string(&path) {
+        match fs::read_to_string(path) {
             Ok(contents) if contents.lines().count() >= count => {
                 return contents.lines().map(|line| line.parse().unwrap()).collect();
             }
@@ -231,16 +256,14 @@ fn wait_for_invocations(server: &Server, count: usize) -> Vec<i32> {
 }
 
 #[test]
-fn reserve_recovers_unpublished_claims_after_restart() {
-    let mut server = Server::new("/usr/bin/false".into());
-    let jobs = server.dir.path().join("jobs");
-    fs::create_dir(jobs.join(ID)).unwrap();
-    let pending = jobs.join(".pending");
+fn reserve_ignores_unpublished_claims_without_deleting_unfamiliar_files() {
+    let (_dir, vm) = engine("exit 1");
+    let mut server = Server::new(vm);
+    let pending = server.dir.path().join("pending/unfamiliar");
     fs::create_dir(&pending).unwrap();
     fs::write(pending.join("claim"), b"{\"jti\":").unwrap();
-    fs::File::create(pending.join("active")).unwrap();
     server.restart();
-    assert!(!pending.exists());
+    assert_eq!(fs::read(pending.join("claim")).unwrap(), b"{\"jti\":");
     server.request(TOKEN, None, 404);
     server.request(TOKEN, Some(&server.sign(&claims())), 200);
     assert_eq!(server.wait()["stderr"], "sandbox failed to start");
@@ -324,63 +347,256 @@ fn reserve_bounds_total_live_cpus_and_memory_across_restart() {
     }
 }
 
+fn one_slot(vm: PathBuf) -> Server {
+    Server::with_config(json!({"host_id":"lab","smolvm":vm,"max_cpus":1,"max_memory_mib":512}))
+}
+
+fn job(server: &Server) -> PathBuf {
+    server.dir.path().join("jobs").join(ID)
+}
+
 #[test]
-fn stopped_supervisor_and_lost_result_keep_capacity_reserved() {
+fn failed_engine_exec_releases_the_reservation() {
+    let (_dir, vm) = engine("exit 1");
+    let mut server = one_slot(vm.clone());
+    fs::set_permissions(&vm, fs::Permissions::from_mode(0o600)).unwrap();
+    let signed = server.sign(&claims());
+    server.request(TOKEN, Some(&signed), 200);
+    assert_eq!(server.wait()["stderr"], "sandbox failed to start");
+    fs::set_permissions(&vm, fs::Permissions::from_mode(0o700)).unwrap();
+    server.restart();
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn subsecond_lease_releases_the_reservation_without_invoking_the_engine() {
+    let (_dir, vm) = engine("touch invoked; exit 1");
+    let server = one_slot(vm);
+    while UNIX_EPOCH.elapsed().unwrap().subsec_millis() > 100 {
+        sleep(Duration::from_millis(10));
+    }
+    let mut data = claims();
+    data["exp"] = json!(data["iat"].as_u64().unwrap() + 1);
+    server.request(TOKEN, Some(&server.sign(&data)), 200);
+    assert_eq!(server.wait()["exit_code"], 125);
+    assert!(!server.dir.path().join("engine/invoked").exists());
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+    assert!(server.dir.path().join("engine/invoked").exists());
+}
+
+#[test]
+fn unfinished_handoff_without_a_boot_releases_capacity_and_keeps_replay_record() {
+    let (_dir, vm) = engine("touch invoked; exit 1");
+    let mut server = one_slot(vm);
+    let signed = server.sign(&claims());
+    server.request(TOKEN, Some(&signed), 200);
+    server.wait();
+    fs::remove_file(job(&server).join("result")).unwrap();
+    let invoked = server.dir.path().join("engine/invoked");
+    fs::remove_file(&invoked).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_ap-runtime"))
+        .arg(server.dir.path())
+        .args(["supervise", ID])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!invoked.exists());
+    assert_eq!(server.wait()["stderr"], "sandbox failed to start");
+    fs::remove_file(job(&server).join("result")).unwrap();
+    server.restart();
+    assert_eq!(server.wait()["stderr"], "sandbox supervisor lost");
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    assert!(!invoked.exists());
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn host_boot_change_finalizes_outstanding_claims_without_reopening_authorization() {
+    let (_dir, vm) = engine("exit 1");
+    let mut server = one_slot(vm);
+    let data = claims();
+    let signed = server.sign(&data);
+    server.request(TOKEN, Some(&signed), 200);
+    server.wait();
+    let claim_path = job(&server).join("claim");
+    let mut prior: Value = serde_json::from_slice(&fs::read(&claim_path).unwrap()).unwrap();
+    assert_ne!(prior["boot"], "00000000-0000-0000-0000-000000000000");
+    prior["boot"] = json!("00000000-0000-0000-0000-000000000000");
+    fs::write(claim_path, prior.to_string()).unwrap();
+    fs::remove_file(job(&server).join("result")).unwrap();
+    server.restart();
+    assert_eq!(
+        server.wait()["stderr"],
+        "sandbox interrupted by host restart"
+    );
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    let mut changed = data;
+    changed["command"] = json!("different");
+    server.request(TOKEN, Some(&server.sign(&changed)), 409);
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn lost_supervisor_does_not_release_a_live_vm_or_extend_its_deadline() {
     let (_dir, vm) = fake_machine();
-    let mut server =
-        Server::with_config(json!({"host_id":"lab","smolvm":vm,"max_cpus":1,"max_memory_mib":512}));
+    let mut server = one_slot(vm);
     let mut data = claims();
     let exp = data["iat"].as_u64().unwrap() + 6;
     data["exp"] = json!(exp);
     let signed = server.sign(&data);
     let next = server.sign(&workload(2, 1, 512));
     server.request(TOKEN, Some(&signed), 200);
-    let [pid] = wait_for_invocations(&server, 1)[..] else {
-        panic!("expected one supervisor")
-    };
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let pid = wait_for_invocations(&server, 1)[0];
+    wait_for_pids(&server.dir.path().join("engine/boots"), 1);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    server.restart();
     assert_eq!(
         server.request(TOKEN, Some(&signed), 200)["status"],
         "running"
     );
     server.request(TOKEN, Some(&next), 503);
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    fs::File::create(server.dir.path().join("engine/finish")).unwrap();
-    let failed = server.wait();
-    assert_eq!(
-        failed,
-        json!({"sandbox_id":ID,"status":"exited","exit_code":125,"stdout":"","stderr":"sandbox supervisor lost"})
-    );
-    server.restart();
-    server.request(TOKEN, Some(&next), 503);
-    while SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        < exp
-    {
-        sleep(Duration::from_millis(50));
-    }
+    assert_eq!(server.wait()["stderr"], "compute lease expired");
+    assert!(UNIX_EPOCH.elapsed().unwrap().as_millis() < (u128::from(exp) + 1) * 1000);
     assert_eq!(
         server.request(TOKEN, Some(&signed), 200)["status"],
         "exited"
     );
-    assert_eq!(server.wait(), failed);
     let mut expired = workload(3, 1, 512);
     expired["iat"] = data["iat"].clone();
     expired["exp"] = json!(exp);
     server.request(TOKEN, Some(&server.sign(&expired)), 403);
     assert_eq!(wait_for_invocations(&server, 1), vec![pid]);
+    fs::File::create(server.dir.path().join("engine/finish")).unwrap();
+    server.request(TOKEN, Some(&next), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 0);
+}
+
+fn real_engine() -> PathBuf {
+    fs::canonicalize(env::var_os("AP_SMOLVM").unwrap()).unwrap()
+}
+
+fn child_pid(parent: u32, matches: impl Fn(&[&str]) -> bool) -> u32 {
+    let output = Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid=,command="])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = String::from_utf8_lossy(&output.stdout);
+    let children: Vec<u32> = output
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<_> = line.split_whitespace().collect();
+            (words.get(1)?.parse::<u32>().ok()? == parent && matches(&words[2..]))
+                .then(|| words[0].parse().unwrap())
+        })
+        .collect();
+    let [pid] = children[..] else {
+        panic!("expected one matching child of {parent}: {children:?}")
+    };
+    pid
+}
+
+struct Stopped(u32);
+
+impl Stopped {
+    fn new(pid: u32) -> Self {
+        assert_eq!(
+            unsafe { libc::kill(pid.try_into().unwrap(), libc::SIGSTOP) },
+            0
+        );
+        Self(pid)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0.try_into().unwrap(), libc::SIGCONT) };
+    }
+}
+
+fn vmm_running(server: &Server) -> bool {
+    let path = job(server).join("vmm");
+    if !path.exists() {
+        return false;
+    }
+    let identity: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let output = Command::new("ps")
+        .args(["-p", &identity["pid"].to_string(), "-o", "state=,command="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let home = server.dir.path().canonicalize().unwrap();
+    text.contains("_boot-vm-owned")
+        && text.contains(home.to_str().unwrap())
+        && !text.trim_start().starts_with('Z')
+}
+
+fn wait_for_vmm(server: &Server) {
+    let start = Instant::now();
+    while !vmm_running(server) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "VMM did not start"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "requires AP_SMOLVM and outbound HTTPS"]
+fn real_vmm_obeys_lease_deadline_with_both_supervisor_and_cli_stopped() {
+    let server = one_slot(real_engine());
+    let mut data = claims();
+    let exp = data["iat"].as_u64().unwrap() + 13;
+    data["exp"] = json!(exp);
+    data["command"] = json!("sleep 60");
+    let signed = server.sign(&data);
+    let next = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&signed), 200);
+    wait_for_vmm(&server);
+    let supervisor = child_pid(server.process.id(), |cmd| {
+        cmd.get(1..) == Some(&[".", "supervise", ID])
+    });
+    let cli = child_pid(supervisor, |cmd| cmd.get(1..3) == Some(&["machine", "run"]));
+    let stopped_supervisor = Stopped::new(supervisor);
+    let stopped_cli = Stopped::new(cli);
     server.request(TOKEN, Some(&next), 503);
+    sleep(
+        (UNIX_EPOCH + Duration::from_secs(exp - 1))
+            .duration_since(SystemTime::now())
+            .unwrap(),
+    );
+    assert!(vmm_running(&server));
+    assert_eq!(server.wait()["stderr"], "compute lease expired");
+    assert!(UNIX_EPOCH.elapsed().unwrap().as_millis() < (u128::from(exp) + 1) * 1000);
+    assert!(!vmm_running(&server));
+    server.request(TOKEN, Some(&next), 200);
+    drop((stopped_cli, stopped_supervisor));
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 17);
 }
 
 #[test]
 #[ignore = "requires AP_SMOLVM and outbound HTTPS"]
 fn standalone_public_repository_survives_runtime_restart() {
-    let mut server = Server::new(fs::canonicalize(env::var_os("AP_SMOLVM").unwrap()).unwrap());
+    let mut server = Server::new(real_engine());
     let lease = server.sign(&claims());
     server.request(TOKEN, Some(&lease), 200);
-    sleep(Duration::from_millis(300));
+    wait_for_vmm(&server);
     server.restart();
     server.request(TOKEN, Some(&lease), 200);
     assert_eq!(

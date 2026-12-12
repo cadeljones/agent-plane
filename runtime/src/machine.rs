@@ -1,4 +1,4 @@
-use crate::lease::Lease;
+use crate::{engine, lease::Lease};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,16 +62,20 @@ async fn expiry(deadline: SystemTime) {
     }
 }
 
-pub async fn run(smolvm: &Path, lease: Lease) -> Result<Output> {
+pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
     let home = env::current_dir()?;
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
     ensure!(seconds > 0, "lease too short to start");
-    let mut child = Command::new(smolvm)
+    let entry = job.join(engine::ENTRY);
+    let mut child = Command::new(&entry)
         .current_dir(home.join("engine"))
         .env_clear()
         .env("HOME", home.join("engine"))
         .env("PATH", "/usr/bin:/bin")
+        .env("SMOLVM_BOOT_BINARY", &entry)
+        .env("SMOLVM_IMAGE_SEEDS", "0")
+        .env("AP_RUNTIME_SMOLVM", smolvm)
         .args(["machine", "run", "--state-dir"])
         .arg(home.join("engine"))
         .args([
@@ -118,6 +122,9 @@ pub async fn run(smolvm: &Path, lease: Lease) -> Result<Output> {
         }
         (status, sent, stdout, stderr) = finish => {
             let status = status?;
+            if SystemTime::now() >= deadline {
+                return Ok(Output::failure("compute lease expired"));
+            }
             let stderr = stderr?;
             let text = String::from_utf8_lossy(&stderr);
             let Some((_, guest_errors)) = text.split_once("ap:guest-ready\n") else {

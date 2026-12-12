@@ -1,3 +1,4 @@
+mod engine;
 mod lease;
 mod machine;
 mod reservations;
@@ -14,7 +15,9 @@ use axum::{
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use lease::{Lease, valid_id};
 use machine::Output;
-use reservations::{MAX_CPUS, MAX_MEMORY_MIB, Reservations, active, durable};
+use reservations::{
+    Claim, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, read_result, reconcile, record_result,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,9 +25,10 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::{FileTypeExt, MetadataExt},
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command};
@@ -42,6 +46,8 @@ struct Runtime {
     config: Config,
     key: VerifyingKey,
     authorization: [u8; 32],
+    boot: String,
+    executable: PathBuf,
     reservations: Mutex<Reservations>,
 }
 
@@ -80,35 +86,16 @@ async fn authenticate(
     Ok(next.run(req).await)
 }
 
-fn result(id: &str, output: Output) -> Result<()> {
-    let mut file = File::create_new(format!("jobs/{id}/result.tmp"))?;
-    serde_json::to_writer(&mut file, &output)?;
-    file.sync_all()?;
-    fs::rename(format!("jobs/{id}/result.tmp"), format!("jobs/{id}/result"))?;
-    durable(&File::open(format!("jobs/{id}"))?)?;
-    Ok(())
-}
-
-async fn status(Path(id): Path<String>) -> ApiResult {
+async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> ApiResult {
     if !valid_id(&id) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let lock = File::open(format!("jobs/{id}/active")).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            StatusCode::NOT_FOUND
-        } else {
-            internal(e)
-        }
-    })?;
-    let active = active(&lock).map_err(internal)?;
-    let output = match fs::read(format!("jobs/{id}/result")) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(internal)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && active => None,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Some(Output::failure("sandbox supervisor lost"))
-        }
-        Err(e) => return Err(internal(e)),
-    };
+    let job = FsPath::new("jobs").join(&id);
+    if !job.try_exists().map_err(internal)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let claim = Claim::read(&job).map_err(internal)?;
+    let output = reconcile(&job, &claim, &runtime.boot).map_err(internal)?;
     Ok(Json(Sandbox {
         sandbox_id: id,
         status: if output.is_some() {
@@ -129,10 +116,11 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
         &body.lease,
         runtime.config.max_cpus.unwrap_or(MAX_CPUS),
         runtime.config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB),
+        &runtime.executable,
     )?;
     if let Some(lock) = lock {
-        let mut child = Command::new(env::current_exe().map_err(internal)?)
-            .args([".", "supervise"])
+        let mut child = Command::new(&runtime.executable)
+            .args([".", "supervise", &id])
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::from(lock))
@@ -159,25 +147,62 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
             }
         });
     }
-    let mut response = status(Path(id)).await?;
+    let mut response = status(State(runtime), Path(id)).await?;
     response.0.output = None;
     Ok(response)
 }
 
-async fn supervise(config: Config, key: VerifyingKey) -> Result<()> {
-    let mut signed = String::new();
-    io::stdin().take(65537).read_to_string(&mut signed)?;
-    let lease = Lease::verify(&signed, &key, &config.host_id)?;
-    let id = lease.sub.clone();
-    let output = machine::run(&config.smolvm, lease)
-        .await
-        .with_context(|| format!("sandbox {id}"))?;
-    result(&id, output)
+async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
+    ensure!(valid_id(id), "invalid sandbox ID");
+    let job = env::current_dir()?.join("jobs").join(id);
+    let claim = Claim::read(&job)?;
+    let start = async {
+        let mut signed = String::new();
+        io::stdin().take(65537).read_to_string(&mut signed)?;
+        let lease = Lease::verify(&signed, &key, &config.host_id)?;
+        ensure!(
+            lease.sub == id && claim.matches(&lease, &signed),
+            "lease does not match its claim"
+        );
+        machine::run(&job, &config.smolvm, lease).await
+    };
+    let output = match start.await {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("sandbox {id}: {error}");
+            Output::failure(if lease::now()? >= claim.exp {
+                "compute lease expired"
+            } else {
+                "sandbox failed to start"
+            })
+        }
+    };
+    let _gate = loop {
+        if let Some(gate) = engine::idle_gate(&job, true)? {
+            break gate;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    if read_result(&job)?.is_none() {
+        record_result(&job, &output)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args_os();
+    let executable = PathBuf::from(args.next().context("missing executable")?);
+    if executable
+        .file_name()
+        .is_some_and(|name| name == engine::ENTRY)
+    {
+        return engine::enter(&executable, args);
+    }
+    serve(args)
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let dir = args
         .next()
         .context("usage: ap-runtime <private directory>")?;
@@ -199,20 +224,24 @@ async fn main() -> Result<()> {
     );
     let key = VerifyingKey::from_public_key_pem(&fs::read_to_string("broker.pem")?)?;
     if let Some(mode) = args.next() {
+        let id = args.next().context("missing sandbox ID")?;
         ensure!(
             mode == "supervise" && args.next().is_none(),
             "unknown arguments"
         );
-        return supervise(config, key).await;
+        return supervise(config, key, id.to_str().context("invalid sandbox ID")?).await;
     }
     let lock = File::create("runtime.lock")?;
     lock.try_lock()
         .context("another runtime owns this directory")?;
-    for dir in ["jobs", "operations", "engine"] {
+    for dir in ["jobs", "pending", "engine"] {
         fs::create_dir_all(dir)?;
     }
+    engine::check_version(&config.smolvm)?;
+    let boot = engine::boot_id()?;
+    let executable = env::current_exe()?;
     durable(&File::open(".")?)?;
-    let reservations = Mutex::new(Reservations::open()?);
+    let reservations = Mutex::new(Reservations::open(boot.clone())?);
     let token = fs::read_to_string("provisioner.token")?;
     let token = token.trim();
     ensure!(
@@ -224,6 +253,8 @@ async fn main() -> Result<()> {
         config,
         key,
         authorization,
+        boot,
+        executable,
         reservations,
     });
     let routes = Router::new()
