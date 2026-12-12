@@ -1,6 +1,6 @@
 FROM ruby:4.0.10-slim-bookworm AS base
 WORKDIR /app
-ENV RAILS_ENV=production BUNDLE_DEPLOYMENT=1 BUNDLE_WITHOUT=test PORT=4060 \
+ENV RAILS_ENV=production BUNDLE_FROZEN=true BUNDLE_WITHOUT=test PORT=4060 \
     BROKER_BIND=0.0.0.0 BROKER_DB_PATH=/var/lib/broker/production.sqlite3
 
 FROM base AS build

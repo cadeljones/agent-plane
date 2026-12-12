@@ -64,6 +64,10 @@ class BrokerSettings
 
   def provisioner_uri_for(origin)
     uri = URI.parse(origin)
+    if uri.scheme == "unix"
+      raise ArgumentError, "Invalid Provisioner socket" unless origin.match?(%r{\Aunix:///[a-zA-Z0-9._/-]+\z}) && uri.path.start_with?("/") && uri.host.to_s.empty?
+      return uri
+    end
     secure = uri.is_a?(URI::HTTPS) || (uri.is_a?(URI::HTTP) && %w[127.0.0.1 ::1].include?(uri.hostname))
     unless secure && uri.host.present? && ["", "/"].include?(uri.path) && !uri.userinfo && !uri.query && !uri.fragment
       raise ArgumentError, "BROKER_PROVISIONER_URL must be an HTTPS or loopback HTTP origin"

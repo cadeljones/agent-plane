@@ -1,6 +1,6 @@
 # Broker lab slice
 
-This Rails API authorizes one kind of operation: running a command in a standalone sandbox for one configured public GitHub repository. It does not receive sandbox output, run repository code, or issue upstream credentials. Use a private network and keep the Broker database and keys outside the Dispatcher, Provisioner and sandbox.
+This Rails API authorizes one kind of operation: running a command in a standalone sandbox for one configured public GitHub repository. It relays bounded sandbox output to the authenticated Dispatcher. It does not run repository code or issue upstream credentials. Use a private network and keep the Broker database and keys outside the Dispatcher, Provisioner and sandbox.
 
 ## Configure and run
 
@@ -15,7 +15,7 @@ Use Ruby 4.0 and Bundler. Set these environment variables:
 | `BROKER_MAX_LEASE_SECONDS` | Maximum allocation lifetime, 1-3600 seconds |
 | `BROKER_DISPATCHER_TOKEN` | Dispatcher-to-Broker bearer token |
 | `BROKER_PROVISIONER_TOKEN` | Broker-to-Provisioner bearer token; separate from the Dispatcher token. Both tokens are at least 32 characters. |
-| `BROKER_PROVISIONER_URL` | Provisioner origin; HTTPS or literal loopback HTTP |
+| `BROKER_PROVISIONER_URL` | Provisioner endpoint: HTTPS, literal loopback HTTP or a private socket such as `unix:///tmp/provisioner.sock` |
 | `BROKER_RUNTIME_ID` | Audience of the outgoing lease JWS |
 | `BROKER_OPERATOR_PUBLIC_KEY_FILE` | PEM Ed25519 public key; its private key stays with the operator signer, never the Dispatcher |
 | `BROKER_LEASE_PRIVATE_KEY_FILE` | Different PEM Ed25519 private key; pin its public key at the Provisioner and runtime |
@@ -50,6 +50,8 @@ The Broker sends only `{"lease":"<compact JWS>"}` to Provisioner `POST /v1/sandb
 
 Broker returns `200` with `{"sandbox_id":"<32 lowercase hex>","status":"running"}` or status `exited` or `expired`. `running` is the last confirmed launch result, not a live status check. Command exit is terminal for the launch API but does not prove the sandbox has been removed. Both running and exited allocations count until expiry. Persistent replay records are not removed by expiry. At expiry the Broker releases capacity and removes any outstanding signed envelope on the next authorized request or when `bin/rails broker:expire_leases` runs. Errors are JSON `{"error":"<code>"}`: `400 invalid_request`, `401 unauthorized`, `403 launch_not_authorized`, `409 operation_conflict` or `capacity_exhausted`, and `502 provisioner_unconfirmed`. The last may be retried with the exact original launch token; uncertain replies never release capacity early.
 
+The Dispatcher can inspect a recorded operation with the same service identity via `GET /v1/sandboxes/:id`. The broker verifies its configured project, compartment, repository, policy revision and runtime target before forwarding the lookup. An exited response includes `exit_code`, `stdout` and `stderr`. Output belongs to the Dispatcher, not the broker database.
+
 ## Test on the lab Mac
 
-Run `RAILS_ENV=test bin/rails db:migrate` and `bin/rails test`. Tests use a separate local SQLite database (`BROKER_TEST_DB_PATH` can override it), ephemeral keys and a loopback Provisioner double. This slice does not include operator sign-in or a signing UI, catalog loading, live status, output, cancellation, grants for upstream services, or deployment automation.
+Run `RAILS_ENV=test bin/rails db:migrate` and `bin/rails test`. Tests use a separate local SQLite database (`BROKER_TEST_DB_PATH` can override it), ephemeral keys and a loopback Provisioner double. This slice does not include operator sign-in or a signing UI, catalog loading, output streaming, cancellation, grants for upstream services, or deployment automation.

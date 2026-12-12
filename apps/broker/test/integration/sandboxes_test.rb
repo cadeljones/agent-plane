@@ -274,6 +274,16 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     assert @provider.requests.empty?
   end
 
+  test "only absolute local unix sockets are valid private transports" do
+    @env["BROKER_PROVISIONER_URL"] = "unix:///tmp/provisioner.sock"
+    configure
+    assert_equal "/tmp/provisioner.sock", BrokerSettings.current.provisioner_uri.path
+    %w[unix://other/path unix:relative unix:///tmp/a?redirect=1].each do |bad|
+      @env["BROKER_PROVISIONER_URL"] = bad
+      assert_raises(ArgumentError) { configure }
+    end
+  end
+
   test "read returns only the recorded sandbox output under the original project and target" do
     submit(launch)
     id = response.parsed_body.fetch("sandbox_id")
