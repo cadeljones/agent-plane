@@ -60,7 +60,7 @@ try {
   }));
   const promptPath = `${process.env.PI_CODING_AGENT_DIR}/hosted-prompt`;
   writeFileSync(promptPath, config.sandbox
-    ? 'You are a hosted assistant. Use the provided tools for work in the remote sandbox.'
+    ? 'You are a hosted assistant. Use the provided tools for work in the remote sandbox. File paths are relative to the repository root, not the local working directory.'
     : 'You are a hosted assistant. This session has no shell or workspace tools.');
   const { CustomEditor, VERSION, main } = await import('@earendil-works/pi-coding-agent');
   if (VERSION !== '1.10.0') throw new Error('Unexpected Pi version');

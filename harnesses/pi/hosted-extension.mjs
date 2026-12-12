@@ -32,6 +32,7 @@ export function hostedExtension(config, token, CustomEditor) {
       apiKey: 'unused-local-bridge-placeholder',
       models: [{
         id: config.modelId, name: config.modelId, input: ['text'], reasoning: false,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 32768, maxTokens: 4096,
       }],
     });
