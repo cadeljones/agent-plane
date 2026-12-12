@@ -20,6 +20,13 @@ class SandboxesController < ActionController::API
     end
     return render_error(:operation_pending, 503) unless operation.claim_dispatch
 
+    begin
+      SandboxLease.check_window!(claims)
+    rescue SandboxLease::Invalid
+      operation.finish_dispatch
+      raise
+    end
+
     result = runtime.create(compact, sandbox_id: sandbox_id)
     operation.finish_dispatch(result)
     forward(result.status, result.body, result.content_type)

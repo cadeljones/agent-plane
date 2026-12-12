@@ -47,6 +47,7 @@ class SandboxLeaseTest < ActiveSupport::TestCase
   end
 
   test "enforces issuance, expiration and the maximum duration in whole seconds" do
+    freeze_time
     now = Time.now.to_i
     assert_equal now + 3599, verify(sign(claims(now).merge("iat" => now - 1, "exp" => now + 3599)))["exp"]
     [
@@ -54,9 +55,60 @@ class SandboxLeaseTest < ActiveSupport::TestCase
     ].each { |changes| assert_raises(SandboxLease::Invalid) { verify(sign(claims(now).merge(changes))) } }
   end
 
+  test "waits until issuance at the two second limit or across a fractional second" do
+    now = Time.now.to_i
+    [[Time.at(now), 2], [Time.at(now, 750_000), 1.25]].each do |received_at, expected_wait|
+      travel_to(received_at, with_usec: true)
+      payload = claims(now).merge("iat" => now + 2)
+      waits = []
+
+      assert_equal payload, verify_with_wait(sign(payload)) { |wait|
+        waits << wait
+        travel_to(Time.now + wait, with_usec: true)
+      }
+      assert_equal [expected_wait], waits
+    end
+  end
+
+  test "does not wait for current, expired, invalid or too far ahead leases" do
+    freeze_time
+    now = Time.now.to_i
+    current = claims(now).merge("iat" => now)
+    future = claims(now).merge("iat" => now + 1)
+    no_wait = ->(_) { flunk("unexpected wait") }
+
+    assert_equal current, verify_with_wait(sign(current), &no_wait)
+    [
+      sign(claims(now).merge("exp" => now)),
+      sign(future, key: OpenSSL::PKey.generate_key("ED25519")),
+      sign(future.merge("cpus" => 5)),
+      sign(future.merge("exp" => now + 3602)),
+      sign(future.merge("iat" => now + 3))
+    ].each do |lease|
+      assert_raises(SandboxLease::Invalid) { verify_with_wait(lease, &no_wait) }
+    end
+  end
+
+  test "rejects a lease if it is still early or has expired after waiting" do
+    now = Time.now.to_i
+    lease = sign(claims(now).merge("iat" => now + 1, "exp" => now + 2))
+    [now, now + 2].each do |wake_at|
+      travel_to(Time.at(now))
+      assert_raises(SandboxLease::Invalid) do
+        verify_with_wait(lease) { travel_to(Time.at(wake_at)) }
+      end
+    end
+  end
+
   private
 
   def verify(lease)
     SandboxLease.verify(lease, @configuration)
+  end
+
+  def verify_with_wait(lease, &wait)
+    verifier = Class.new(SandboxLease)
+    verifier.define_singleton_method(:sleep) { |duration| wait.call(duration) }
+    verifier.verify(lease, @configuration)
   end
 end

@@ -7,9 +7,9 @@ class SandboxOperation < ActiveRecord::Base
       .update_all(dispatch_deadline: dispatch_deadline) == 1
   end
 
-  def finish_dispatch(result)
+  def finish_dispatch(result = nil)
     changes = {dispatch_deadline: nil}
-    if result.status < 500 && result.status != 429
+    if result && result.status < 500 && result.status != 429
       changes.merge!(response_status: result.status, response_body: result.body, response_content_type: result.content_type)
     end
     self.class.where(id: id, dispatch_deadline: dispatch_deadline).update_all(changes)

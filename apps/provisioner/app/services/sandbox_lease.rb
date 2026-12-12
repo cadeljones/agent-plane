@@ -8,6 +8,7 @@ class SandboxLease
   COMPACT_JWS = /\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/
   HEADER = {"alg" => "EdDSA", "typ" => "JWT"}.freeze
   CLAIMS = %w[aud command cpus exp iat jti memory_mib repository sub].freeze
+  MAX_ISSUANCE_WAIT = 2
 
   def self.verify(compact, configuration)
     raise Invalid unless compact.is_a?(String) && COMPACT_JWS.match?(compact)
@@ -28,13 +29,21 @@ class SandboxLease
     raise Invalid unless integer_between?(claims["cpus"], 1, 4) && integer_between?(claims["memory_mib"], 256, 4096)
 
     issued_at, expires_at = claims.values_at("iat", "exp")
-    now = Time.now.to_i
-    raise Invalid unless issued_at.is_a?(Integer) && expires_at.is_a?(Integer) &&
-      issued_at <= now && now < expires_at && (1..3600).cover?(expires_at - issued_at)
+    raise Invalid unless issued_at.is_a?(Integer) && expires_at.is_a?(Integer) && (1..3600).cover?(expires_at - issued_at)
 
+    wait = issued_at - Time.now.to_r
+    raise Invalid if wait > MAX_ISSUANCE_WAIT
+
+    sleep(wait) if wait.positive?
+    check_window!(claims)
     claims
   rescue JSON::ParserError, ArgumentError, OpenSSL::PKey::PKeyError
     raise Invalid, cause: nil
+  end
+
+  def self.check_window!(claims)
+    now = Time.now.to_i
+    raise Invalid unless claims.fetch("iat") <= now && now < claims.fetch("exp")
   end
 
   def self.decode(segment)
