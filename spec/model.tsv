@@ -9,11 +9,11 @@ entity	CLIENT	client	string kind "terminal, message, GUI, harness, API"
 entity	OPERATOR	client
 entity	DISPATCHER	dispatcher
 entity	COMPARTMENT	dispatcher	string name
-entity	PROJECT	dispatcher	string name string repositories string default_template string scripts "setup and resume, optional" string snapshot_template
+entity	PROJECT	dispatcher	string name string repositories string inference_policy string default_template string scripts "setup and resume, optional" string snapshot_template
 entity	SESSION	dispatcher	string state string cost_usage string started_by string harness_placement "hosted or client-run"
 entity	INVOCATION	dispatcher	string state "running, needs input, needs approval, finished, failed, cancelled" string result
-entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string model_set
-entity	PROJECT_RULE	dispatcher	string owner string visibility "optional" string default_template
+entity	TEMPLATE	dispatcher	string scope "reusable or project-pinned" string instructions string skills string grants string sandbox_grants string runtime_policy string compute_surfaces "optional" string model_set string inference_policy
+entity	PROJECT_RULE	dispatcher	string owner string visibility "optional" string inference_policy string default_template
 entity	LAUNCH	dispatcher	string overrides string prompt
 entity	INTERCOM	dispatcher
 entity	TRANSCRIPT	dispatcher
@@ -36,7 +36,7 @@ entity	ACCESS_BROKER	capabilities
 entity	IDENTITY	capabilities	string holder "session, sandbox, or service" string compartment
 entity	TOOLKIT	capabilities
 entity	CAPABILITY	capabilities
-entity	MODEL_ROUTE	capabilities	string billing "API key or subscription"
+entity	MODEL_ROUTE	capabilities	string billing "API key or subscription" string inference_policies
 entity	INFERENCE_PROVIDER	capabilities
 entity	MODEL	capabilities	string tags
 

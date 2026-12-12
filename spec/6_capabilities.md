@@ -43,7 +43,7 @@ A grant is brokered: the credential stays with the access broker. A brokered san
 
 At launch, the dispatcher attaches the grants named in the session's template to the session's identity, and the sandbox grants to the sandbox's identity. The broker cannot read templates, so it trusts the dispatcher within a ceiling an operator gives it in the broker: brokered grants and disclosed dynamic secrets, and never a static credential, a service's grants, broker administration, or an action that must never happen without a person.
 
-The ceiling is divided by compartment. The dispatcher opens each session's identities in its project's compartment, and the broker attaches only grants from that compartment (scoped to the launch's project and repositories when a template is reusable). The dispatcher attaches inference grants only for the inference providers that serve the session's template's model set.
+The ceiling is divided by compartment. The dispatcher opens each session's identities in its project's compartment, and the broker attaches only grants from that compartment (scoped to the launch's project and repositories when a template is reusable). The dispatcher attaches inference grants only for models in the template's model set and only through routes that accept the launch's effective inference policy.
 
 A compromised dispatcher can use access through its sessions, which it could do anyway by steering them, but it cannot take a credential or create access beyond its ceiling. The ceiling covers every project, because the dispatcher already steers sessions in every project.
 
@@ -122,7 +122,7 @@ erDiagram
     GRANT { string resources string actions string expires "optional" string delivery "brokered or disclosed" }
     ACCESS_REQUEST { string state "pending, approved, rejected" string scope "grant or single use" string reason }
     IDENTITY { string holder "session, sandbox, or service" string compartment }
-    MODEL_ROUTE { string billing "API key or subscription" }
+    MODEL_ROUTE { string billing "API key or subscription" string inference_policies }
     MODEL { string tags }
     classDef own fill:#fef3c7
     class GRANT,ACCESS_REQUEST,MCP_GATEWAY,MODEL_GATEWAY,ACCESS_BROKER,IDENTITY,TOOLKIT,CAPABILITY,MODEL_ROUTE,INFERENCE_PROVIDER,MODEL own
