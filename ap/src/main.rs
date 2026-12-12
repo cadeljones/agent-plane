@@ -14,7 +14,7 @@ use std::{
     process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -35,6 +35,9 @@ fn main() -> Result<ExitCode> {
             if verb == "deploy" && opt == "--bundle" && github == "--github" =>
         {
             Action::Deploy(Path::new(bundle), repo)
+        }
+        [verb, role, opt, bundle] if verb == "upgrade" && opt == "--bundle" => {
+            Action::Upgrade(role, Path::new(bundle))
         }
         [verb] if verb == "start" => Action::Start,
         [verb] if verb == "status" => Action::Status,
@@ -76,6 +79,7 @@ fn main() -> Result<ExitCode> {
             nomad::Appliance::open(root)?.start()
         }
         Action::Deploy(bundle, repo) => nomad::Appliance::open(root)?.deploy(bundle, repo),
+        Action::Upgrade(role, bundle) => nomad::Appliance::open(root)?.upgrade(role, bundle),
         Action::Start => nomad::Appliance::open(root)?.start(),
         Action::Status => nomad::Appliance::open(root)?.status(),
         Action::Stop => nomad::Appliance::open(root)?.stop(),
@@ -87,6 +91,7 @@ fn main() -> Result<ExitCode> {
 enum Action<'a> {
     Install(nomad::Ports),
     Deploy(&'a Path, &'a str),
+    Upgrade(&'a str, &'a Path),
     Start,
     Status,
     Stop,

@@ -52,6 +52,30 @@ fn write(path: &Path, value: Value) -> Result<()> {
     Ok(())
 }
 
+fn stage_artifact(bundle: &Path, dest: &Path, role: &str) -> Result<()> {
+    let name = if role == "runtime" {
+        "ap-runtime".to_owned()
+    } else {
+        format!("{role}.tar")
+    };
+    let src = bundle.join(&name);
+    let meta = fs::symlink_metadata(&src).with_context(|| format!("missing bundle file {name}"))?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "invalid bundle file {name}"
+    );
+    let staged = tempfile::tempdir_in(dest)?;
+    let path = staged.path().join(&name);
+    fs::copy(src, &path)?;
+    fs::set_permissions(
+        &path,
+        fs::Permissions::from_mode(if role == "runtime" { 0o700 } else { 0o600 }),
+    )?;
+    File::open(&path)?.sync_all()?;
+    fs::rename(path, dest.join(name))?;
+    Ok(())
+}
+
 impl Services {
     pub fn load(root: &Path) -> Result<Option<Self>> {
         let dir = root.join("services");
@@ -81,23 +105,8 @@ impl Services {
         let stage = tmp.path();
         fs::create_dir(stage.join("runtime"))?;
         fs::create_dir(stage.join("machines"))?;
-        for name in [
-            "ap-runtime",
-            "dispatcher.tar",
-            "broker.tar",
-            "provisioner.tar",
-        ] {
-            let src = bundle.join(name);
-            ensure!(
-                fs::symlink_metadata(&src)?.is_file(),
-                "not a bundle file: {name}"
-            );
-            let dest = stage.join(name);
-            fs::copy(src, &dest)?;
-            fs::set_permissions(
-                dest,
-                fs::Permissions::from_mode(if name == "ap-runtime" { 0o700 } else { 0o600 }),
-            )?;
+        for role in ROLES {
+            stage_artifact(bundle, stage, role)?;
         }
         for role in &ROLES[1..] {
             fs::create_dir_all(stage.join(role).join("config"))?;
@@ -279,6 +288,51 @@ impl Services {
             self.check(role, Duration::from_secs(90))?;
         }
         Ok(())
+    }
+
+    pub fn upgrade(
+        &self,
+        appliance: &Appliance,
+        role: &str,
+        bundle: &Path,
+        running: bool,
+    ) -> Result<()> {
+        ensure!(
+            ROLES.contains(&role),
+            "expected dispatcher, broker, provisioner or runtime"
+        );
+        if role == "runtime" {
+            ensure!(
+                !running,
+                "stop the appliance before replacing the host runtime"
+            );
+            self.require_idle()?;
+        }
+        let previous = if running {
+            appliance.task_start(role)?
+        } else {
+            None
+        };
+        stage_artifact(bundle, &self.dir, role)?;
+        if !running {
+            println!("{role}: staged for next start");
+            return Ok(());
+        }
+        appliance
+            .job(&["restart", "-yes", &format!("ap-{role}")])
+            .with_context(|| format!("{role} replaced on disk; restart failed"))?;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let current = appliance.task_start(role)?;
+            if current.is_some() && current != previous {
+                return self.check(role, deadline.saturating_duration_since(Instant::now()));
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{role} replacement did not start"
+            );
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 
     pub fn status(&self) -> Result<()> {

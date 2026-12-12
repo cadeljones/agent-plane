@@ -221,6 +221,28 @@ impl Appliance {
         Services::install(&self.root, bundle, repo)?.start(self, node.id)
     }
 
+    pub fn upgrade(&self, role: &str, bundle: &Path) -> Result<()> {
+        let services = Services::load(&self.root)?.context("deploy services first")?;
+        let running = self.active_process()?.is_some();
+        if running {
+            self.node(false)?
+                .check_id(Some(self.node_id()?.context("missing appliance node")?))?;
+        }
+        services.upgrade(self, role, bundle, running)
+    }
+
+    pub fn task_start(&self, role: &str) -> Result<Option<String>> {
+        let allocations = self.api(&format!("/v1/job/ap-{role}/allocations"), false)?;
+        let running = allocations
+            .as_array()
+            .context("invalid Nomad allocation list")?
+            .iter()
+            .find(|a| a["DesiredStatus"] == "run" && a["TaskStates"][role]["State"] == "running");
+        Ok(running
+            .and_then(|a| a["TaskStates"][role]["StartedAt"].as_str())
+            .map(str::to_owned))
+    }
+
     pub fn registered(&self, name: &str) -> Result<bool> {
         let jobs = self.api("/v1/jobs", false)?;
         Ok(jobs

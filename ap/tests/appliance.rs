@@ -237,7 +237,13 @@ fn managed_command_survives_restart() {
         .find_map(|s| s.strip_prefix("Sandbox: "))
         .unwrap();
     let key = fs::read(home.join("operator-private.pem")).unwrap();
+    let upgrade = |role| ap(home, &["upgrade", role, "--bundle", &bundle]);
+    failure(upgrade("runtime"), "stop the appliance");
+    failure(upgrade("../runtime"), "expected dispatcher");
+    success(upgrade("dispatcher"));
+    assert_eq!(success(ap(home, &["status"])), status);
     success(ap(home, &["stop"]));
+    success(upgrade("runtime"));
     success(ap(home, &["start"]));
     assert_eq!(key, fs::read(home.join("operator-private.pem")).unwrap());
     let result = ap(home, &["sandbox", id]);
