@@ -49,6 +49,45 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     assert_equal 1, SandboxOperation.count
   end
 
+  test "checks workspace placement and binds each lifecycle grant to its action, runtime and placement" do
+    binding = {"id" => SANDBOX_ID, "session_id" => "a" * 32, "project" => "owner/repo",
+      "compartment" => "personal", "token_sha256" => "e" * 64, "resume_from" => nil}
+    workspace = claims.except("command").merge("workspace" => binding)
+    [binding.except("project"), binding.merge("token_sha256" => ""), binding.merge("id" => "f" * 32),
+      binding.merge("resume_from" => SANDBOX_ID)].each do |invalid|
+      submit(sign(workspace.merge("workspace" => invalid)))
+      assert_response :forbidden
+    end
+    submit(sign(workspace.merge("command" => "echo invalid")))
+    assert_response :forbidden
+    assert_equal :wait_readable, @server.accept_nonblock(exception: false)
+
+    serve(*%w[starting suspended archived].map { |state| [200, {sandbox_id: SANDBOX_ID, status: state}] })
+    launch = sign(workspace)
+    submit(launch)
+    assert_response :ok
+    assert_equal "starting", response.parsed_body.fetch("status")
+    assert_equal JSON.generate(lease: launch), received_request.last
+
+    base = "/v1/sandboxes/#{SANDBOX_ID}"
+    grant = claims.slice("sub", "iat", "aud").merge("exp" => Time.now.to_i + 30)
+    header = {alg: "EdDSA", typ: "ap-suspend+jwt"}
+    [launch, sign(grant), sign(grant.merge("aud" => "other"), header: header),
+      sign(grant.merge("sub" => "9" * 32), header: header)].each do |lease|
+      post "#{base}/suspend", params: JSON.generate(lease: lease), headers: broker_headers
+      assert_response :forbidden
+    end
+    post "#{base}/archive", params: JSON.generate(lease: sign(grant, header: header)), headers: broker_headers
+    assert_response :forbidden
+
+    %w[suspend archive].each do |action|
+      body = JSON.generate(lease: sign(grant, header: {alg: "EdDSA", typ: "ap-#{action}+jwt"}))
+      post "#{base}/#{action}", params: body, headers: broker_headers
+      assert_response :ok
+      assert_equal ["POST #{base}/#{action} HTTP/1.1", "Bearer #{RUNTIME_TOKEN}", body], received_request
+    end
+  end
+
   test "refuses invalid authorization, request envelopes, and leases before contacting the socket" do
     post "/v1/sandboxes", params: '{malformed', headers: broker_headers(RUNTIME_TOKEN)
     assert_response :unauthorized

@@ -3,13 +3,15 @@ require "digest"
 class SandboxesController < ActionController::API
   before_action :authenticate_broker
 
+  before_action :load_lease, except: :show
+  before_action :load_sandbox, except: :create
+
+  rescue_from SandboxLease::Invalid do
+    render_error(:invalid_lease, 403)
+  end
+
   def create
-    return render_error(:unsupported_media_type, 415) unless request.media_type == "application/json"
-
-    body = JSON.parse(request.raw_post, allow_duplicate_key: false)
-    return render_error(:invalid_request, 400) unless body.is_a?(Hash) && body.keys == ["lease"]
-
-    compact = body.fetch("lease")
+    compact = @compact
     claims = SandboxLease.verify(compact, configuration)
     operation_id, sandbox_id, runtime_id = claims.values_at("jti", "sub", "aud")
     digest = Digest::SHA256.hexdigest(compact)
@@ -30,23 +32,42 @@ class SandboxesController < ActionController::API
     result = runtime.create(compact, sandbox_id: sandbox_id)
     operation.finish_dispatch(result)
     forward(result.status, result.body, result.content_type)
-  rescue JSON::ParserError
-    render_error(:invalid_request, 400)
-  rescue SandboxLease::Invalid
-    render_error(:invalid_lease, 403)
   end
 
   def show
-    sandbox_id = request.path_parameters.fetch(:id)
-    operation = SandboxOperation.find_by(sandbox_id: sandbox_id)
-    return render_error(:unknown_sandbox, 404) unless operation
-    return render_error(:runtime_not_configured, 503) unless operation.runtime_id == configuration.runtime_id
+    result = runtime.show(@sandbox_id)
+    forward(result.status, result.body, result.content_type)
+  end
 
-    result = runtime.show(sandbox_id)
+  def lifecycle
+    action = request.path_parameters.fetch(:operation)
+    SandboxLease.verify_lifecycle(@compact, configuration, action, @sandbox_id)
+    result = runtime.lifecycle(action, @compact, sandbox_id: @sandbox_id)
     forward(result.status, result.body, result.content_type)
   end
 
   private
+
+  def load_lease
+    return render_error(:unsupported_media_type, 415) unless request.media_type == "application/json"
+
+    raw = request.body.read(65_537)
+    return render_error(:invalid_request, 400) unless raw && raw.bytesize <= 65_536
+
+    body = JSON.parse(raw, allow_duplicate_key: false)
+    return render_error(:invalid_request, 400) unless body.is_a?(Hash) && body.keys == ["lease"]
+
+    @compact = body.fetch("lease")
+  rescue JSON::ParserError
+    render_error(:invalid_request, 400)
+  end
+
+  def load_sandbox
+    @sandbox_id = request.path_parameters.fetch(:id)
+    operation = SandboxOperation.find_by(sandbox_id: @sandbox_id)
+    return render_error(:unknown_sandbox, 404) unless operation
+    return render_error(:runtime_not_configured, 503) unless operation.runtime_id == configuration.runtime_id
+  end
 
   def authenticate_broker
     response.headers["Cache-Control"] = "no-store"
