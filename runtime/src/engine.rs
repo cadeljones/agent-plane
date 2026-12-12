@@ -1,6 +1,6 @@
 use crate::{
     lease,
-    reservations::{Claim, durable},
+    reservations::{Claim, durable, ending},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io,
-    os::unix::process::CommandExt,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -18,6 +21,91 @@ use tempfile::NamedTempFile;
 
 const SMOLVM_VERSION: &[u8] = b"smolvm 1.41.0\n";
 pub const ENTRY: &str = "engine-entry";
+pub const IMAGE_CACHE: &str = "public-images";
+const CLI: &str = "cli";
+const VMM: &str = "vmm";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct State {
+    device: u64,
+    inode: u64,
+}
+
+impl State {
+    pub fn path(job: &Path) -> PathBuf {
+        job.join("engine")
+    }
+
+    pub fn prepare(job: &Path) -> Result<Self> {
+        let path = Self::path(job);
+        fs::create_dir(&path)?;
+        fs::create_dir(path.join("tmp"))?;
+        let cache = path.join(if cfg!(target_os = "macos") {
+            "Library/Caches"
+        } else {
+            ".cache"
+        });
+        fs::create_dir_all(&cache)?;
+        symlink(
+            env::current_dir()?.join(IMAGE_CACHE),
+            cache.join("smolvm-image-archives"),
+        )?;
+        let metadata = fs::symlink_metadata(&path)?;
+        durable(&File::open(&path)?)?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn open(&self, job: &Path) -> Result<File> {
+        let path = Self::path(job);
+        let directory = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&path)?;
+        let metadata = directory.metadata()?;
+        ensure!(
+            metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode,
+            "unfamiliar engine state at {}",
+            path.display()
+        );
+        Ok(directory)
+    }
+
+    pub fn cleanup(&self, job: &Path) -> Result<()> {
+        let path = Self::path(job);
+        let directory = self.open(job)?;
+        if directory.metadata()?.mode() & 0o777 == 0o500
+            && fs::read_dir(&path)?.next().transpose()?.is_none()
+        {
+            durable(&directory)?;
+            return Ok(());
+        }
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let result = if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())
+            } else {
+                fs::remove_file(entry.path())
+            };
+            match result {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        directory.set_permissions(fs::Permissions::from_mode(0o500))?;
+        ensure!(
+            fs::read_dir(&path)?.next().transpose()?.is_none(),
+            "engine state changed during cleanup"
+        );
+        durable(&directory)?;
+        Ok(())
+    }
+}
 
 pub fn check_version(engine: &Path) -> Result<()> {
     let output = Command::new(engine)
@@ -75,14 +163,14 @@ pub fn valid_boot_id(id: &str) -> bool {
 
 #[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Vmm {
+struct ProcessIdentity {
     pid: i32,
     start: u64,
 }
 
-impl Vmm {
+impl ProcessIdentity {
     fn get(pid: i32) -> Result<Option<Self>> {
-        ensure!(pid > 0, "invalid VMM PID");
+        ensure!(pid > 0, "invalid engine PID");
         #[cfg(target_os = "linux")]
         let start = {
             let stat = match fs::read(format!("/proc/{pid}/stat")) {
@@ -126,7 +214,7 @@ impl Vmm {
                 if got == 0 && error.raw_os_error() == Some(libc::ESRCH) {
                     return Ok(None);
                 }
-                return Err(error).context("reading VMM process identity");
+                return Err(error).context("reading engine process identity");
             }
             const ZOMBIE: u32 = 5;
             if info.pbi_status == ZOMBIE {
@@ -137,15 +225,24 @@ impl Vmm {
         Ok(Some(Self { pid, start }))
     }
 
-    fn publish(job: &Path) -> Result<()> {
-        let current =
-            Self::get(std::process::id().try_into()?)?.context("missing VMM process identity")?;
+    fn publish(job: &Path, role: &str) -> Result<()> {
+        let current = Self::get(std::process::id().try_into()?)?
+            .context("missing engine process identity")?;
         let mut file = NamedTempFile::new_in(job)?;
         serde_json::to_writer(&mut file, &current)?;
         durable(file.as_file())?;
-        file.persist_noclobber(job.join("vmm"))?;
+        file.persist_noclobber(job.join(role))?;
         durable(&File::open(job)?)?;
         Ok(())
+    }
+
+    fn live(job: &Path, role: &str) -> Result<Option<Self>> {
+        let identity: Self = match fs::read(job.join(role)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self::get(identity.pid)?.filter(|actual| *actual == identity))
     }
 }
 
@@ -156,19 +253,28 @@ pub fn idle_gate(job: &Path, same_boot: bool) -> Result<Option<File>> {
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
-    if same_boot {
-        match fs::read(job.join("vmm")) {
-            Ok(bytes) => {
-                let vmm: Vmm = serde_json::from_slice(&bytes)?;
-                if Vmm::get(vmm.pid)?.as_ref() == Some(&vmm) {
-                    return Ok(None);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
+    if same_boot && ProcessIdentity::live(job, VMM)?.is_some() {
+        return Ok(None);
     }
     Ok(Some(gate))
+}
+
+pub fn stop_cli(job: &Path) -> Result<bool> {
+    let Some(cli) = ProcessIdentity::live(job, CLI)? else {
+        return Ok(true);
+    };
+    let group = unsafe { libc::getpgid(cli.pid) };
+    if ProcessIdentity::get(cli.pid)?.as_ref() != Some(&cli) {
+        return Ok(true);
+    }
+    ensure!(group == cli.pid, "engine CLI changed process group");
+    if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error).context("terminating engine CLI");
+        }
+    }
+    Ok(false)
 }
 
 fn arm_timer(exp: u64) -> Result<()> {
@@ -226,13 +332,9 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     ensure!(engine.is_absolute(), "invalid smolvm path");
     let gate = File::open(job.join("gate"))?;
     gate.try_lock()?;
-    ensure!(
-        !job.join("result").try_exists()?,
-        "sandbox already terminated"
-    );
-    if boot {
-        Vmm::publish(job)?;
-    }
+    ensure!(!ending(job)?, "sandbox already terminated");
+    claim.engine.open(job)?;
     arm_timer(claim.exp)?;
+    ProcessIdentity::publish(job, if boot { VMM } else { CLI })?;
     Err(Command::new(engine).args(args).exec().into())
 }

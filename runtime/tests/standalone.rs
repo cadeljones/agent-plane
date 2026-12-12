@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Barrier,
@@ -20,6 +23,7 @@ struct Server {
     dir: TempDir,
     process: Child,
     signer: SigningKey,
+    events: PathBuf,
 }
 
 impl Drop for Server {
@@ -63,10 +67,15 @@ impl Server {
         fs::write(dir.path().join("provisioner.token"), TOKEN).unwrap();
         fs::write(dir.path().join("runtime.json"), config.to_string()).unwrap();
         let process = start(&dir);
+        let events = Path::new(config["smolvm"].as_str().unwrap())
+            .parent()
+            .unwrap()
+            .to_owned();
         Self {
             dir,
             process,
             signer,
+            events,
         }
     }
 
@@ -251,7 +260,7 @@ fn engine(script: &str) -> (TempDir, PathBuf) {
     let vm = dir.path().join("machine");
     fs::write(
         &vm,
-        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'smolvm 1.41.0'; exit 0; fi\n{script}\n"),
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'smolvm 1.41.0'; exit 0; fi\nevents=${{0%/*}}\n{script}\n"),
     )
     .unwrap();
     fs::set_permissions(&vm, fs::Permissions::from_mode(0o700)).unwrap();
@@ -262,14 +271,15 @@ fn fake_machine() -> (TempDir, PathBuf) {
     engine(
         r#"
 if [ "$1" = machine ]; then
-  printf '%s\n' "$PPID" >>invocations
+  printf '%s\n' "$PPID" >>"$events/invocations"
+  printf 'workspace data\n' >storage.raw
   cat >/dev/null
   "$SMOLVM_BOOT_BINARY" _boot-vm-owned fake-config fake-token
   exit $?
 fi
-printf '%s\n' "$$" >>boots
+printf '%s\n' "$$" >>"$events/boots"
 for i in $(seq 1 150); do
-  test -f finish && break
+  test -f "$events/finish" && break
   sleep 0.1
 done
 printf 'ap:guest-ready\n' >&2
@@ -279,7 +289,7 @@ printf 'ran once\n'
 }
 
 fn wait_for_invocations(server: &Server, count: usize) -> Vec<i32> {
-    wait_for_pids(&server.dir.path().join("engine/invocations"), count)
+    wait_for_pids(&server.events.join("invocations"), count)
 }
 
 fn wait_for_pids(path: &Path, count: usize) -> Vec<i32> {
@@ -335,8 +345,10 @@ fn concurrent_identical_launches_share_one_supervisor_and_result() {
         server.request(TOKEN, Some(&signed), 200)["status"],
         "running"
     );
-    fs::File::create(server.dir.path().join("engine/finish")).unwrap();
+    assert!(job(&server).join("engine/storage.raw").is_file());
+    fs::File::create(server.events.join("finish")).unwrap();
     let result = server.wait();
+    assert_clean(&job(&server));
     assert_eq!(
         result,
         json!({"sandbox_id":ID,"status":"exited","exit_code":0,"stdout":"ran once\n","stderr":""})
@@ -378,7 +390,7 @@ fn reserve_bounds_total_live_cpus_and_memory_across_restart() {
         server.request(TOKEN, Some(&extra), 503);
         server.restart();
         server.request(TOKEN, Some(&extra), 503);
-        fs::File::create(server.dir.path().join("engine/finish")).unwrap();
+        fs::File::create(server.events.join("finish")).unwrap();
         for n in 1..=count {
             assert_eq!(server.wait_for(&format!("{n:032x}"))["exit_code"], 0);
         }
@@ -396,6 +408,16 @@ fn one_slot(vm: PathBuf) -> Server {
 
 fn job(server: &Server) -> PathBuf {
     server.dir.path().join("jobs").join(ID)
+}
+
+fn assert_clean(job: &Path) {
+    let state = job.join("engine");
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+    assert!(job.join("result").is_file());
 }
 
 #[test]
@@ -418,7 +440,7 @@ fn failed_engine_exec_releases_the_reservation() {
 
 #[test]
 fn subsecond_lease_releases_the_reservation_without_invoking_the_engine() {
-    let (_dir, vm) = engine("touch invoked; exit 1");
+    let (_dir, vm) = engine("touch \"$events/invoked\"; exit 1");
     let server = one_slot(vm);
     while UNIX_EPOCH.elapsed().unwrap().subsec_millis() > 100 {
         sleep(Duration::from_millis(10));
@@ -427,21 +449,21 @@ fn subsecond_lease_releases_the_reservation_without_invoking_the_engine() {
     data["exp"] = json!(data["iat"].as_u64().unwrap() + 1);
     server.request(TOKEN, Some(&server.sign(&data)), 200);
     assert_eq!(server.wait()["exit_code"], 125);
-    assert!(!server.dir.path().join("engine/invoked").exists());
+    assert!(!server.events.join("invoked").exists());
     server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
     assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
-    assert!(server.dir.path().join("engine/invoked").exists());
+    assert!(server.events.join("invoked").exists());
 }
 
 #[test]
 fn unfinished_handoff_without_a_boot_releases_capacity_and_keeps_replay_record() {
-    let (_dir, vm) = engine("touch invoked; exit 1");
+    let (_dir, vm) = engine("touch \"$events/invoked\"; exit 1");
     let mut server = one_slot(vm);
     let signed = server.sign(&claims());
     server.request(TOKEN, Some(&signed), 200);
     server.wait();
     fs::remove_file(job(&server).join("result")).unwrap();
-    let invoked = server.dir.path().join("engine/invoked");
+    let invoked = server.events.join("invoked");
     fs::remove_file(&invoked).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_ap-runtime"))
         .arg(server.dir.path())
@@ -505,7 +527,7 @@ fn lost_supervisor_does_not_release_a_live_vm_or_extend_its_deadline() {
     let next = server.sign(&workload(2, 1, 512));
     server.request(TOKEN, Some(&signed), 200);
     let pid = wait_for_invocations(&server, 1)[0];
-    wait_for_pids(&server.dir.path().join("engine/boots"), 1);
+    wait_for_pids(&server.events.join("boots"), 1);
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     server.restart();
     assert_eq!(
@@ -524,9 +546,135 @@ fn lost_supervisor_does_not_release_a_live_vm_or_extend_its_deadline() {
     expired["exp"] = json!(exp);
     server.request(TOKEN, Some(&server.sign(&expired)), 403);
     assert_eq!(wait_for_invocations(&server, 1), vec![pid]);
-    fs::File::create(server.dir.path().join("engine/finish")).unwrap();
+    assert_clean(&job(&server));
+    fs::File::create(server.events.join("finish")).unwrap();
     server.request(TOKEN, Some(&next), 200);
     assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 0);
+}
+
+#[test]
+fn lost_supervisor_cleans_a_stopped_cli_before_boot_without_touching_sibling_or_cache() {
+    let (_dir, vm) = engine(
+        r#"
+if [ "$1" = machine ]; then
+  printf 'workspace data\n' >storage.raw
+  printf '%s\n' "$$" >>"$events/clis"
+  case "$SMOLVM_BOOT_BINARY" in
+    */11111111111111111111111111111111/engine-entry)
+      kill -STOP "$$"
+      touch "$events/resumed";;
+  esac
+  while [ ! -f "$events/finish" ]; do sleep 0.05; done
+fi
+"#,
+    );
+    let mut server = Server::new(vm);
+    let signed = server.sign(&claims());
+    server.request(TOKEN, Some(&signed), 200);
+    let cli = wait_for_pids(&server.events.join("clis"), 1)[0];
+    let started = Instant::now();
+    while !process_state(cli).trim_start().starts_with('T') {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    let supervisor = child_pid(server.process.id(), |cmd| {
+        cmd.get(1..) == Some(&[".", "supervise", ID])
+    });
+    let cache = server.dir.path().join("public-images/archive");
+    fs::write(&cache, "public input").unwrap();
+    let id = format!("{:032x}", 2);
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
+    wait_for_pids(&server.events.join("clis"), 2);
+    assert_eq!(unsafe { libc::kill(supervisor as i32, libc::SIGKILL) }, 0);
+    server.restart();
+    let start = Instant::now();
+    while !job(&server).join("result").is_file() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    assert_clean(&job(&server));
+    let status = process_state(cli);
+    assert!(status.trim().is_empty() || status.trim_start().starts_with('Z'));
+    assert!(!server.events.join("resumed").exists());
+    let delayed_boot = Command::new(job(&server).join("engine-entry"))
+        .env_clear()
+        .env("AP_RUNTIME_SMOLVM", server.events.join("machine"))
+        .args(["_boot-vm-owned", "fake-config", "fake-token"])
+        .output()
+        .unwrap();
+    assert!(!delayed_boot.status.success());
+    assert!(String::from_utf8_lossy(&delayed_boot.stderr).contains("sandbox already terminated"));
+    assert_clean(&job(&server));
+    assert_eq!(fs::read_to_string(cache).unwrap(), "public input");
+    assert_eq!(
+        fs::read_to_string(
+            server
+                .dir
+                .path()
+                .join("jobs")
+                .join(&id)
+                .join("engine/storage.raw")
+        )
+        .unwrap(),
+        "workspace data\n"
+    );
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    assert_eq!(server.wait()["stderr"], "sandbox supervisor lost");
+    fs::File::create(server.events.join("finish")).unwrap();
+    server.wait_for(&id);
+}
+
+fn process_state(pid: i32) -> String {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "state="])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn recovery_retries_pending_cleanup_without_deleting_replacement_state() {
+    let (_dir, vm) = fake_machine();
+    let mut server = Server::new(vm);
+    let signed = server.sign(&claims());
+    server.request(TOKEN, Some(&signed), 200);
+    wait_for_pids(&server.events.join("boots"), 1);
+    let job = job(&server);
+    let state = job.join("engine");
+    let owned = job.join("temporarily-moved");
+    fs::rename(&state, &owned).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("foreign"), "preserve").unwrap();
+    fs::File::create(server.events.join("finish")).unwrap();
+    let start = Instant::now();
+    while !job.join("pending-result").is_file() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    server.restart();
+    assert_eq!(server.request(TOKEN, None, 500), Value::Null);
+    assert_eq!(
+        fs::read_to_string(state.join("foreign")).unwrap(),
+        "preserve"
+    );
+    assert!(owned.join("storage.raw").is_file());
+    assert!(!job.join("result").exists());
+    fs::rename(&state, job.join("replacement")).unwrap();
+    fs::rename(owned, &state).unwrap();
+    server.restart();
+    assert_eq!(server.wait()["stdout"], "ran once\n");
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    assert_clean(&job);
+    assert_eq!(
+        fs::read_to_string(job.join("replacement/foreign")).unwrap(),
+        "preserve"
+    );
 }
 
 fn real_engine() -> PathBuf {
@@ -730,6 +878,32 @@ fn vmm_running(server: &Server) -> bool {
         && !text.trim_start().starts_with('Z')
 }
 
+fn public_archive(server: &Server) -> PathBuf {
+    let mut archives: Vec<_> = fs::read_dir(server.dir.path().join("public-images"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("archive.tar"))
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(archives.len(), 1);
+    archives.pop().unwrap()
+}
+
+fn storage_disk(server: &Server) -> PathBuf {
+    let home = job(server).join("engine");
+    let cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    let mut disks: Vec<_> = fs::read_dir(home.join(cache).join("smolvm/vms"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("storage.raw"))
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(disks.len(), 1);
+    disks.pop().unwrap()
+}
+
 fn wait_for_vmm(server: &Server) {
     let start = Instant::now();
     while !vmm_running(server) {
@@ -753,6 +927,10 @@ fn real_vmm_obeys_lease_deadline_with_both_supervisor_and_cli_stopped() {
     let next = server.sign(&workload(2, 1, 512));
     server.request(TOKEN, Some(&signed), 200);
     wait_for_vmm(&server);
+    let disk = storage_disk(&server);
+    assert!(fs::metadata(&disk).unwrap().len() > 0);
+    let archive = public_archive(&server);
+    let archive_identity = fs::metadata(&archive).unwrap();
     let supervisor = child_pid(server.process.id(), |cmd| {
         cmd.get(1..) == Some(&[".", "supervise", ID])
     });
@@ -769,9 +947,19 @@ fn real_vmm_obeys_lease_deadline_with_both_supervisor_and_cli_stopped() {
     assert_eq!(server.wait()["stderr"], "compute lease expired");
     assert!(UNIX_EPOCH.elapsed().unwrap().as_millis() < (u128::from(exp) + 1) * 1000);
     assert!(!vmm_running(&server));
+    assert_clean(&job(&server));
+    assert!(!disk.exists());
     server.request(TOKEN, Some(&next), 200);
     drop((stopped_cli, stopped_supervisor));
     assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 17);
+    assert_clean(&job(&server));
+    assert_eq!(public_archive(&server), archive);
+    let reused = fs::metadata(archive).unwrap();
+    assert_eq!(reused.ino(), archive_identity.ino());
+    assert_eq!(
+        reused.modified().unwrap(),
+        archive_identity.modified().unwrap()
+    );
 }
 
 #[test]

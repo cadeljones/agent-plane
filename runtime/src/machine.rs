@@ -2,7 +2,6 @@ use crate::{engine, lease::Lease};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
     path::Path,
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -64,22 +63,24 @@ pub async fn expiry(deadline: SystemTime) {
 
 pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
     let command = lease.command.as_deref().context("missing command")?;
-    let home = env::current_dir()?;
+    let home = engine::State::path(job);
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
     ensure!(seconds > 0, "lease too short to start");
     let entry = job.join(engine::ENTRY);
     let mut child = Command::new(&entry)
-        .current_dir(home.join("engine"))
+        .current_dir(&home)
         .env_clear()
-        .env("HOME", home.join("engine"))
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("TMPDIR", home.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
         .env("SMOLVM_BOOT_BINARY", &entry)
         .env("SMOLVM_IMAGE_SEEDS", "0")
         .env("AP_RUNTIME_SMOLVM", smolvm)
-        .args(["machine", "run", "--state-dir"])
-        .arg(home.join("engine"))
         .args([
+            "machine",
+            "run",
             "--image",
             IMAGE,
             "--block-private",
@@ -107,6 +108,7 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()?;
 
