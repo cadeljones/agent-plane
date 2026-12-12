@@ -1,3 +1,4 @@
+from contextlib import ExitStack, contextmanager
 import fcntl
 import ipaddress
 import json
@@ -6,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import stat
 import sys
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -21,6 +23,7 @@ WORK = ROOT / "work"
 DATA = Path("/data")
 CONFIG = Path("/config")
 LOCAL_API_PLACEHOLDER = "local-bridge-placeholder"
+MAX_SESSION_TOKEN_BYTES = 8192
 
 
 def session():
@@ -44,11 +47,16 @@ def session():
     return session_id, value["sandbox"], model, model_url, url.port or 80
 
 
-def start_bridge():
-    with (CONFIG / "session.token").open() as file:
-        token = file.read(8193).strip()
-    if len(token) > 8192 or not re.fullmatch(r"[a-zA-Z0-9_.~+/-]+=*", token):
+def read_session_token():
+    with (CONFIG / "session.token").open("rb") as file:
+        token = file.read(MAX_SESSION_TOKEN_BYTES + 2).removesuffix(b"\n")
+    if len(token) > MAX_SESSION_TOKEN_BYTES or not re.fullmatch(rb"[a-zA-Z0-9_.~+/-]+=*", token):
         raise ValueError("invalid sandbox session token")
+    return token.decode("ascii")
+
+
+def start_bridge():
+    token = read_session_token()
     path = "/" + secrets.token_urlsafe(24)
     server = bridge(token, path)
     port = server.server_port
@@ -68,6 +76,59 @@ def start_bridge():
     return port, f"http://127.0.0.1:{port}{path}"
 
 
+@contextmanager
+def state_directory(parent, name, *, create=False):
+    if create:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+    directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def write_claude_config(home):
+    config = {
+        "hasCompletedOnboarding": True,
+        "customApiKeyResponses": {"approved": [LOCAL_API_PLACEHOLDER[-20:]], "rejected": []},
+        "theme": "dark",
+        "projects": {str(WORK): {"hasTrustDialogAccepted": True}},
+    }
+    temporary = ".claude.json." + secrets.token_hex(16)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=home)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(config, file)
+        os.replace(temporary, ".claude.json", src_dir_fd=home, dst_dir_fd=home)
+    except OSError:
+        os.unlink(temporary, dir_fd=home)
+        raise
+
+
+def prepare_state(lock, session_id):
+    with ExitStack() as stack:
+        home = stack.enter_context(state_directory(lock, "claude", create=True))
+        stack.enter_context(state_directory(home, "tmp", create=True))
+        try:
+            projects = stack.enter_context(state_directory(home, "projects"))
+            project = stack.enter_context(state_directory(projects, str(WORK).replace("/", "-")))
+        except FileNotFoundError:
+            project = None
+        write_claude_config(home)
+        if project is None:
+            return "--session-id"
+        try:
+            transcript = os.stat(f"{session_id}.jsonl", dir_fd=project, follow_symlinks=False)
+        except FileNotFoundError:
+            return "--session-id"
+        if not stat.S_ISREG(transcript.st_mode) or transcript.st_nlink != 1:
+            raise ValueError("session transcript must be an unaliased regular file")
+        return "--resume"
+
+
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in ("tui", "stream-json"):
         raise ValueError("usage: launcher [tui|stream-json]; stream-json reads a plain prompt from stdin")
@@ -83,18 +144,9 @@ def main():
         raise ValueError("another Claude process is writing to /data") from None
     os.set_inheritable(lock, True)
 
+    identity = prepare_state(lock, session_id)
     home = DATA / "claude"
-    home.mkdir(exist_ok=True)
     tmp = home / "tmp"
-    tmp.mkdir(exist_ok=True)
-    (home / ".claude.json").write_text(json.dumps({
-        "hasCompletedOnboarding": True,
-        "customApiKeyResponses": {"approved": [LOCAL_API_PLACEHOLDER[-20:]], "rejected": []},
-        "theme": "dark",
-        "projects": {str(WORK): {"hasTrustDialogAccepted": True}},
-    }))
-    transcript = home / "projects" / str(WORK).replace("/", "-") / f"{session_id}.jsonl"
-    identity = "--resume" if transcript.is_file() else "--session-id"
     mcp = {"mcpServers": {}}
     ports = [model_port]
     if sandbox:

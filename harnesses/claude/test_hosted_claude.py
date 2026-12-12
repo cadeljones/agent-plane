@@ -20,6 +20,7 @@ import time
 
 ROOT = Path("/opt/agent-plane")
 sys.path.insert(0, str(ROOT))
+from launch import prepare_state, read_session_token
 from restrictions import confine
 from sandbox_mcp import MAX_MESSAGE, MAX_OUTPUT, SANDBOX_SOCKET, call_tool
 
@@ -27,6 +28,12 @@ LAUNCH = [sys.executable, "-I", "-B", ROOT / "launch.py"]
 SESSION = "26cc0000-1000-4000-8000-000000000002"
 NO_SANDBOX_SESSION = "26cc0000-1000-4000-8000-000000000003"
 TOKEN = "synthetic.fixture.authentication"
+TOKEN_FILE = Path("/config/session.token")
+LOCAL_BASH_MARKER = Path("/data/denied-bash")
+TUI_SHELL_MARKER = Path("/data/denied-shell")
+LOCAL_BASH_COMMAND = f"printf LOCAL_EXECUTED > {LOCAL_BASH_MARKER}"
+TUI_SHELL_COMMAND = f"printf LOCAL_EXECUTED > {TUI_SHELL_MARKER}"
+TUI_SHELL_INPUT = f"<bash-input>{TUI_SHELL_COMMAND}</bash-input>\n"
 MODEL = "claude-sonnet-4-6"
 EXAMPLES = {
     "write": {"path": "probe.txt", "content": "red"},
@@ -111,7 +118,7 @@ class Fixture(BaseHTTPRequestHandler):
         elif recent_user == "LOCAL_DENIED":
             assert all(marker in history for marker in ("FIRST", "TUI_TURN", "SYNTHETIC_REMOTE_BASH")), history
             if results == 4:
-                block = tool_use(results, "Bash", {"command": "touch /data/denied-bash"})
+                block = tool_use(results, "Bash", {"command": LOCAL_BASH_COMMAND})
             elif results == 5:
                 block = tool_use(results, "Read", {"file_path": "/config/session.token"})
             else:
@@ -122,8 +129,8 @@ class Fixture(BaseHTTPRequestHandler):
             else:
                 assert results == 1 and '"is_error": true' in history
         elif recent_user.startswith("<bash-input>"):
-            assert recent_user.strip() == "<bash-input>touch /data/denied-shell</bash-input>"
-            assert not Path("/data/denied-shell").exists()
+            assert recent_user == TUI_SHELL_INPUT
+            assert not TUI_SHELL_MARKER.exists()
             block["text"] = "SYNTHETIC_SHELL_DENIED"
         elif recent_user == "TUI_TURN":
             assert '"FIRST"' in history and "SYNTHETIC_REMOTE_BASH" in history
@@ -196,7 +203,7 @@ def tui():
         assert contender.returncode != 0 and "another Claude process" in contender.stderr
         os.write(fd, b"!")
         time.sleep(0.3)
-        os.write(fd, b"touch /data/denied-shell\r")
+        os.write(fd, (TUI_SHELL_COMMAND + "\r").encode())
         wait_for(b"SYNTHETIC_SHELL_DENIED")
         time.sleep(0.6)
         os.write(fd, b"TUI_TURN\r")
@@ -217,7 +224,7 @@ def tui():
                 break
             time.sleep(0.05)
         assert child is None, output[-4000:]
-        assert TOKEN.encode() not in output and not Path("/data/denied-shell").exists()
+        assert TOKEN.encode() not in output and not TUI_SHELL_MARKER.exists()
     finally:
         if child is not None:
             os.kill(child, signal.SIGKILL)
@@ -245,10 +252,80 @@ def guards(port):
     assert os.waitpid(child, 0)[1] == 0
 
 
+def test_shell_canaries():
+    for marker, command in ((LOCAL_BASH_MARKER, LOCAL_BASH_COMMAND), (TUI_SHELL_MARKER, TUI_SHELL_COMMAND)):
+        subprocess.run(["/bin/sh", "-c", command], env={"PATH": "/nonexistent", "SHELL": "/nonexistent"},
+                       check=True, timeout=5)
+        assert marker.read_bytes() == b"LOCAL_EXECUTED"
+        marker.unlink()
+
+
+def test_read_session_token():
+    maximum = b"a" * 8192
+    for token, expected in ((b"abc+/=", "abc+/="), (maximum, maximum.decode()), (maximum + b"\n", maximum.decode())):
+        TOKEN_FILE.write_bytes(token)
+        assert read_session_token() == expected
+    for token in (b"", b" token", b"token ", b"token\r\n", b"token\n\n", b"token\xff", maximum + b"a",
+                  maximum + b"\nignored trailing content"):
+        TOKEN_FILE.write_bytes(token)
+        try:
+            read_session_token()
+        except ValueError as error:
+            assert str(error) == "invalid sandbox session token"
+        else:
+            raise AssertionError("accepted invalid sandbox session token")
+
+
+def test_prepare_state_aliases(home, transcript, saved):
+    def rejects_state(message):
+        result = subprocess.run([*LAUNCH, "stream-json"], input="FIRST", text=True, capture_output=True, timeout=5)
+        assert result.returncode != 0 and not result.stdout and "claude launcher:" in result.stderr, result
+        assert message in result.stderr, result.stderr
+
+    outside = Path("/config/restored-alias")
+    outside.mkdir()
+    for directory in (home, home / "tmp", home / "projects", transcript.parent):
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        directory.symlink_to(outside, target_is_directory=True)
+        rejects_state(directory.name)
+        assert not list(outside.iterdir())
+        directory.unlink()
+    transcript.parent.mkdir()
+    target = outside / transcript.name
+    target.write_bytes(saved)
+    transcript.symlink_to(target)
+    rejects_state("session transcript must be an unaliased regular file")
+    assert target.read_bytes() == saved
+    transcript.unlink()
+    transcript.write_bytes(saved)
+    alias = home.parent / "transcript-alias.jsonl"
+    alias.hardlink_to(transcript)
+    rejects_state("session transcript must be an unaliased regular file")
+    assert alias.read_bytes() == transcript.read_bytes() == saved
+    alias.unlink()
+
+    config = home / ".claude.json"
+    config.unlink()
+    data = os.open(home.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for make_alias in (config.symlink_to, config.hardlink_to):
+            make_alias(transcript)
+            assert prepare_state(data, SESSION) == "--resume"
+            assert not config.is_symlink() and config.stat().st_ino != transcript.stat().st_ino
+            assert json.loads(config.read_text())["hasCompletedOnboarding"] is True
+            assert transcript.read_bytes() == saved
+            config.unlink()
+    finally:
+        os.close(data)
+    config.symlink_to(transcript)
+
+
 def main():
+    test_shell_canaries()
+    test_read_session_token()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     sandbox = socketserver.UnixStreamServer(SANDBOX_SOCKET, Fixture)
-    (Path("/config") / "session.token").write_text(TOKEN + "\n")
+    TOKEN_FILE.write_text(TOKEN + "\n")
     config = Path("/config/session.json")
     url = f"http://127.0.0.1:{server.server_port}"
 
@@ -278,18 +355,17 @@ def main():
     saved = transcript.read_bytes()
     assert b"TUI_TURN" in saved
     shutil.rmtree(home)
-    transcript.parent.mkdir(parents=True)
-    transcript.write_bytes(saved)
+    test_prepare_state_aliases(home, transcript, saved)
     stream_json("LOCAL_DENIED")
     assert list(transcript.parent.glob("*.jsonl")) == [transcript], list(home.rglob("*.jsonl"))
-    assert not Path("/data/denied-bash").exists() and TOKEN not in transcript.read_text()
+    assert not LOCAL_BASH_MARKER.exists() and TOKEN not in transcript.read_text()
     assert requests == list(EXAMPLES)
-    assert model_requests == ["FIRST"] * 5 + ["<bash-input>touch /data/denied-shell</bash-input>\n", "TUI_TURN"] + ["LOCAL_DENIED"] * 3
+    assert model_requests == ["FIRST"] * 5 + [TUI_SHELL_INPUT, "TUI_TURN"] + ["LOCAL_DENIED"] * 3
     configure(NO_SANDBOX_SESSION, False)
-    Path("/config/session.token").unlink()
+    TOKEN_FILE.unlink()
     stream_json("NO_SANDBOX")
     assert requests == list(EXAMPLES)
-    print("PASS: four sandbox RPCs, bounded/authenticated bridge, denied local tools and TUI shell escape, one transcript and writer, no sandbox tools without grant, kernel confines file access, exec and TCP")
+    print("PASS: four sandbox RPCs, bounded/authenticated bridge and tokens, denied local tools and TUI shell escape, alias-safe transcript recovery, one transcript and writer, no sandbox tools without grant, kernel confines file access, exec and TCP")
 
 
 if __name__ == "__main__":
