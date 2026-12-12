@@ -1,8 +1,19 @@
 # Spec
 
-The design for agent-plane: a plane that runs agent sessions for any client. This is an abstract specification and research idea.
+The design for agent-plane: a plane that runs code and agent sessions for any client. This is an abstract specification and research idea.
 
-A session has a head and hands. The head is the harness, the agent loop that sends a model its context and acts on the reply. The hands are the sandbox, where the commands the agent runs execute and its files live. agent-plane keeps them apart:
+## Workloads
+
+| Example | Harness and inference | Sandbox compute | External tools via MCP |
+|---|---|---|---|
+| Run a test command | No | One-shot | No |
+| Chatbot | Yes | None | No |
+| Coding agent | Yes | Interactive | No |
+| Coding agent with issue tracking | Yes | Interactive | Yes |
+
+These are examples, not four workload types. A chatbot can use an issue tracker without a shell. A test job needs neither a model nor a conversation. A template selects what starts; its [grant policy](6_capabilities.md#grant-policies) bounds what may be used. Hosting the harness on the plane or on a client is a separate choice.
+
+A session has a head and may have hands. The head is the harness, the agent loop that sends a model its context and acts on the reply. The hands are the sandbox, where the commands the agent runs execute and its files live. agent-plane keeps them apart:
 
 - The harness is trusted code that runs outside the sandbox, either on a harness host the plane provisions or on a client's machine.
 - The sandbox runs every command, read and edit the agent asks for, and everything in it is hostile.
@@ -20,17 +31,17 @@ agent-plane runs:
 
 ## Scope
 
-agent-plane runs sessions. It does not decide when to start one or what to do with its result. Schedules, webhooks, workflows and pipelines belong to clients that call the session API, such as a [Fabro](https://fabro.sh) workflow that starts a session for one of its steps. [Clients](1_client.md#support) says what each kind of client gets.
+agent-plane runs sessions and standalone one-shot sandboxes. It does not decide when to start one or what to do with its result. Schedules, webhooks, workflows and pipelines belong to clients that call the session API, such as a [Fabro](https://fabro.sh) workflow that starts a session for one of its steps. [Clients](1_client.md#support) says what each kind of client gets.
 
 ## Layers
 
 | Layer | Does |
 |---|---|
 | Client | Starts, watches, and steers sessions. Talks only to the dispatcher. A harness client also runs a session's harness. |
-| Dispatcher | The one entry point and source of truth about sessions. Talks to clients and the provisioner. |
-| Provisioner | Places sandboxes and hosted harnesses on compute surfaces, and cleans them up. Called only by the dispatcher. |
+| Dispatcher | Accepts launches, tracks sessions and jobs, and requests capabilities through the broker. |
+| Provisioner | Provides sandbox compute and hosted harness placement as independent capabilities. |
 | Harness | The session's head: trusted code outside the sandbox that holds the session's identity and runs the agent loop. |
-| Sandbox | The session's hands: an isolated runtime with the workspace, reached only through its sandbox endpoint. |
+| Sandbox | Runs a standalone command or supplies a session with a workspace and code execution. |
 | Capabilities | Grant policies, identities, grants, leases and credentials, and access to capabilities through the MCP gateway, the model gateway, and the access broker. |
 
 
@@ -100,7 +111,8 @@ flowchart LR
     PROJECT_RULE -- "0..1:N creates" --- PROJECT
     LAUNCH -- "N:1 targets" --- PROJECT
     LAUNCH -- "N:1 built from" --- TEMPLATE
-    LAUNCH -- "1:1 starts" --- SESSION
+    LAUNCH -- "1:0..1 starts for a prompt" --- SESSION
+    LAUNCH -- "0..1:0..1 starts standalone for a command" --- SANDBOX
     SESSION -- "1:N contains" --- INVOCATION
     SESSION -- "1:1 recorded in" --- TRANSCRIPT
     SESSION -- "N:0..1 talks over its project's" --- INTERCOM
@@ -113,12 +125,14 @@ flowchart LR
     DISPATCHER -- "1:N records state of" --- SANDBOX
     DISPATCHER -- "1:N records state of" --- INVOCATION
     DISPATCHER -- "1:N requests opening / closing {}" --- IDENTITY
-    DISPATCHER -- "1:1 hands launches and sandbox requests to" --- PROVISIONER
-    TEMPLATE -- "N:1 uses" --- HARNESS
-    TEMPLATE -- "N:1 requires" --- SANDBOX_RUNTIME
+    DISPATCHER -- "1:1 requests operations through" --- ACCESS_BROKER
+    PROVISIONER -- "0..1:1..N provides compute and hosting" --- CAPABILITY
+    ACCESS_BROKER -- "1:N authorizes use of" --- CAPABILITY
+    TEMPLATE -- "N:0..1 uses for sessions" --- HARNESS
+    TEMPLATE -- "N:0..1 selects for sandbox work" --- SANDBOX_RUNTIME
     TEMPLATE -- "N:N may require" --- COMPUTE_SURFACE
-    TEMPLATE -- "N:1 defaults to" --- MODEL
-    TEMPLATE -- "N:1..N offers" --- MODEL
+    TEMPLATE -- "N:0..1 defaults to" --- MODEL
+    TEMPLATE -- "N:N offers" --- MODEL
     TEMPLATE -- "N:N references" --- TOOLKIT
     PROVISIONER -- "1:N preserves" --- TRANSCRIPT
     PROVISIONER -- "1:N places" --- SANDBOX
@@ -132,7 +146,7 @@ flowchart LR
     HARNESS -- "1:1 configured by" --- HARNESS_ADAPTER
     HARNESS -- "N:1 acts as its session's" --- IDENTITY
     HARNESS -- "1:N runs every code and file tool through" --- SANDBOX_ENDPOINT
-    HARNESS -- "N:1 reaches tools through" --- MCP_GATEWAY
+    HARNESS -- "N:0..1 reaches tools through" --- MCP_GATEWAY
     HARNESS -- "N:1 reaches models through" --- MODEL_GATEWAY
     HARNESS_ADAPTER -- "1:1 installs" --- STATE_HOOK
     STATE_HOOK -- "N:1 reports to" --- DISPATCHER

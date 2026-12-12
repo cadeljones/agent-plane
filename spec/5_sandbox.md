@@ -40,9 +40,10 @@ erDiagram
     HARNESS_LAYER["Harness layer"]
     CAPABILITIES_LAYER["Capabilities layer"]
     DISPATCHER_LAYER ||--o{ SANDBOX : "project contains"
+    DISPATCHER_LAYER |o--o| SANDBOX : "launch starts standalone for a command"
     DISPATCHER_LAYER |o--o{ SANDBOX : "session runs code in"
     DISPATCHER_LAYER ||--o{ SANDBOX : "dispatcher records state of"
-    DISPATCHER_LAYER }o--|| SANDBOX_RUNTIME : "template requires"
+    DISPATCHER_LAYER }o--o| SANDBOX_RUNTIME : "template selects for sandbox work"
     PROVISIONER_LAYER ||--o{ SANDBOX : "provisioner places"
     PROVISIONER_LAYER }o--|| SANDBOX_RUNTIME : "snapshot built on"
     HARNESS_LAYER ||--o{ SANDBOX_ENDPOINT : "harness runs every code and file tool through"

@@ -7,12 +7,27 @@ This includes:
 1. Credentials, identities, grants, leases and access requests, through the access broker.
 2. LLM inference, through a model gateway.
 3. MCP servers, through an MCP gateway.
+4. Sandbox compute and hosted harness placement, through the provisioner.
+
+## Capability providers
+
+A capability names what can be used; a provider implements it. The dispatcher requests operations through the broker, not a privileged provider API. The broker checks the caller, action and scope, reserves capacity where required and forwards only the authorized operation to the provider. Results and resource handles return to the dispatcher. A handle identifies a resource; it is not authority to operate on it.
+
+For example, a client-run chatbot needs no provisioner call. A hosted chatbot needs only harness placement. An interactive coding session also needs sandbox compute. The broker checks each operation separately:
+
+- Starting or recovering a hosted harness uses the dispatcher's service grant bound to a verified hosted session, not a grant available to the agent. It permits one current harness for that session, not arbitrary code execution.
+- Starting or waking a session sandbox draws on the session's compute grant, even when the dispatcher arranges the initial allocation before the harness starts. Standalone work uses its own verified launch.
+- Service grants for suspension, cancellation and cleanup are confined to the recorded resources. They survive session closure for cleanup but cannot start work. Retries cannot duplicate resources.
+
+A session can also invoke the sandbox compute tool through the MCP gateway. The broker reserves capacity and authorizes the one-shot operation under the calling session, not the gateway. It reports the operation and its outcome to the dispatcher for tracking.
+
+The provider owns placement and reports resource state. The broker owns authorization, not scheduling. Tool calls to a running sandbox still go directly to its endpoint.
 
 ## Identities
 
 Each session has its own identity, and each sandbox has its own identity, which the access broker issues when the dispatcher opens them:
 
-- The session's identity, held by its harness. It holds the template's grants and reaches the gateways, the sandbox endpoint and the dispatcher's MCP tool.
+- The session's identity, held by its harness. It reaches only the gateways, endpoints and tools allowed by its grants and configuration.
 - A sandbox's identity, held by that sandbox (whether attached to a session or standalone). It holds only the template's sandbox grants (or a narrower subset): the git remote, upstream APIs that tools in the sandbox call themselves, and dynamic secrets that tools in the sandbox use directly.
 
 An identity proves who is asking and permits nothing by itself; its grants do. It is still a secret: whoever holds it can do whatever its grants allow until it is closed. An identity lasts as long as its holder; the tokens it presents are short-lived and renewed.
@@ -123,6 +138,7 @@ erDiagram
     direction LR
     CLIENT_LAYER["Client layer"]
     DISPATCHER_LAYER["Dispatcher layer"]
+    PROVISIONER_LAYER["Provisioner layer"]
     HARNESS_LAYER["Harness layer"]
     SANDBOX_LAYER["Sandbox layer"]
     CLIENT_LAYER }o--o{ ACCESS_REQUEST : "operator decides"
@@ -130,11 +146,14 @@ erDiagram
     DISPATCHER_LAYER |o--o{ ACCESS_REQUEST : "invocation waits in needs approval on"
     ACCESS_REQUEST |o--o| GRANT : "becomes when approved"
     DISPATCHER_LAYER ||--o{ IDENTITY : "dispatcher requests opening / closing {}"
-    DISPATCHER_LAYER }o--|| MODEL : "template defaults to"
-    DISPATCHER_LAYER }o--|{ MODEL : "template offers"
+    DISPATCHER_LAYER ||--|| ACCESS_BROKER : "dispatcher requests operations through"
+    PROVISIONER_LAYER |o--|{ CAPABILITY : "provisioner provides compute and hosting"
+    ACCESS_BROKER ||--o{ CAPABILITY : "authorizes use of"
+    DISPATCHER_LAYER }o--o| MODEL : "template defaults to"
+    DISPATCHER_LAYER }o--o{ MODEL : "template offers"
     DISPATCHER_LAYER }o--o{ TOOLKIT : "template references"
     HARNESS_LAYER }o--|| IDENTITY : "harness acts as its session's"
-    HARNESS_LAYER }o--|| MCP_GATEWAY : "harness reaches tools through"
+    HARNESS_LAYER }o--o| MCP_GATEWAY : "harness reaches tools through"
     HARNESS_LAYER }o--|| MODEL_GATEWAY : "harness reaches models through"
     MODEL }o--o{ HARNESS_LAYER : "runs through harness"
     MODEL }o--|| MODEL_ROUTE : "is reached via"
@@ -172,6 +191,8 @@ erDiagram
     class CLIENT_LAYER clientLayer
     classDef dispatcherLayer fill:#dbeafe,stroke:#333,stroke-width:3px
     class DISPATCHER_LAYER dispatcherLayer
+    classDef provisionerLayer fill:#ffedd5,stroke:#333,stroke-width:3px
+    class PROVISIONER_LAYER provisionerLayer
     classDef harnessLayer fill:#ede9fe,stroke:#333,stroke-width:3px
     class HARNESS_LAYER harnessLayer
     classDef sandboxLayer fill:#dcfce7,stroke:#333,stroke-width:3px

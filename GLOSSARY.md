@@ -62,7 +62,7 @@ Our per-harness interface to a harness. It points the harness's tools at the san
 
 **Harness client**
 
-A client that runs a session's harness itself, on its operator's machine, with a sandbox from the plane. Claude Code on a laptop.
+A client that runs a session's harness itself, on its operator's machine, optionally with a sandbox from the plane. Claude Code on a laptop.
 
 **Harness host**
 
@@ -90,7 +90,7 @@ One user message or other non-agent turn within a session, ending when the harne
 
 **Launch**
 
-A project, a template, any per-session overrides, and a prompt. One launch starts one session. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
+A project, a template, any overrides and either a prompt to start a session or a bounded command to run in a standalone one-shot sandbox. A client may name only a repository and a prompt; the dispatcher finds or creates the project and uses its default template.
 
 **Lease**
 
@@ -130,7 +130,7 @@ A mapping from repositories, by owner and optionally by visibility, to a compart
 
 **Provisioner**
 
-Places sandboxes and hosted harnesses onto compute surfaces and cleans them up.
+The provider of sandbox compute and hosted harness placement. It manages these resources independently on compute surfaces.
 
 **Sandbox**
 
@@ -173,7 +173,7 @@ A per-harness hook that reports invocation state to the dispatcher.
 
 **Template**
 
-Reusable config for starting a new session. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
+Reusable configuration for a session or a standalone one-shot sandbox. A template may apply across projects—scoping its grants and workspace to the launch's project—or be pinned to specific projects or compartments.
 
 **Template catalog**
 
