@@ -1,6 +1,7 @@
 mod client;
 mod install;
 mod nomad;
+mod services;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -13,7 +14,7 @@ use std::{
     process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -30,6 +31,11 @@ fn main() -> Result<ExitCode> {
         [verb, flag, port] if verb == "install" && flag == "--port" => Action::Install(
             nomad::Ports::new(port.parse().context("invalid HTTP port")?)?,
         ),
+        [verb, opt, bundle, github, repo]
+            if verb == "deploy" && opt == "--bundle" && github == "--github" =>
+        {
+            Action::Deploy(Path::new(bundle), repo)
+        }
         [verb] if verb == "start" => Action::Start,
         [verb] if verb == "status" => Action::Status,
         [verb] if verb == "stop" => Action::Stop,
@@ -69,6 +75,7 @@ fn main() -> Result<ExitCode> {
             install::prepare(&home, &root, ports)?;
             nomad::Appliance::open(root)?.start()
         }
+        Action::Deploy(bundle, repo) => nomad::Appliance::open(root)?.deploy(bundle, repo),
         Action::Start => nomad::Appliance::open(root)?.start(),
         Action::Status => nomad::Appliance::open(root)?.status(),
         Action::Stop => nomad::Appliance::open(root)?.stop(),
@@ -79,6 +86,7 @@ fn main() -> Result<ExitCode> {
 
 enum Action<'a> {
     Install(nomad::Ports),
+    Deploy(&'a Path, &'a str),
     Start,
     Status,
     Stop,

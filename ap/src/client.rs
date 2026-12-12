@@ -330,7 +330,7 @@ fn valid_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
 }
 
-fn valid_repository(repository: &str) -> bool {
+pub(crate) fn valid_repository(repository: &str) -> bool {
     let Some((owner, repo)) = repository.split_once('/') else {
         return false;
     };

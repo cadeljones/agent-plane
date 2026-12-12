@@ -1,4 +1,4 @@
-use crate::{checked_output, command};
+use crate::{checked_output, command, run, services::Services};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use std::{
 use uuid::Uuid;
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
-const WAIT: Duration = Duration::from_secs(30);
+const WAIT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(250);
 const PS_START_TIME_WIDTH: usize = 24;
 const CONFIG: &str = "agent.json";
@@ -195,6 +195,9 @@ impl Appliance {
                             self.write_state(NODE_ID, node.id.to_string().as_bytes())?;
                         }
                         self.print_running(process.pid, &node);
+                        if let Some(services) = Services::load(&self.root)? {
+                            services.start(self, node.id)?;
+                        }
                         return Ok(());
                     }
                     anyhow::anyhow!("node status is {}", node.status)
@@ -206,6 +209,43 @@ impl Appliance {
             }
             thread::sleep(POLL);
         }
+    }
+
+    pub fn deploy(&self, bundle: &Path, repo: &str) -> Result<()> {
+        ensure!(
+            self.active_process()?.is_some(),
+            "start the appliance first"
+        );
+        let node = self.node(false)?;
+        node.check_id(Some(self.node_id()?.context("missing appliance node")?))?;
+        Services::install(&self.root, bundle, repo)?.start(self, node.id)
+    }
+
+    pub fn registered(&self, name: &str) -> Result<bool> {
+        let jobs = self.api("/v1/jobs", false)?;
+        Ok(jobs
+            .as_array()
+            .context("invalid Nomad job list")?
+            .iter()
+            .any(|job| job["ID"] == name))
+    }
+
+    pub fn job(&self, args: &[&str]) -> Result<()> {
+        run(command(&self.root, self.root.join("bin/nomad"))
+            .env("NOMAD_ADDR", self.address())
+            .env("NOMAD_CACERT", self.root.join("tls/nomad-agent-ca.pem"))
+            .env(
+                "NOMAD_CLIENT_CERT",
+                self.root.join("tls/global-cli-nomad.pem"),
+            )
+            .env(
+                "NOMAD_CLIENT_KEY",
+                self.root.join("tls/global-cli-nomad-key.pem"),
+            )
+            .env("NOMAD_TOKEN", self.token.to_string())
+            .arg("job")
+            .args(args))?;
+        Ok(())
     }
 
     pub fn status(&self) -> Result<()> {
@@ -225,11 +265,21 @@ impl Appliance {
             node.status
         );
         self.print_running(process.pid, &node);
+        if let Some(services) = Services::load(&self.root)? {
+            services.status()?;
+        }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
         if let Some(process) = self.active_process()? {
+            if let Some(services) = Services::load(&self.root)? {
+                services.stop(self)?;
+            }
+            ensure!(
+                process.is_current(&self.root)?,
+                "Nomad changed during shutdown"
+            );
             let result = unsafe { libc::kill(process.pid, libc::SIGINT) };
             if result == -1 {
                 let error = io::Error::last_os_error();

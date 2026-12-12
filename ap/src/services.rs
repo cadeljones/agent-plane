@@ -1,0 +1,318 @@
+use crate::{client, nomad::Appliance};
+use anyhow::{Context, Result, ensure};
+use ed25519_dalek::{
+    SigningKey,
+    pkcs8::{EncodePrivateKey, EncodePublicKey, KeypairBytes},
+};
+use reqwest::blocking::Client;
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const ROLES: [&str; 4] = ["runtime", "provisioner", "broker", "dispatcher"];
+const CLIENT_FILES: [&str; 3] = ["operator.token", "operator-private.pem", "client.json"];
+const BOOT: &str = r#"require "json"
+ENV.update(JSON.parse(File.read("/config/settings.json")))
+system("bin/rails", "db:migrate", exception: true)
+exec("bundle", "exec", "puma", "-C", "-", "-b", "unix:///tmp/http.sock")"#;
+
+pub struct Services {
+    dir: PathBuf,
+}
+
+fn token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn key(secret: &Path, public: &Path) -> Result<()> {
+    let mut seed = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let signing = SigningKey::from_bytes(&seed);
+    let mut pair = KeypairBytes::from(&signing);
+    pair.public_key = None;
+    fs::write(secret, pair.to_pkcs8_pem(Default::default())?.as_bytes())?;
+    fs::write(
+        public,
+        signing
+            .verifying_key()
+            .to_public_key_pem(Default::default())?,
+    )?;
+    Ok(())
+}
+
+fn write(path: &Path, value: Value) -> Result<()> {
+    fs::write(path, serde_json::to_vec_pretty(&value)?)?;
+    Ok(())
+}
+
+impl Services {
+    pub fn load(root: &Path) -> Result<Option<Self>> {
+        let dir = root.join("services");
+        Ok(dir.try_exists()?.then_some(Self { dir }))
+    }
+
+    pub fn install(root: &Path, bundle: &Path, repo: &str) -> Result<Self> {
+        ensure!(client::valid_repository(repo), "invalid GitHub repository");
+        let home = root.parent().context("missing appliance home")?;
+        let dir = root.join("services");
+        let socket = dir.join("dispatcher.sock");
+        ensure!(
+            socket.as_os_str().len() < 100 && !dir.to_string_lossy().contains([':', '$', '%']),
+            "use a short appliance path without :, $ or %"
+        );
+        ensure!(
+            !dir.try_exists()?,
+            "services already installed; use ap start"
+        );
+        for name in CLIENT_FILES {
+            ensure!(
+                !home.join(name).try_exists()?,
+                "refusing to replace existing client file {name}"
+            );
+        }
+        let tmp = tempfile::tempdir_in(root)?;
+        let stage = tmp.path();
+        fs::create_dir(stage.join("runtime"))?;
+        fs::create_dir(stage.join("machines"))?;
+        for name in [
+            "ap-runtime",
+            "dispatcher.tar",
+            "broker.tar",
+            "provisioner.tar",
+        ] {
+            let src = bundle.join(name);
+            ensure!(
+                fs::symlink_metadata(&src)?.is_file(),
+                "not a bundle file: {name}"
+            );
+            let dest = stage.join(name);
+            fs::copy(src, &dest)?;
+            fs::set_permissions(
+                dest,
+                fs::Permissions::from_mode(if name == "ap-runtime" { 0o700 } else { 0o600 }),
+            )?;
+        }
+        for role in &ROLES[1..] {
+            fs::create_dir_all(stage.join(role).join("config"))?;
+            fs::create_dir(stage.join(role).join("data"))?;
+        }
+        let broker = stage.join("broker/config");
+        let provisioner = stage.join("provisioner/config");
+        let dispatcher = stage.join("dispatcher/config");
+        let runtime = stage.join("runtime");
+        key(
+            &stage.join("operator-private.pem"),
+            &broker.join("operator.pem"),
+        )?;
+        fs::copy(broker.join("operator.pem"), dispatcher.join("operator.pem"))?;
+        key(&broker.join("signing.pem"), &provisioner.join("broker.pem"))?;
+        fs::copy(provisioner.join("broker.pem"), runtime.join("broker.pem"))?;
+        let operator_token = token();
+        let dispatcher_token = token();
+        let broker_token = token();
+        let provisioner_token = token();
+        let host = Uuid::new_v4().to_string();
+        let audience = Uuid::new_v4().to_string();
+        let revision = Uuid::new_v4().to_string();
+        fs::write(stage.join("operator.token"), &operator_token)?;
+        fs::write(runtime.join("provisioner.token"), &provisioner_token)?;
+        write(
+            &stage.join("client.json"),
+            json!({
+                "dispatcher_url":format!("unix://{}",socket.display()),
+                "broker_id":audience,"project":repo,"compartment":"personal","policy_revision":revision,"repository":repo
+            }),
+        )?;
+        write(
+            &runtime.join("runtime.json"),
+            json!({
+                "host_id":host,"smolvm":root.join("runtime/smolvm")
+            }),
+        )?;
+        write(
+            &provisioner.join("settings.json"),
+            json!({
+                "SECRET_KEY_BASE":token(),"PROVISIONER_DATA_DIR":"/data","PROVISIONER_RUNTIME_ID":host,
+                "PROVISIONER_BROKER_TOKEN":broker_token,"PROVISIONER_RUNTIME_TOKEN":provisioner_token,
+                "PROVISIONER_LEASE_PUBLIC_KEY_FILE":"/config/broker.pem","PROVISIONER_RUNTIME_SOCKET":"/tmp/runtime.sock"
+            }),
+        )?;
+        write(
+            &broker.join("settings.json"),
+            json!({
+                "SECRET_KEY_BASE":token(),"BROKER_DB_PATH":"/data/broker.sqlite3","BROKER_ID":audience,
+                "BROKER_PROJECT":repo,"BROKER_COMPARTMENT":"personal","BROKER_REPOSITORY":repo,"BROKER_POLICY_REVISION":revision,
+                "BROKER_OPERATOR_PUBLIC_KEY_FILE":"/config/operator.pem","BROKER_LEASE_PRIVATE_KEY_FILE":"/config/signing.pem",
+                "BROKER_DISPATCHER_TOKEN":dispatcher_token,"BROKER_PROVISIONER_TOKEN":broker_token,
+                "BROKER_RUNTIME_ID":host,"BROKER_PROVISIONER_URL":"unix:///tmp/provisioner.sock",
+                "BROKER_MAX_CPUS":"4","BROKER_MAX_MEMORY_MIB":"4096","BROKER_MAX_LEASE_SECONDS":"300"
+            }),
+        )?;
+        write(
+            &dispatcher.join("settings.json"),
+            json!({
+                "SECRET_KEY_BASE":token(),"DISPATCHER_DATA_DIR":"/data","DISPATCHER_OPERATOR_TOKEN":operator_token,
+                "DISPATCHER_OPERATOR_PUBLIC_KEY_FILE":"/config/operator.pem","DISPATCHER_BROKER_TOKEN":dispatcher_token,
+                "DISPATCHER_BROKER_ID":audience,"DISPATCHER_BROKER_URL":"unix:///tmp/broker.sock",
+                "DISPATCHER_PROJECT":repo,"DISPATCHER_COMPARTMENT":"personal","DISPATCHER_REPOSITORY":repo,"DISPATCHER_POLICY_REVISION":revision
+            }),
+        )?;
+        fs::rename(stage, &dir)?;
+        Ok(Self { dir })
+    }
+
+    fn socket(&self, role: &str) -> PathBuf {
+        if role == "runtime" {
+            self.dir.join("runtime/runtime.sock")
+        } else {
+            self.dir.join(format!("{role}.sock"))
+        }
+    }
+
+    fn job(&self, index: usize, node: Uuid) -> Value {
+        let role = ROLES[index];
+        let dir = &self.dir;
+        let id = format!("ap-{role}");
+        let config = if index == 0 {
+            json!({"command":dir.join("ap-runtime"),"args":[dir.join("runtime")]})
+        } else {
+            let dep = ROLES[index - 1];
+            json!({"command":dir.parent().unwrap().join("runtime/smolvm"),"args":[
+                "machine","run","--state-dir",dir.join("machines"),"--image",dir.join(format!("{role}.tar")),
+                "--cpus","1","--mem","512","--storage","2","--overlay","2",
+                "--volume",format!("{}/config:/config:ro",dir.join(role).display()),
+                "--volume",format!("{}/data:/data:rw",dir.join(role).display()),
+                "--mount-socket",format!("{}:/tmp/{dep}.sock",self.socket(dep).display()),
+                "--expose-socket",format!("/tmp/http.sock:{}",self.socket(role).display()),
+                "--","ruby","-e",BOOT
+            ]})
+        };
+        json!({"ID":id,"Name":id,"Type":"service","Datacenters":["dc1"],
+        "Constraints":[{"LTarget":"${node.unique.id}","Operand":"=","RTarget":node}],
+        "TaskGroups":[{"Name":role,"Count":1,"Tasks":[{
+            "Name":role,"Driver":"raw_exec","Config":config,"Env":{"HOME":dir},
+            "Resources":{"CPU":100,"MemoryMB":if index==0 {128}else{640}},
+            "KillTimeout":10_000_000_000u64
+        }]}]})
+    }
+
+    fn check(&self, role: &str, wait: Duration) -> Result<()> {
+        let token = match role {
+            "runtime" => fs::read_to_string(self.dir.join("runtime/provisioner.token"))?,
+            _ => {
+                let key = match role {
+                    "provisioner" => "PROVISIONER_BROKER_TOKEN",
+                    "broker" => "BROKER_DISPATCHER_TOKEN",
+                    _ => "DISPATCHER_OPERATOR_TOKEN",
+                };
+                let settings: Value = serde_json::from_slice(&fs::read(
+                    self.dir.join(role).join("config/settings.json"),
+                )?)?;
+                settings[key]
+                    .as_str()
+                    .context("missing service identity")?
+                    .to_owned()
+            }
+        };
+        let client = Client::builder()
+            .unix_socket(self.socket(role))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let deadline = Instant::now() + wait;
+        let url = "http://localhost/v1/sandboxes/00000000000000000000000000000000";
+        loop {
+            let reply = client.get(url).bearer_auth(&token).send();
+            match reply {
+                Ok(r) if r.status() == 404 => {
+                    ensure!(
+                        client.get(url).send()?.status() == 401,
+                        "{role} did not require a service identity"
+                    );
+                    println!("{role}: ready");
+                    return Ok(());
+                }
+                other if Instant::now() >= deadline => anyhow::bail!(
+                    "{role} readiness check failed: {:?}",
+                    other.map(|r| r.status())
+                ),
+                _ => thread::sleep(Duration::from_millis(250)),
+            }
+        }
+    }
+
+    pub fn start(&self, appliance: &Appliance, node: Uuid) -> Result<()> {
+        let home = self
+            .dir
+            .parent()
+            .and_then(Path::parent)
+            .context("missing appliance home")?;
+        for name in CLIENT_FILES {
+            let pending = self.dir.join(name);
+            if pending.try_exists()? {
+                ensure!(
+                    !home.join(name).try_exists()?,
+                    "refusing to replace existing client file {name}"
+                );
+                fs::rename(pending, home.join(name))?;
+            }
+        }
+        for (i, role) in ROLES.into_iter().enumerate() {
+            if !appliance.registered(&format!("ap-{role}"))? {
+                let spec = self.dir.join(format!("{role}.json"));
+                write(&spec, self.job(i, node))?;
+                appliance.job(&[
+                    "run",
+                    "-detach",
+                    "-json",
+                    spec.to_str().context("invalid job path")?,
+                ])?;
+            }
+            self.check(role, Duration::from_secs(90))?;
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> Result<()> {
+        for role in ROLES {
+            self.check(role, Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        let jobs = self.dir.join("runtime/jobs");
+        if jobs.try_exists()? {
+            for entry in fs::read_dir(jobs)? {
+                let job = entry?.path();
+                ensure!(
+                    job.join("result").try_exists()?,
+                    "runtime has unfinished work; refusing to stop"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self, appliance: &Appliance) -> Result<()> {
+        self.require_idle()?;
+        for role in ROLES.into_iter().rev() {
+            let name = format!("ap-{role}");
+            if appliance.registered(&name)? {
+                if role == "runtime" {
+                    self.require_idle()?;
+                }
+                appliance.job(&["stop", "-purge", &name])?;
+            }
+        }
+        Ok(())
+    }
+}
