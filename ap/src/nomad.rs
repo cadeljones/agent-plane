@@ -1,4 +1,4 @@
-use crate::{checked_output, command};
+use crate::{checked_output, command, run, services::Services};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use std::{
 use uuid::Uuid;
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
-const WAIT: Duration = Duration::from_secs(30);
+const WAIT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(250);
 const PS_START_TIME_WIDTH: usize = 24;
 const CONFIG: &str = "agent.json";
@@ -136,6 +136,15 @@ impl Appliance {
     }
 
     pub fn start(&self) -> Result<()> {
+        let (process, node) = self.start_node()?;
+        self.print_running(process.pid, &node);
+        if let Some(services) = Services::load(&self.root)? {
+            services.start(self, node.id)?;
+        }
+        Ok(())
+    }
+
+    fn start_node(&self) -> Result<(Process, Node)> {
         let previous = self.process()?;
         let mut child = None;
         let process = match previous {
@@ -194,8 +203,7 @@ impl Appliance {
                         if expected.is_none() {
                             self.write_state(NODE_ID, node.id.to_string().as_bytes())?;
                         }
-                        self.print_running(process.pid, &node);
-                        return Ok(());
+                        return Ok((process, node));
                     }
                     anyhow::anyhow!("node status is {}", node.status)
                 }
@@ -206,6 +214,106 @@ impl Appliance {
             }
             thread::sleep(POLL);
         }
+    }
+
+    pub fn deploy(&self, bundle: &Path, repo: &str) -> Result<()> {
+        ensure!(
+            self.active_process()?.is_some(),
+            "start the appliance first"
+        );
+        let node = self.node(false)?;
+        node.check_id(Some(self.node_id()?.context("missing appliance node")?))?;
+        ensure!(
+            Services::load(&self.root)?.is_none(),
+            "services already installed; use ap start"
+        );
+        if node.node_resources.cpu.cpu_shares == 0 {
+            self.set_compute_capacity(&node)?;
+        }
+        Services::install(&self.root, bundle, repo)?.start(self, node.id)
+    }
+
+    fn set_compute_capacity(&self, node: &Node) -> Result<()> {
+        let cores = node.node_resources.cpu.total_cpu_cores;
+        ensure!(cores > 0, "Nomad detected no CPU cores");
+        let jobs = self.api("/v1/jobs", false)?;
+        ensure!(
+            jobs.as_array().is_some_and(Vec::is_empty),
+            "cannot restart Nomad with registered jobs"
+        );
+        let mut config: Value = serde_json::from_slice(&fs::read(self.root.join(CONFIG))?)?;
+        ensure!(
+            config["client"].get("cpu_total_compute").is_none(),
+            "Nomad still reports zero CPU after configuration"
+        );
+        let shares = cores.checked_mul(1000).context("invalid core count")?;
+        eprintln!(
+            "Nomad detected no CPU frequency; using {shares} scheduling units for {cores} cores"
+        );
+        config["client"]["cpu_total_compute"] = json!(shares);
+        self.stop()?;
+        self.write_state(CONFIG, &serde_json::to_vec_pretty(&config)?)?;
+        let (_, mut registered) = self.start_node()?;
+        let deadline = Instant::now() + WAIT;
+        while registered.node_resources.cpu.cpu_shares == 0 {
+            ensure!(
+                Instant::now() < deadline,
+                "Nomad did not register CPU capacity"
+            );
+            thread::sleep(POLL);
+            registered = self.node(false)?;
+            registered.check_id(Some(node.id))?;
+        }
+        Ok(())
+    }
+
+    pub fn upgrade(&self, role: &str, bundle: &Path) -> Result<()> {
+        let services = Services::load(&self.root)?.context("deploy services first")?;
+        let running = self.active_process()?.is_some();
+        if running {
+            self.node(false)?
+                .check_id(Some(self.node_id()?.context("missing appliance node")?))?;
+        }
+        services.upgrade(self, role, bundle, running)
+    }
+
+    pub fn task_start(&self, role: &str) -> Result<Option<String>> {
+        let allocations = self.api(&format!("/v1/job/ap-{role}/allocations"), false)?;
+        let running = allocations
+            .as_array()
+            .context("invalid Nomad allocation list")?
+            .iter()
+            .find(|a| a["DesiredStatus"] == "run" && a["TaskStates"][role]["State"] == "running");
+        Ok(running
+            .and_then(|a| a["TaskStates"][role]["StartedAt"].as_str())
+            .map(str::to_owned))
+    }
+
+    pub fn registered(&self, name: &str) -> Result<bool> {
+        let jobs = self.api("/v1/jobs", false)?;
+        Ok(jobs
+            .as_array()
+            .context("invalid Nomad job list")?
+            .iter()
+            .any(|job| job["ID"] == name))
+    }
+
+    pub fn job(&self, args: &[&str]) -> Result<()> {
+        run(command(&self.root, self.root.join("bin/nomad"))
+            .env("NOMAD_ADDR", self.address())
+            .env("NOMAD_CACERT", self.root.join("tls/nomad-agent-ca.pem"))
+            .env(
+                "NOMAD_CLIENT_CERT",
+                self.root.join("tls/global-cli-nomad.pem"),
+            )
+            .env(
+                "NOMAD_CLIENT_KEY",
+                self.root.join("tls/global-cli-nomad-key.pem"),
+            )
+            .env("NOMAD_TOKEN", self.token.to_string())
+            .arg("job")
+            .args(args))?;
+        Ok(())
     }
 
     pub fn status(&self) -> Result<()> {
@@ -225,11 +333,21 @@ impl Appliance {
             node.status
         );
         self.print_running(process.pid, &node);
+        if let Some(services) = Services::load(&self.root)? {
+            services.status()?;
+        }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
         if let Some(process) = self.active_process()? {
+            if let Some(services) = Services::load(&self.root)? {
+                services.stop(self)?;
+            }
+            ensure!(
+                process.is_current(&self.root)?,
+                "Nomad changed during shutdown"
+            );
             let result = unsafe { libc::kill(process.pid, libc::SIGINT) };
             if result == -1 {
                 let error = io::Error::last_os_error();
@@ -406,6 +524,20 @@ struct Node {
     #[serde(rename = "ID")]
     id: Uuid,
     status: String,
+    node_resources: NodeResources,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct NodeResources {
+    cpu: Cpu,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Cpu {
+    cpu_shares: u32,
+    total_cpu_cores: u32,
 }
 
 impl Node {

@@ -192,6 +192,66 @@ fn private_nomad_lifecycle() {
     assert_eq!(success(ap(home, &["stop"])).trim(), "stopped");
 }
 
+#[test]
+#[ignore = "needs AP_BUNDLE, nested virtualization or Apple Silicon, and access to GitHub"]
+fn managed_command_survives_restart() {
+    let bundle = std::env::var("AP_BUNDLE").expect("provide a trusted AP_BUNDLE directory");
+    let lab = Lab(tempfile::Builder::new()
+        .prefix("ap-svc")
+        .tempdir_in("/tmp")
+        .unwrap());
+    let home = lab.0.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    let port = free_port_range();
+    success(ap(home, &["install", "--port", &port.to_string()]));
+    let deploy = [
+        "deploy",
+        "--bundle",
+        &bundle,
+        "--github",
+        "octocat/Hello-World",
+    ];
+    success(ap(home, &deploy));
+    failure(ap(home, &deploy), "already installed");
+    let status = success(ap(home, &["status"]));
+    assert_eq!(success(ap(home, &["start"])), status);
+    for role in ["runtime", "provisioner", "broker", "dispatcher"] {
+        assert!(status.contains(&format!("{role}: ready")));
+    }
+    let run = ap(
+        home,
+        &[
+            "run",
+            "--github",
+            "octocat/Hello-World",
+            "--",
+            "cat README; echo isolated >&2; exit 29",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(29), "{run:?}");
+    assert_eq!(run.stdout, b"Hello World!\n");
+    let errors = String::from_utf8(run.stderr).unwrap();
+    assert!(errors.contains("isolated"));
+    let id = errors
+        .lines()
+        .find_map(|s| s.strip_prefix("Sandbox: "))
+        .unwrap();
+    let key = fs::read(home.join("operator-private.pem")).unwrap();
+    let upgrade = |role| ap(home, &["upgrade", role, "--bundle", &bundle]);
+    failure(upgrade("runtime"), "stop the appliance");
+    failure(upgrade("../runtime"), "expected dispatcher");
+    success(upgrade("dispatcher"));
+    assert_eq!(success(ap(home, &["status"])), status);
+    success(ap(home, &["stop"]));
+    success(upgrade("runtime"));
+    success(ap(home, &["start"]));
+    assert_eq!(key, fs::read(home.join("operator-private.pem")).unwrap());
+    let result = ap(home, &["sandbox", id]);
+    assert_eq!(result.status.code(), Some(29), "{result:?}");
+    assert_eq!(result.stdout, run.stdout);
+    assert_eq!(result.stderr, b"isolated\n");
+}
+
 struct Lab(tempfile::TempDir);
 
 impl Drop for Lab {
