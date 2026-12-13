@@ -16,7 +16,7 @@ module NomadHttp
 
   def self.session(limit, timeout: 20, ssl: {}, **transport)
     HTTPX.plugin(:proxy).with(**transport, proxy: {uri: "http://proxy-disabled.invalid", no_proxy: "*"},
-      resolver_class: :system, debug: Logger.new(nil), debug_redact: true, http1_class: BoundedHttp1, response_class: Response,
+      resolver_class: :native, debug: Logger.new(nil), debug_redact: true, http1_class: BoundedHttp1, response_class: Response,
       ssl: ssl.merge(alpn_protocols: ["http/1.1"]), decompress_response_body: false,
       timeout: {connect_timeout: [3, timeout].min, total_request_timeout: timeout}, max_response_body_size: limit,
       headers: {"Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
