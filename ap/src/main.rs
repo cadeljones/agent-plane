@@ -15,7 +15,7 @@ use std::{
     process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nRun and sandbox use client.json and operator.token; run also uses operator-private.pem.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n       ap [--home ABSOLUTE_PATH] workspace list|recover|abandon\n       ap [--home ABSOLUTE_PATH] workspace start --github owner/repo\n       ap [--home ABSOLUTE_PATH] workspace wake|suspend|archive SESSION_ID SANDBOX_ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nClient commands use client.json and operator.token. Changes require operator-private.pem.\nWorkspace list shows recorded placements; sandbox checks live status. Archive deletes the suspended disk.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -60,6 +60,9 @@ fn main() -> Result<ExitCode> {
             Action::Run(repository, command)
         }
         [verb, id] if verb == "sandbox" => Action::Sandbox(id),
+        [verb, rest @ ..] if verb == "workspace" => {
+            Action::Workspace(client::Workspace::parse(rest).context(USAGE)?)
+        }
         _ => bail!("{USAGE}"),
     };
     let home = match home {
@@ -74,6 +77,7 @@ fn main() -> Result<ExitCode> {
     match action {
         Action::Run(repository, command) => return client::run(&home, uid, repository, command),
         Action::Sandbox(id) => return client::sandbox(&home, uid, id),
+        Action::Workspace(operation) => return client::workspace(&home, uid, operation),
         _ => (),
     }
 
@@ -101,7 +105,7 @@ fn main() -> Result<ExitCode> {
         Action::Start => nomad::Appliance::open(root)?.start(),
         Action::Status => nomad::Appliance::open(root)?.status(),
         Action::Stop => nomad::Appliance::open(root)?.stop(),
-        Action::Run(..) | Action::Sandbox(_) => unreachable!(),
+        Action::Run(..) | Action::Sandbox(_) | Action::Workspace(_) => unreachable!(),
     }?;
     Ok(ExitCode::SUCCESS)
 }
@@ -116,6 +120,7 @@ enum Action<'a> {
     Stop,
     Run(&'a str, &'a str),
     Sandbox(&'a str),
+    Workspace(client::Workspace<'a>),
 }
 
 fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {

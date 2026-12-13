@@ -8,7 +8,11 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
   teardown { SandboxOperation.delete_all }
 
   PATH = "/v1/sandboxes"
+  WORKSPACES_PATH = "/v1/workspaces"
   AUTH = {"Authorization" => "Bearer #{OPERATOR_TOKEN}"}.freeze
+  SESSION_ID = "3" * 32
+  NEXT_OPERATION_ID = "4" * 32
+  NEXT_SANDBOX_ID = "5" * 32
 
   test "forwards the exact signed launch and service bearer to the Broker over a Unix socket" do
     with_broker(unix: true) do
@@ -115,6 +119,48 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "recovers an unconfirmed workspace wake with the same signed launch after expiry for its owner" do
+    with_broker do
+      reply 200, sandbox("suspended")
+      submit(sign(workspace_claims))
+      assert_response :ok
+      @broker_requests.pop(true)
+
+      wake = sign(workspace_claims(resume_from: SANDBOX_ID).merge("jti" => NEXT_OPERATION_ID))
+      reply nil
+      submit(wake)
+      assert_response :bad_gateway
+      assert_forwarded(PATH, wake)
+      pending = SandboxOperation.find_by!(operation_id: NEXT_OPERATION_ID)
+      assert_nil pending.sandbox_id
+
+      ActiveRecord::Base.connection_pool.disconnect!
+      reset!
+      travel 61.seconds do
+        pending.update!(owner: "someone-else")
+        submit(wake)
+        assert_response :forbidden
+        assert_equal "someone-else", pending.reload.owner
+        assert @broker_requests.empty?
+        pending.update!(owner: "operator")
+
+        receipt = {"sandbox_id" => NEXT_SANDBOX_ID, "status" => "expired"}
+        reply 200, receipt
+        submit(wake)
+        assert_response :ok
+        assert_equal receipt, response.parsed_body
+        assert_forwarded(PATH, wake)
+        assert_equal "operator", pending.reload.owner
+        assert_equal NEXT_SANDBOX_ID, pending.sandbox_id
+        assert_equal 2, SandboxOperation.count
+
+        get WORKSPACES_PATH, headers: AUTH
+        assert_response :ok
+        assert_includes response.parsed_body.fetch("workspaces"), receipt.merge("session_id" => SESSION_ID, "resume_from" => SANDBOX_ID)
+      end
+    end
+  end
+
   test "records exited output and preserves it after a stale launch reply and expiry" do
     with_broker do
       token = sign
@@ -132,6 +178,7 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
       reply 200, sandbox("running")
       submit(token)
       assert_response :ok
+      assert_equal sandbox("exited"), response.parsed_body
       ActiveRecord::Base.connection_pool.disconnect!
       reset!
       get PATH, headers: AUTH
@@ -140,10 +187,26 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
       reply 200, sandbox("expired")
       get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
       assert_response :ok
-      assert_equal sandbox("expired"), response.parsed_body
+      assert_equal sandbox("exited").merge(output), response.parsed_body
       assert_equal output, SandboxOperation.sole.output
       get PATH, headers: AUTH
-      assert_equal({"sandboxes" => [sandbox("expired")]}, response.parsed_body)
+      assert_equal({"sandboxes" => [sandbox("exited").merge(output)]}, response.parsed_body)
+    end
+  end
+
+  test "delayed command output supersedes provisional lease expiry" do
+    with_broker do
+      reply 200, sandbox("running")
+      submit(sign)
+      reply 200, sandbox("expired")
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_equal sandbox("expired"), response.parsed_body
+      completion = sandbox("exited").merge("exit_code" => 7, "stdout" => "done", "stderr" => "")
+      reply 200, completion
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_equal completion, response.parsed_body
+      get PATH, headers: AUTH
+      assert_equal({"sandboxes" => [completion]}, response.parsed_body)
     end
   end
 
@@ -174,6 +237,330 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "rejects workspace-only and starting statuses on standalone launch and inspect" do
+    with_broker do
+      token = sign
+      %w[starting suspended archived].each do |status|
+        reply 200, sandbox(status)
+        submit(token)
+        assert_response :bad_gateway
+        assert_nil SandboxOperation.sole.status
+      end
+      reply 200, sandbox("running")
+      submit(token)
+      assert_response :ok
+
+      %w[starting suspended archived].each do |status|
+        reply 200, sandbox(status)
+        get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+        assert_response :bad_gateway
+        assert_equal "running", SandboxOperation.sole.status
+      end
+    end
+  end
+
+  test "records a primary workspace and wakes it with a fresh launch without exposing credentials" do
+    with_broker do
+      primary = sign(workspace_claims)
+      reply 200, sandbox("starting").merge("session_id" => "untrusted", "identity_token" => "secret")
+      submit(primary)
+      assert_response :ok
+      assert_equal sandbox("starting"), response.parsed_body
+      assert_forwarded(PATH, primary)
+
+      reply 200, sandbox("running").merge("session_id" => "untrusted", "resume_from" => SANDBOX_ID, "stdout" => "discard")
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal sandbox("running").merge("session_id" => SESSION_ID, "resume_from" => nil), response.parsed_body
+      @broker_requests.pop(true)
+
+      suspend = signed_lifecycle("suspend")
+      reply 200, sandbox("suspended").merge("identity_token" => "secret")
+      submit_lifecycle("suspend", suspend)
+      assert_response :ok
+      assert_equal sandbox("suspended"), response.parsed_body
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/suspend", suspend)
+
+      wake_claims = workspace_claims(resume_from: SANDBOX_ID)
+      submit(sign(wake_claims))
+      assert_response :conflict
+      assert_equal({"error" => "operation_conflict"}, response.parsed_body)
+      assert @broker_requests.empty?
+
+      wake = sign(wake_claims.merge("jti" => NEXT_OPERATION_ID))
+      next_sandbox = {"sandbox_id" => NEXT_SANDBOX_ID, "status" => "starting"}
+      reply 200, next_sandbox
+      submit(wake)
+      assert_response :ok
+      assert_equal next_sandbox, response.parsed_body
+      assert_forwarded(PATH, wake)
+
+      reply 200, sandbox("starting")
+      submit(primary)
+      assert_response :ok
+      assert_equal sandbox("suspended"), response.parsed_body
+      assert_forwarded(PATH, primary)
+
+      ActiveRecord::Base.connection_pool.disconnect!
+      reset!
+      get PATH, headers: AUTH
+      assert_response :ok
+      assert_equal({"sandboxes" => [
+        sandbox("suspended").merge("session_id" => SESSION_ID, "resume_from" => nil),
+        next_sandbox.merge("session_id" => SESSION_ID, "resume_from" => SANDBOX_ID)
+      ]}, response.parsed_body)
+      assert_equal Digest::SHA256.hexdigest(wake), SandboxOperation.find_by!(sandbox_id: NEXT_SANDBOX_ID).launch_digest
+
+      output = {"exit_code" => 1, "stdout" => "out", "stderr" => "err"}
+      exited = next_sandbox.merge("status" => "exited")
+      reply 200, exited.merge(output)
+      get "#{PATH}/#{NEXT_SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal exited.merge(output, "session_id" => SESSION_ID, "resume_from" => SANDBOX_ID), response.parsed_body
+    end
+  end
+
+  test "rejects anything other than the exact workspace alternative and requires an owned matching prior placement to wake" do
+    with_broker do
+      claims = workspace_claims
+      workspace = claims.fetch("workspace")
+      [claims.merge("command" => "also present"), claims.except("workspace"), claims.merge("workspace" => nil),
+       claims.merge("workspace" => workspace.except("resume_from")), claims.merge("workspace" => workspace.merge("session_id" => "A" * 32)),
+       claims.merge("workspace" => workspace.merge("resume_from" => 123)),
+       claims.merge("workspace" => workspace.merge("token" => "not accepted")), workspace_claims(resume_from: SANDBOX_ID)].each do |invalid|
+        submit(sign(invalid))
+        assert_response :forbidden
+        assert_equal({"error" => "launch_not_authorized"}, response.parsed_body)
+      end
+      assert_empty SandboxOperation.all
+      assert @broker_requests.empty?
+
+      reply 200, sandbox("suspended")
+      submit(sign(claims))
+      assert_response :ok
+      @broker_requests.pop(true)
+      previous = SandboxOperation.sole
+      wake = workspace_claims(resume_from: SANDBOX_ID).merge("jti" => NEXT_OPERATION_ID)
+      submit(sign(wake.merge("workspace" => wake.fetch("workspace").merge("session_id" => "a" * 32))))
+      assert_response :forbidden
+
+      {owner: "someone-else", broker_id: "other-broker", project: "other-project", compartment: "other-compartment",
+       policy_revision: "other-revision", repository: "other/repo", session_id: nil}.each do |field, other|
+        original = previous[field]
+        previous.update!(field => other)
+        submit(sign(wake))
+        assert_response :forbidden
+        previous.update!(field => original)
+      end
+      assert_equal 1, SandboxOperation.count
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "checks lifecycle type, signature, freshness, body, and recorded workspace bindings before forwarding" do
+    with_broker do
+      now = Time.now.to_i
+      reply 200, sandbox("running")
+      submit(sign(workspace_claims))
+      assert_response :ok
+      @broker_requests.pop(true)
+
+      post "#{PATH}/#{SANDBOX_ID}/archive", params: {launch: signed_lifecycle("archive")}, as: :json
+      assert_response :unauthorized
+      assert_equal "Bearer", response.headers["WWW-Authenticate"]
+      assert_equal "no-store", response.headers["Cache-Control"]
+      post "#{PATH}/#{SANDBOX_ID}/archive", params: '{"launch":"a","launch":"b"}', headers: AUTH.merge("Content-Type" => "application/json")
+      assert_response :bad_request
+      post "#{PATH}/#{SANDBOX_ID}/archive?ignored=1", params: {launch: signed_lifecycle("archive")}, headers: AUTH, as: :json
+      assert_response :bad_request
+
+      claims = lifecycle_claims(now)
+      %w[aud compartment policy_revision project repository session_id sub].each do |field|
+        submit_lifecycle("archive", signed_lifecycle("archive", claims.merge(field => "mismatch")))
+        assert_response :forbidden
+      end
+      [sign(claims), signed_lifecycle("suspend", claims), signed_lifecycle("archive", claims, key: OpenSSL::PKey.generate_key("ED25519")),
+       signed_lifecycle("archive", claims.merge("jti" => OPERATION_ID)), signed_lifecycle("archive", claims.except("session_id")),
+       signed_lifecycle("archive", claims.merge("iat" => now + 10)), signed_lifecycle("archive", claims.merge("iat" => now - 61)),
+       signed_lifecycle("archive", claims.merge("iat" => now - 60, "exp" => now)),
+       signed_lifecycle("archive", claims.merge("iat" => now.to_f))].each do |token|
+        submit_lifecycle("archive", token)
+        assert_response :forbidden
+      end
+
+      placement = SandboxOperation.sole
+      placement.update!(project: "original-project")
+      submit_lifecycle("archive", signed_lifecycle("archive"))
+      assert_response :forbidden
+      owner = placement.owner
+      placement.update!(owner: "someone-else", project: claims.fetch("project"))
+      submit_lifecycle("archive", signed_lifecycle("archive"))
+      assert_response :not_found
+      placement.update!(owner: owner, session_id: nil)
+      submit_lifecycle("archive", signed_lifecycle("archive"))
+      assert_response :forbidden
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "defers lifecycle state conflicts to the broker and sanitizes lifecycle and workspace status replies" do
+    with_broker do
+      reply 200, sandbox("running")
+      submit(sign(workspace_claims))
+      assert_response :ok
+      @broker_requests.pop(true)
+
+      archive = signed_lifecycle("archive")
+      reply 409, {"error" => "operation_conflict", "secret" => "not returned"}
+      submit_lifecycle("archive", archive)
+      assert_response :conflict
+      assert_equal({"error" => "operation_conflict"}, response.parsed_body)
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/archive", archive)
+      assert_equal "running", SandboxOperation.sole.status
+
+      reply 409, {"error" => "invalid_state"}
+      submit_lifecycle("archive", archive)
+      assert_response :bad_gateway
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/archive", archive)
+
+      reply 200, sandbox("exited")
+      submit_lifecycle("archive", archive)
+      assert_response :bad_gateway
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/archive", archive)
+      assert_equal "running", SandboxOperation.sole.status
+
+      suspend = signed_lifecycle("suspend")
+      reply 200, sandbox("archived")
+      submit_lifecycle("suspend", suspend)
+      assert_response :bad_gateway
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/suspend", suspend)
+      assert_equal "running", SandboxOperation.sole.status
+
+      reply 200, sandbox("running")
+      submit_lifecycle("suspend", suspend)
+      assert_response :ok
+      assert_equal sandbox("running"), response.parsed_body
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/suspend", suspend)
+
+      reply 200, sandbox("archived").merge("sandbox_id" => NEXT_SANDBOX_ID)
+      submit_lifecycle("archive", archive)
+      assert_response :bad_gateway
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/archive", archive)
+      assert_equal "running", SandboxOperation.sole.status
+
+      reply 200, sandbox("archived").merge("stderr" => "not returned")
+      submit_lifecycle("archive", archive)
+      assert_response :ok
+      assert_equal sandbox("archived"), response.parsed_body
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/archive", archive)
+
+      reply 200, sandbox("suspended")
+      submit_lifecycle("suspend", suspend)
+      assert_response :bad_gateway
+      assert_equal({"error" => "broker_unconfirmed"}, response.parsed_body)
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/suspend", suspend)
+
+      get PATH, headers: AUTH
+      assert_equal({"sandboxes" => [sandbox("archived").merge("session_id" => SESSION_ID, "resume_from" => nil)]}, response.parsed_body)
+    end
+  end
+
+  test "workspace discovery pages only confirmed owned workspace metadata without querying Broker" do
+    with_broker do
+      get WORKSPACES_PATH
+      assert_response :unauthorized
+      assert_equal "Bearer", response.headers["WWW-Authenticate"]
+
+      configuration = Rails.application.config.x.dispatcher
+      defaults = configuration.launch_bindings.except("aud").merge(
+        owner: "operator", broker_id: configuration.broker_id, launch_digest: "digest", status: "exited",
+        session_id: SESSION_ID, resume_from: SANDBOX_ID, output: {"exit_code" => 1, "stdout" => "out", "stderr" => "err"}
+      )
+      rows = 105.times.map do |number|
+        id = "%032x" % (number + 1)
+        defaults.merge(operation_id: id, sandbox_id: id)
+      end
+      rows[0][:session_id] = nil
+      rows[1][:owner] = "someone-else"
+      rows[2][:broker_id] = "other-broker"
+      rows[3][:sandbox_id] = nil
+      ids = SandboxOperation.insert_all!(rows, returning: [:id]).rows.flatten
+      expected = rows.drop(4).map do |row|
+        row.slice(:sandbox_id, :status, :session_id, :resume_from).stringify_keys
+      end
+
+      get WORKSPACES_PATH, headers: AUTH
+      assert_response :ok
+      assert_equal "no-store", response.headers["Cache-Control"]
+      first_page = response.parsed_body
+      assert_equal expected.first(100), first_page.fetch("workspaces")
+      assert_equal ids[-2], first_page.fetch("next_after")
+
+      get "#{WORKSPACES_PATH}?after=0", headers: AUTH
+      assert_response :ok
+      assert_equal first_page, response.parsed_body
+      get "#{WORKSPACES_PATH}?after=#{first_page.fetch("next_after")}", headers: AUTH
+      assert_response :ok
+      assert_equal({"workspaces" => expected.last(1), "next_after" => nil}, response.parsed_body)
+
+      [ids.last, 2**64].each do |cursor|
+        get "#{WORKSPACES_PATH}?after=#{cursor}", headers: AUTH
+        assert_response :ok
+        assert_equal({"workspaces" => [], "next_after" => nil}, response.parsed_body)
+      end
+      %w[after=-1 after=1.5 after= after=1e2 after=invalid after[]=1].each do |query|
+        get "#{WORKSPACES_PATH}?#{query}", headers: AUTH
+        assert_response :bad_request
+        assert_equal({"error" => "invalid_request"}, response.parsed_body)
+      end
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "workspace discovery replaces provisional expiry with confirmed cleanup and ignores stale expiry" do
+    with_broker do
+      [[OPERATION_ID, SANDBOX_ID, %w[suspended archived]], [NEXT_OPERATION_ID, NEXT_SANDBOX_ID, %w[exited]]].each do |jti, id, cleanup|
+        claims = workspace_claims.merge("jti" => jti, "workspace" => {"session_id" => jti, "resume_from" => nil})
+        token = sign(claims)
+        reply 200, {"sandbox_id" => id, "status" => "running"}
+        submit(token)
+        assert_response :ok
+
+        output = {"exit_code" => 1, "stdout" => "out", "stderr" => "err"}
+        metadata = {"session_id" => jti, "resume_from" => nil}
+        ["expired", *cleanup].each do |status|
+          snapshot = {"sandbox_id" => id, "status" => status}
+          snapshot.merge!(output) if status == "exited"
+          reply 200, snapshot
+          get "#{PATH}/#{id}", headers: AUTH
+          assert_response :ok
+          assert_equal snapshot.merge(metadata), response.parsed_body
+          get WORKSPACES_PATH, headers: AUTH
+          assert_includes response.parsed_body.fetch("workspaces"), snapshot.slice("sandbox_id", "status").merge(metadata)
+        end
+
+        final_state = {"sandbox_id" => id, "status" => cleanup.last}
+        reply 200, {"sandbox_id" => id, "status" => "expired"}
+        submit(token)
+        assert_response :ok
+        assert_equal final_state, response.parsed_body
+
+        reply 200, {"sandbox_id" => id, "status" => "running"}
+        get "#{PATH}/#{id}", headers: AUTH
+        assert_response :ok
+        final_state.merge!(output) if cleanup.last == "exited"
+        assert_equal final_state.merge(metadata), response.parsed_body
+
+        if cleanup.last == "exited"
+          reply 200, {"sandbox_id" => id, "status" => "archived"}
+          get "#{PATH}/#{id}", headers: AUTH
+          assert_response :ok
+          assert_equal metadata.merge("sandbox_id" => id, "status" => "archived"), response.parsed_body
+        end
+      end
+    end
+  end
+
   test "requires distinct tokens and a strict Unix socket path or safe HTTP origin" do
     %w[unix:relative.sock unix:/tmp/broker.sock unix://host/tmp/broker.sock unix:////tmp/broker.sock unix:///tmp/../broker.sock
        unix:///tmp/%00.sock unix:///tmp/broker.sock?query unix:///tmp/broker.sock#fragment unix:/// http://broker].each do |url|
@@ -192,5 +579,30 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
 
   def sandbox(status)
     {"sandbox_id" => SANDBOX_ID, "status" => status}
+  end
+
+  def workspace_claims(resume_from: nil)
+    launch_claims.except("command").merge("workspace" => {"session_id" => SESSION_ID, "resume_from" => resume_from})
+  end
+
+  def lifecycle_claims(now = Time.now.to_i)
+    launch_claims(now).slice("aud", "compartment", "policy_revision", "project", "repository").merge(
+      "sub" => SANDBOX_ID, "session_id" => SESSION_ID, "iat" => now - 1, "exp" => now + 59
+    )
+  end
+
+  def signed_lifecycle(action, claims = lifecycle_claims, key: SIGNING_KEY)
+    sign(claims, header: {alg: "EdDSA", typ: "ap-#{action}+jwt"}, key: key)
+  end
+
+  def submit_lifecycle(action, token)
+    post "#{PATH}/#{SANDBOX_ID}/#{action}", params: {launch: token}, headers: AUTH, as: :json
+  end
+
+  def assert_forwarded(path, token)
+    method, target, headers, body = @broker_requests.pop(true)
+    assert_equal ["POST", path], [method, target]
+    assert_equal "Bearer #{BROKER_TOKEN}", headers.fetch("authorization")
+    assert_equal({"launch" => token}, JSON.parse(body))
   end
 end

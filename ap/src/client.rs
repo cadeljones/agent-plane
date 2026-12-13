@@ -7,7 +7,7 @@ use http::{
 };
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     error::Error as _,
     fs::{self, OpenOptions},
@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+mod workspace;
+pub use workspace::{Workspace, workspace};
 
 const SANDBOXES: &str = "/v1/sandboxes";
 const LEASE_SECONDS: u64 = 300;
@@ -41,7 +44,7 @@ struct ClientConfig {
 }
 
 impl ClientConfig {
-    fn launch(&self, command: &str, key: &SigningKey) -> Result<String> {
+    fn bindings(&self, lifetime: u64) -> Result<Value> {
         ensure!(
             [
                 &self.broker_id,
@@ -57,21 +60,40 @@ impl ClientConfig {
             .duration_since(UNIX_EPOCH)?
             .as_secs()
             .saturating_sub(2);
-        let claims = json!({
+        Ok(json!({
             "aud": self.broker_id,
-            "jti": Uuid::new_v4().simple().to_string(),
             "project": self.project,
             "compartment": self.compartment,
             "policy_revision": self.policy_revision,
             "iat": issued_at,
-            "exp": issued_at + 120,
+            "exp": issued_at + lifetime,
             "repository": self.repository,
-            "command": command,
-            "cpus": 1,
-            "memory_mib": 512,
-            "lease_seconds": LEASE_SECONDS,
-        });
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        }))
+    }
+
+    fn allocation(&self) -> Result<Value> {
+        let mut claims = self.bindings(120)?;
+        claims["jti"] = json!(Uuid::new_v4().simple().to_string());
+        claims["cpus"] = json!(1);
+        claims["memory_mib"] = json!(512);
+        claims["lease_seconds"] = json!(LEASE_SECONDS);
+        Ok(claims)
+    }
+}
+
+struct ClientHome {
+    path: PathBuf,
+    uid: u32,
+}
+
+impl ClientHome {
+    fn sign(&self, claims: Value, kind: &str) -> Result<String> {
+        let key = SigningKey::from_pkcs8_pem(self.read("operator-private.pem", true)?.trim())
+            .map_err(|_| {
+                anyhow::anyhow!("operator-private.pem must contain a PKCS#8 Ed25519 private key")
+            })?;
+        let header =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg":"EdDSA","typ":kind}))?);
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
         let input = format!("{header}.{payload}");
         let signature = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes());
@@ -82,14 +104,7 @@ impl ClientConfig {
         );
         Ok(launch)
     }
-}
 
-struct ClientHome {
-    path: PathBuf,
-    uid: u32,
-}
-
-impl ClientHome {
     fn open(path: &Path, uid: u32) -> Result<Self> {
         ensure!(path.is_absolute(), "client home must be an absolute path");
         let name = path
@@ -110,6 +125,16 @@ impl ClientHome {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.path.join(name))
             .with_context(|| format!("opening {name}"))?;
+        self.read_file(&file, name, secret, 8 * 1024)
+    }
+
+    fn read_file(
+        &self,
+        file: &fs::File,
+        name: &str,
+        secret: bool,
+        max_bytes: u64,
+    ) -> Result<String> {
         let meta = file.metadata()?;
         ensure!(
             meta.is_file() && meta.uid() == self.uid,
@@ -126,15 +151,11 @@ impl ClientHome {
                 "{name} must not be writable by group or others"
             );
         }
-        const MAX_FILE_BYTES: u64 = 8 * 1024;
         let mut contents = String::new();
-        file.take(MAX_FILE_BYTES + 1)
+        file.take(max_bytes + 1)
             .read_to_string(&mut contents)
             .with_context(|| format!("reading {name}"))?;
-        ensure!(
-            contents.len() as u64 <= MAX_FILE_BYTES,
-            "{name} is too large"
-        );
+        ensure!(contents.len() as u64 <= max_bytes, "{name} is too large");
         Ok(contents)
     }
 
@@ -155,23 +176,87 @@ struct LaunchReceipt {
     sandbox_id: String,
 }
 
+impl LaunchReceipt {
+    fn validated_id(self) -> Result<String> {
+        ensure!(
+            valid_id(&self.sandbox_id),
+            "Dispatcher returned an invalid sandbox ID"
+        );
+        Ok(self.sandbox_id)
+    }
+}
+
 #[derive(Deserialize)]
 struct Sandbox {
     sandbox_id: String,
+    #[serde(default)]
+    session_id: Value,
+    #[serde(default, deserialize_with = "present_value")]
+    resume_from: Option<Value>,
     #[serde(flatten)]
     status: SandboxStatus,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceExpectation<'a> {
+    Session(&'a str),
+    Placement(&'a str, Option<&'a str>),
+}
+
+impl WorkspaceExpectation<'_> {
+    fn validate(self, sandbox: &Sandbox) -> std::result::Result<(), DispatcherError> {
+        let session = match self {
+            Self::Session(session) | Self::Placement(session, _) => session,
+        };
+        if sandbox.session_id.as_str() != Some(session) {
+            return Err(DispatcherError::MismatchedSession);
+        }
+        if let Self::Placement(_, prior) = self {
+            let matches = match (prior, &sandbox.resume_from) {
+                (None, Some(Value::Null)) => true,
+                (Some(prior), Some(Value::String(actual))) => prior == actual,
+                _ => false,
+            };
+            if !matches {
+                return Err(DispatcherError::MismatchedPredecessor);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum SandboxStatus {
+    Starting,
     Running,
+    Suspended,
+    Archived,
     Exited {
         exit_code: u8,
         stdout: String,
         stderr: String,
     },
     Expired,
+}
+
+impl SandboxStatus {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Suspended => "suspended",
+            Self::Archived => "archived",
+            Self::Exited { .. } => "exited",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 impl Dispatcher {
@@ -201,27 +286,28 @@ impl Dispatcher {
         })
     }
 
-    fn launch(&self, launch: &str) -> Result<String> {
-        let response = self
-            .client
-            .post(format!("{}{SANDBOXES}", self.origin))
+    fn post(&self, path: &str, body: String) -> reqwest::Result<Response> {
+        self.client
+            .post(format!("{}{path}", self.origin))
             .header(AUTHORIZATION, self.authorization.clone())
+            .header(http::header::CONTENT_TYPE, "application/json")
             .timeout(REQUEST_LIMIT)
-            .json(&json!({ "launch": launch }))
-            .send();
+            .body(body)
+            .send()
+    }
+
+    fn submit(&self, path: &str, launch: &str, operation: &str) -> Result<String> {
+        let response = self.post(path, json!({ "launch": launch }).to_string());
         let receipt: LaunchReceipt =
-            read_response(response).map_err(|error| error.for_operation("launch"))?;
-        ensure!(
-            valid_id(&receipt.sandbox_id),
-            "Dispatcher returned an invalid sandbox ID"
-        );
-        Ok(receipt.sandbox_id)
+            read_response(response).map_err(|error| error.for_operation(operation))?;
+        receipt.validated_id()
     }
 
     fn inspect(
         &self,
         id: &str,
         timeout: Duration,
+        workspace: Option<WorkspaceExpectation<'_>>,
     ) -> std::result::Result<SandboxStatus, DispatcherError> {
         let response = self
             .client
@@ -233,10 +319,19 @@ impl Dispatcher {
         if sandbox.sandbox_id != id {
             return Err(DispatcherError::MismatchedId);
         }
+        if let Some(workspace) = workspace {
+            workspace.validate(&sandbox)?;
+        }
         Ok(sandbox.status)
     }
 
-    fn wait(&self, id: &str, limit: Duration) -> Result<SandboxStatus> {
+    fn wait(
+        &self,
+        id: &str,
+        limit: Duration,
+        wait_running: bool,
+        workspace: Option<WorkspaceExpectation<'_>>,
+    ) -> Result<SandboxStatus> {
         let deadline = Instant::now() + limit;
         let mut retries = 0;
         loop {
@@ -245,8 +340,9 @@ impl Dispatcher {
                 !remaining.is_zero(),
                 "timed out waiting for sandbox {id}; use ap sandbox {id} to check again"
             );
-            match self.inspect(id, remaining.min(REQUEST_LIMIT)) {
-                Ok(SandboxStatus::Running) => retries = 0,
+            match self.inspect(id, remaining.min(REQUEST_LIMIT), workspace) {
+                Ok(SandboxStatus::Starting) => retries = 0,
+                Ok(SandboxStatus::Running) if wait_running => retries = 0,
                 Ok(status) => return Ok(status),
                 Err(error) if retries < MAX_POLL_RETRIES && error.is_retryable() => retries += 1,
                 Err(error) => return Err(error.for_operation("status lookup")),
@@ -314,6 +410,8 @@ enum DispatcherError {
     OversizedBody,
     InvalidJson,
     MismatchedId,
+    MismatchedSession,
+    MismatchedPredecessor,
 }
 
 impl DispatcherError {
@@ -351,7 +449,11 @@ impl DispatcherError {
                     | StatusCode::GATEWAY_TIMEOUT
             ),
             Self::Body => true,
-            Self::OversizedBody | Self::InvalidJson | Self::MismatchedId => false,
+            Self::OversizedBody
+            | Self::InvalidJson
+            | Self::MismatchedId
+            | Self::MismatchedSession
+            | Self::MismatchedPredecessor => false,
         }
     }
 
@@ -370,6 +472,12 @@ impl DispatcherError {
                 anyhow::anyhow!("Dispatcher {operation} response could not be read as valid JSON")
             }
             Self::MismatchedId => anyhow::anyhow!("Dispatcher returned a mismatched sandbox ID"),
+            Self::MismatchedSession => {
+                anyhow::anyhow!("Dispatcher returned a mismatched workspace session ID")
+            }
+            Self::MismatchedPredecessor => {
+                anyhow::anyhow!("Dispatcher returned a mismatched workspace resume_from")
+            }
         }
     }
 }
@@ -381,12 +489,19 @@ fn read_response<T: DeserializeOwned>(
     if !response.status().is_success() {
         return Err(DispatcherError::Status(response.status()));
     }
+    read_json(response, MAX_RESPONSE_BYTES)
+}
+
+fn read_json<T: DeserializeOwned>(
+    response: Response,
+    limit: u64,
+) -> std::result::Result<T, DispatcherError> {
     let mut body = Vec::new();
     response
-        .take(MAX_RESPONSE_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut body)
         .map_err(|_| DispatcherError::Body)?;
-    if body.len() as u64 > MAX_RESPONSE_BYTES {
+    if body.len() as u64 > limit {
         return Err(DispatcherError::OversizedBody);
     }
     serde_json::from_slice(&body).map_err(|_| DispatcherError::InvalidJson)
@@ -430,8 +545,11 @@ fn write_output(mut stream: impl Write, text: &str) -> io::Result<()> {
 
 fn report(id: &str, status: SandboxStatus) -> Result<ExitCode> {
     match status {
-        SandboxStatus::Running => {
-            writeln!(io::stdout().lock(), "{id} running")?;
+        SandboxStatus::Starting
+        | SandboxStatus::Running
+        | SandboxStatus::Suspended
+        | SandboxStatus::Archived => {
+            writeln!(io::stdout().lock(), "{id} {}", status.name())?;
             Ok(ExitCode::SUCCESS)
         }
         SandboxStatus::Exited {
@@ -463,13 +581,19 @@ pub fn run(home: &Path, uid: u32, repository: &str, command: &str) -> Result<Exi
         "--github must match the repository in client.json"
     );
     let dispatcher = Dispatcher::open(&home, &config)?;
-    let key = SigningKey::from_pkcs8_pem(home.read("operator-private.pem", true)?.trim()).map_err(
-        |_| anyhow::anyhow!("operator-private.pem must contain a PKCS#8 Ed25519 private key"),
-    )?;
-    let launch = config.launch(command, &key)?;
-    let id = dispatcher.launch(&launch)?;
+    let mut claims = config.allocation()?;
+    claims["command"] = json!(command);
+    let id = dispatcher.submit(SANDBOXES, &home.sign(claims, "JWT")?, "launch")?;
     writeln!(io::stderr().lock(), "Sandbox: {id}")?;
-    report(&id, dispatcher.wait(&id, WAIT_LIMIT)?)
+    let status = dispatcher.wait(&id, WAIT_LIMIT, true, None)?;
+    ensure!(
+        matches!(
+            status,
+            SandboxStatus::Exited { .. } | SandboxStatus::Expired
+        ),
+        "unexpected standalone sandbox status"
+    );
+    report(&id, status)
 }
 
 pub fn sandbox(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
@@ -481,7 +605,7 @@ pub fn sandbox(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
     let config = home.config()?;
     let dispatcher = Dispatcher::open(&home, &config)?;
     let status = dispatcher
-        .inspect(id, REQUEST_LIMIT)
+        .inspect(id, REQUEST_LIMIT, None)
         .map_err(|error| error.for_operation("status lookup"))?;
     report(id, status)
 }
@@ -506,6 +630,8 @@ mod tests {
             .wait(
                 "4547abb6cb6945be9ab06ddab9cb5775",
                 Duration::from_millis(100),
+                true,
+                None,
             )
             .err()
             .expect("a stalled request should time out");
