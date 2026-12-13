@@ -230,6 +230,7 @@ pub enum SessionCommand<'a> {
     },
     List,
     Resume(&'a str, Option<&'a str>),
+    ResumeRpcTail(&'a str),
     Abandon(&'a str),
     Suspend(&'a str),
     Discard(&'a str),
@@ -244,6 +245,15 @@ impl<'a> SessionCommand<'a> {
                 if verb == "resume" && valid_id(id) && flag == "--interface" =>
             {
                 Some(Self::Resume(id, Some(interface)))
+            }
+            [verb, id, flag, interface, tail]
+                if verb == "resume"
+                    && valid_id(id)
+                    && flag == "--interface"
+                    && interface == "rpc"
+                    && tail == "--tail" =>
+            {
+                Some(Self::ResumeRpcTail(id))
             }
             [verb, id, flag] if verb == "resume" && valid_id(id) && flag == "--abandon" => {
                 Some(Self::Abandon(id))
@@ -937,6 +947,7 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
                 .map(|value| Interface::parse(value)?.structured())
                 .transpose()?,
         ),
+        SessionCommand::ResumeRpcTail(id) => (id.to_owned(), None, Some(Interface::Rpc)),
         SessionCommand::Abandon(id) | SessionCommand::Suspend(id) => (id.to_owned(), None, None),
         SessionCommand::New {
             repository,
@@ -1033,11 +1044,18 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         hosted_workspace(&home, &config, &dispatcher, &id, Some(prior), false)?;
     }
     drop(lock);
+    let mode = if matches!(command, SessionCommand::ResumeRpcTail(_)) {
+        pane::Mode::RpcTail
+    } else if receipt.placement.selection.interface == Interface::Tui {
+        pane::Mode::Tui
+    } else {
+        pane::Mode::Structured
+    };
     pane::attach(
         dispatcher,
         format!("{SESSIONS}/{id}/pane"),
         receipt.harness_id,
-        receipt.placement.selection.interface == Interface::Tui,
+        mode,
         attachment == Attachment::Fresh,
     )?;
     Ok(ExitCode::SUCCESS)
