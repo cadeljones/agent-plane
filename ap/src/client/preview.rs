@@ -1,8 +1,13 @@
-use super::{ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, valid_id};
+use super::{
+    ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, REQUEST_LIMIT, valid_id,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signer;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::json;
 use std::{
     io::{self, Read, Write},
@@ -16,6 +21,7 @@ const PREVIEWS: &str = "/v1/previews";
 
 pub enum Preview<'a> {
     Start(&'a str, &'a str, u16),
+    List(&'a str, &'a str),
     Revoke(&'a str, &'a str),
     Login(&'a str, &'a str),
 }
@@ -28,6 +34,11 @@ impl<'a> Preview<'a> {
             {
                 let port = port.parse::<u16>().ok()?;
                 (port >= 1024).then_some(Self::Start(session, sandbox, port))
+            }
+            [verb, session, sandbox]
+                if verb == "list" && valid_id(session) && valid_id(sandbox) =>
+            {
+                Some(Self::List(session, sandbox))
             }
             [verb, session, id] if verb == "revoke" && valid_id(session) && valid_id(id) => {
                 Some(Self::Revoke(session, id))
@@ -66,6 +77,44 @@ struct Revoked {
     status: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listing {
+    session_id: String,
+    sandbox_id: String,
+    previews: Vec<Object<Grant>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    preview_id: String,
+    port: u16,
+    expires_at: u64,
+}
+
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a preview object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
 fn read_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Result<reqwest::blocking::Response>,
 ) -> std::result::Result<T, DispatcherError> {
@@ -81,10 +130,9 @@ fn read_response<T: serde::de::DeserializeOwned>(
     if bytes.len() > 4096 {
         return Err(DispatcherError::OversizedBody);
     }
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(DispatcherError::InvalidJson);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| DispatcherError::InvalidJson)
+    serde_json::from_slice::<Object<T>>(&bytes)
+        .map(|Object(value)| value)
+        .map_err(|_| DispatcherError::InvalidJson)
 }
 
 pub fn validate_preview_origin(raw: &str) -> Result<reqwest::Url> {
@@ -109,21 +157,61 @@ pub fn validate_preview_origin(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-fn origin(config: &ClientConfig, id: &str) -> Result<String> {
+fn preview_base(config: &ClientConfig) -> Result<&str> {
     let raw = config
         .preview_origin
         .as_deref()
         .context("previews are not configured")?;
     validate_preview_origin(raw)?;
-    Ok(raw.replacen("://", &format!("://{id}."), 1))
+    Ok(raw)
+}
+
+fn origin(base: &str, id: &str) -> String {
+    base.replacen("://", &format!("://{id}."), 1)
+}
+
+fn list(home: &ClientHome, config: &ClientConfig, session: &str, sandbox: &str) -> Result<()> {
+    let base = preview_base(config)?;
+    let dispatcher = Dispatcher::open(home, config)?;
+    let path = format!("/v1/workspaces/{session}/{sandbox}/previews");
+    let listing: Listing = read_response(dispatcher.get(&path, REQUEST_LIMIT))
+        .map_err(|error| error.for_operation("preview list"))?;
+    ensure!(
+        listing.session_id == session
+            && listing.sandbox_id == sandbox
+            && listing.previews.len() <= 8,
+        "invalid preview list"
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut ids = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for Object(Grant {
+        preview_id,
+        port,
+        expires_at,
+    }) in listing.previews
+    {
+        ensure!(
+            valid_id(&preview_id)
+                && port >= 1024
+                && ids.insert(preview_id.clone())
+                && (now + 1..=now + 3600 + 2).contains(&expires_at),
+            "invalid or expired preview record"
+        );
+        let site = origin(base, &preview_id);
+        lines.push(format!("{port} {expires_at} {site}/\n"));
+    }
+    io::stdout().lock().write_all(lines.concat().as_bytes())?;
+    Ok(())
 }
 
 pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode> {
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
     match operation {
+        Preview::List(session, sandbox) => list(&home, &config, session, sandbox)?,
         Preview::Login(id, challenge) => {
-            let site = origin(&config, id)?;
+            let site = origin(preview_base(&config)?, id);
             let message = format!("ap-preview-view-v1\n{site}\n{challenge}");
             let proof = home.signing_key()?.sign(message.as_bytes());
             writeln!(
@@ -138,7 +226,7 @@ pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode
         }
         Preview::Start(session, sandbox, port) => {
             let id = Uuid::new_v4().simple().to_string();
-            let site = origin(&config, &id)?;
+            let site = origin(preview_base(&config)?, &id);
             let dispatcher = Dispatcher::open(&home, &config)?;
             let mut claims = config.bindings(60)?;
             claims["jti"] = json!(id);
