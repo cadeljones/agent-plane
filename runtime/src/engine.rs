@@ -279,9 +279,9 @@ impl ProcessIdentity {
     fn publish(job: &Path, role: &str) -> Result<()> {
         let current = Self::get(std::process::id().try_into()?)?
             .context("missing engine process identity")?;
-        let current = if job.join("harness").try_exists()? {
+        let current = if !job.join("workspace").try_exists()? {
             Self {
-                unique_id: harness_process_id(current.pid)?,
+                unique_id: unique_process_id(current.pid)?,
                 ..current
             }
         } else {
@@ -311,7 +311,7 @@ impl ProcessIdentity {
             return Ok(None);
         }
         if let Some(id) = identity.unique_id
-            && harness_process_id(identity.pid)? != Some(id)
+            && unique_process_id(identity.pid)? != Some(id)
         {
             return Ok(None);
         }
@@ -319,7 +319,7 @@ impl ProcessIdentity {
     }
 
     #[cfg(target_os = "linux")]
-    fn kill_harness(&self) -> Result<()> {
+    fn kill_verified(&self) -> Result<()> {
         use std::os::fd::AsRawFd;
 
         let Some(id) = self.unique_id else {
@@ -344,7 +344,7 @@ impl ProcessIdentity {
     }
 
     #[cfg(target_os = "macos")]
-    fn kill_harness(&self) -> Result<()> {
+    fn kill_verified(&self) -> Result<()> {
         unsafe extern "C" {
             fn proc_signal_with_audittoken(token: *mut [u32; 8], signal: i32) -> i32;
         }
@@ -379,7 +379,7 @@ fn pidfd(pid: i32) -> Result<Option<File>> {
 }
 
 #[cfg(target_os = "linux")]
-fn harness_process_id(pid: i32) -> Result<Option<u64>> {
+fn unique_process_id(pid: i32) -> Result<Option<u64>> {
     use std::os::fd::AsRawFd;
     const PID_FS_MAGIC: i128 = 0x50494446;
     let Some(fd) = pidfd(pid)? else {
@@ -396,7 +396,7 @@ fn harness_process_id(pid: i32) -> Result<Option<u64>> {
 }
 
 #[cfg(target_os = "macos")]
-fn harness_process_id(pid: i32) -> Result<Option<u64>> {
+fn unique_process_id(pid: i32) -> Result<Option<u64>> {
     Ok(MacProcess::get(pid)?.map(|process| process.unique_id))
 }
 
@@ -459,42 +459,31 @@ pub fn vm_live(job: &Path) -> Result<bool> {
     Ok(ProcessIdentity::live(job, VMM)?.is_some())
 }
 
-fn stop_harness_process(job: &Path, role: &str) -> Result<bool> {
+fn stop_ephemeral_process(job: &Path, role: &str) -> Result<bool> {
     let Some(process) = ProcessIdentity::live(job, role)? else {
         return Ok(true);
     };
     process
-        .kill_harness()
-        .with_context(|| format!("terminating harness {role}"))?;
+        .kill_verified()
+        .with_context(|| format!("terminating ephemeral {role}"))?;
     Ok(false)
 }
 
-pub fn stop_harness_vmm(job: &Path) -> Result<bool> {
-    stop_harness_process(job, VMM)
+pub fn stop_ephemeral_vmm(job: &Path) -> Result<bool> {
+    stop_ephemeral_process(job, VMM)
 }
 
-pub fn stop_harness_cli(job: &Path) -> Result<bool> {
-    stop_harness_process(job, CLI)
+pub fn stop_ephemeral_cli(job: &Path) -> Result<bool> {
+    stop_ephemeral_process(job, CLI)
 }
 
-pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
-    if workspace {
-        for slot in 0..PREVIEW_SLOTS {
-            if !CliRoles::preview(slot).clean(job)? {
-                return Ok(false);
-            }
-        }
-        return CliRoles::workspace().clean(job);
-    }
-    if let Some(cli) = ProcessIdentity::live(job, CLI)? {
-        let group = unsafe { libc::getpgid(cli.pid) };
-        if ProcessIdentity::get(cli.pid)?.as_ref() == Some(&cli) {
-            ensure!(group == cli.pid, "engine CLI changed process group");
-            kill_group(group)?;
+pub fn workspace_cli_clean(job: &Path) -> Result<bool> {
+    for slot in 0..PREVIEW_SLOTS {
+        if !CliRoles::preview(slot).clean(job)? {
             return Ok(false);
         }
     }
-    Ok(true)
+    CliRoles::workspace().clean(job)
 }
 
 fn kill_group(group: i32) -> Result<()> {
@@ -895,14 +884,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harness_signal_rejects_stale_process_identity() {
+    fn ephemeral_signal_rejects_stale_process_identity() {
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let pid = child.id().try_into().unwrap();
         let mut stale = ProcessIdentity::get(pid).unwrap().unwrap();
-        stale.kill_harness().unwrap();
+        stale.kill_verified().unwrap();
         assert!(child.try_wait().unwrap().is_none());
-        stale.unique_id = harness_process_id(pid).unwrap().map(|id| id ^ 1);
-        stale.kill_harness().unwrap();
+        stale.unique_id = unique_process_id(pid).unwrap().map(|id| id ^ 1);
+        stale.kill_verified().unwrap();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         assert!(child.wait().unwrap().code().is_none());

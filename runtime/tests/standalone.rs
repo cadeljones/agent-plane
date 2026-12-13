@@ -464,6 +464,7 @@ fn harness_suspend_during_control_handshake_waits_for_confirmed_boot_cleanup() {
     let handshake = UnixStream::connect(control).unwrap();
     let job = job(&server);
     let mut vmm = boot_fake_harness(&job, &vm);
+    lifecycle(&server, ID, "cancel", 404);
     harness_suspend(&server, ID, "ap-suspend+jwt", &[403]);
     assert!(!job.join("suspend").exists());
     harness_suspend(&server, ID, "ap-harness-suspend+jwt", &[200, 503]);
@@ -870,6 +871,88 @@ fn host_boot_change_finalizes_outstanding_claims_without_reopening_authorization
     server.request(TOKEN, Some(&server.sign(&changed)), 409);
     server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
     assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn cancel_requires_command_specific_authority_and_preserves_completed_output() {
+    let (_dir, vm) = fake_machine();
+    let server = Server::new(vm);
+    lifecycle(&server, ID, "cancel", 404);
+    server.request(TOKEN, Some(&server.sign(&claims())), 200);
+    wait_for_pids(&server.events.join("boots"), 1);
+    let now = claims()["iat"].as_u64().unwrap();
+    let valid = json!({"sub":ID,"aud":"lab","iat":now,"exp":now+30});
+    let post = |token, typ, data: &Value, code| {
+        let lease = server.sign_as(typ, data);
+        server.http(
+            "runtime.sock",
+            token,
+            "POST",
+            &format!("/v1/sandboxes/{ID}/cancel"),
+            &json!({"lease":lease}).to_string(),
+            code,
+        );
+    };
+    post("wrong", "ap-cancel+jwt", &valid, 401);
+    post(TOKEN, "ap-suspend+jwt", &valid, 403);
+    for (key, val) in [
+        ("aud", json!("other")),
+        ("sub", json!(format!("{:032x}", 2))),
+        ("exp", json!(now)),
+        ("exp", json!(now + 61)),
+        ("session_id", json!(ID)),
+    ] {
+        let mut data = valid.clone();
+        data[key] = val;
+        post(TOKEN, "ap-cancel+jwt", &data, 403);
+    }
+    assert!(!job(&server).join("pending-result").exists());
+    fs::File::create(server.events.join("finish")).unwrap();
+    let output = server.wait();
+    assert_eq!(output["stdout"], "ran once\n");
+    assert_eq!(
+        lifecycle(&server, ID, "cancel", 200),
+        json!({"sandbox_id":ID,"status":"exited"})
+    );
+    assert_eq!(server.wait(), output);
+
+    let (_dir, vm) = fake_workspace();
+    let server = Server::new(vm);
+    start_workspace(&server, ID, None);
+    lifecycle(&server, ID, "cancel", 404);
+    assert_eq!(server.request(TOKEN, None, 200)["status"], "running");
+    lifecycle(&server, ID, "suspend", 200);
+    wait_status(&server, ID, "suspended");
+}
+
+#[test]
+fn cancel_retains_capacity_across_restart_until_an_unverifiable_vm_exits() {
+    let (_dir, vm) = fake_machine();
+    let mut server = one_slot(vm);
+    let lease = server.sign(&claims());
+    server.request(TOKEN, Some(&lease), 200);
+    wait_for_pids(&server.events.join("boots"), 1);
+    let path = job(&server).join("vmm");
+    let mut identity: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    identity.as_object_mut().unwrap().remove("unique_id");
+    fs::write(&path, identity.to_string()).unwrap();
+    let running = json!({"sandbox_id":ID,"status":"running"});
+    assert_eq!(lifecycle(&server, ID, "cancel", 200), running);
+    assert!(job(&server).join("pending-result").exists());
+    server.restart();
+    assert_eq!(server.request(TOKEN, Some(&lease), 200), running);
+    let next = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&next), 503);
+    assert!(job(&server).join("engine/storage.raw").exists());
+    fs::File::create(server.events.join("finish")).unwrap();
+    assert_eq!(
+        server.wait(),
+        json!({"sandbox_id":ID,"status":"exited","exit_code":125,"stderr":"command canceled","stdout":""})
+    );
+    assert_clean(&job(&server));
+    assert_eq!(wait_for_invocations(&server, 1).len(), 1);
+    server.request(TOKEN, Some(&next), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 0);
 }
 
 #[test]
@@ -1979,6 +2062,33 @@ fn real_vmm_obeys_lease_deadline_with_both_supervisor_and_cli_stopped() {
         reused.modified().unwrap(),
         archive_identity.modified().unwrap()
     );
+}
+
+#[test]
+#[ignore = "requires AP_SMOLVM and outbound HTTPS"]
+fn real_command_cancel_stops_the_vm_with_a_stalled_supervisor() {
+    let mut server = one_slot(real_engine());
+    let mut data = claims();
+    data["command"] = json!("sleep 60");
+    let signed = server.sign(&data);
+    server.request(TOKEN, Some(&signed), 200);
+    wait_for_vmm(&server);
+    let disk = storage_disk(&server);
+    let stopped = Stopped::new(workspace_supervisor(&server, ID));
+    let start = Instant::now();
+    let receipt = lifecycle(&server, ID, "cancel", 200);
+    assert_eq!(receipt, json!({"sandbox_id":ID,"status":"running"}));
+    assert_eq!(server.wait()["stderr"], "command canceled");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!vmm_running(&server));
+    assert!(!disk.exists());
+    assert_clean(&job(&server));
+    drop(stopped);
+    server.restart();
+    let exited = json!({"sandbox_id":ID,"status":"exited"});
+    assert_eq!(lifecycle(&server, ID, "cancel", 200), exited);
+    assert_eq!(server.request(TOKEN, Some(&signed), 200), exited);
+    assert_eq!(server.wait()["exit_code"], 125);
 }
 
 #[test]
