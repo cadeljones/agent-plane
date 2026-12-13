@@ -80,6 +80,78 @@ class HarnessesTest < PlacementsTest
     end
   end
 
+  test "a private provider key only reaches the authorized upstream and rotation fences old grants" do
+    key = SecureRandom.hex(32)
+    Tempfile.create("provider") do |file|
+      record = {url: "https://model.invalid/v1/chat/completions", model: "upstream-model", api_key: key}
+      file.write(JSON.generate(record))
+      file.flush
+      @env["BROKER_PI_UPSTREAM_API_KEY_FILE"] = file.path
+      lease = start_inference
+      refute_includes BrokerSettings.current.inference.inspect, key
+      refute_includes @provider.requests.pop(true).body.to_s, key
+      content = "data: {\"choices\":[{}]}\n\ndata: [DONE]\n\n"
+      with_model(lease, content, expected: {"authorization" => "Bearer #{key}"}) do |ticket, peer|
+        invoke(ticket)
+        assert_response :ok
+        assert_equal content, response.body
+        refute_includes peer.value.to_s, key
+        refute_includes InferenceCall.sole.attributes.to_s, key
+      end
+      exchange(proof(lease))
+      ticket = response.parsed_body.fetch("ticket")
+      File.write(file.path, JSON.generate(record.merge(api_key: SecureRandom.hex(32))))
+      configure
+      invoke(ticket)
+      assert_error 403, "inference_not_authorized"
+      assert_nil InferenceCall.last.forwarded_at
+    end
+  end
+
+  test "messages injects only the API key and version, and refuses a reflected key" do
+    key = SecureRandom.hex(32)
+    Tempfile.create("provider") do |file|
+      url = "https://model.invalid/v1/messages"
+      file.write(JSON.generate(url: url, model: "upstream-model", api_key: key))
+      file.flush
+      @env.merge!("BROKER_CLAUDE_UPSTREAM_API_KEY_FILE" => file.path, "BROKER_CLAUDE_UPSTREAM_URL" => url,
+        "BROKER_CLAUDE_UPSTREAM_MODEL" => "upstream-model")
+      lease = start_inference("harness" => "claude", "interface" => "stream-json", "model_id" => "claude-test")
+      expected = {"x-api-key" => key, "anthropic-version" => "2023-06-01"}
+      ["message", key].each do |value|
+        content = "data: {\"type\":\"message_start\",\"value\":\"#{value}\"}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+        with_model(lease, content, expected: expected) do |ticket, peer|
+          invoke(ticket, route: "messages", model: "claude-test")
+          value == key ? assert_error(502, "inference_unavailable") : assert_response(:ok)
+          refute_includes response.body, key
+          assert_equal "upstream-model", peer.value.fetch("model")
+        end
+      end
+    end
+  end
+
+  test "provider keys reject changed routes, invalid files and subscription tokens without exposing them" do
+    url = "https://model.invalid/v1/messages"
+    key = SecureRandom.hex(32)
+    record = {url: url, model: "upstream-model", api_key: key}
+    Tempfile.create("provider") do |file|
+      build = -> { InferenceRoute.new("messages", url, "upstream-model", key_file: file.path) }
+      [record.merge(url: "https://other.invalid/v1/messages"), record.merge(model: "other"),
+       record.merge(api_key: "sk-ant-oat-#{key}"), record.merge(api_key: "#{key}\nInjected: yes"),
+       record.merge(extra: key)].each do |data|
+        File.write(file.path, JSON.generate(data))
+        refute_includes assert_raises(ArgumentError, &build).message, key
+      end
+      File.write(file.path, "{#{key}")
+      error = assert_raises(ArgumentError, &build)
+      assert_nil error.cause
+      refute_includes error.message, key
+      File.write(file.path, JSON.generate(record))
+      file.chmod(0o644)
+      assert_raises(ArgumentError, &build)
+    end
+  end
+
   test "an authorized provider can pause across a lease check without starving the socket" do
     lease = start_inference
     lease.update!(expires_at: Time.now.to_i + 7)
@@ -463,14 +535,15 @@ class HarnessesTest < PlacementsTest
 
   def model_ticket(lease, server, scheme)
     settings = BrokerSettings.current
-    route = settings.inference.fetch("chat/completions").dup
-    route.instance_variable_set(:@url, "#{scheme}://127.0.0.1:#{server.local_address.ip_port}/v1/chat/completions")
-    settings.instance_variable_set(:@inference, {"chat/completions" => route})
+    path = InferenceCall::ROUTES.fetch(lease.harness)
+    route = settings.inference.fetch(path).dup
+    route.instance_variable_set(:@url, "#{scheme}://127.0.0.1:#{server.local_address.ip_port}/v1/#{path}")
+    settings.instance_variable_set(:@inference, {path => route})
     exchange(proof(lease))
     response.parsed_body.fetch("ticket")
   end
 
-  def with_model(lease, content, stalled: false, before_headers: nil)
+  def with_model(lease, content, stalled: false, before_headers: nil, expected: {})
     server = TCPServer.new("127.0.0.1", 0)
     ticket = model_ticket(lease, server, "http")
     peer = Thread.new do
@@ -478,7 +551,8 @@ class HarnessesTest < PlacementsTest
       begin
         head = +""
         head << socket.gets until head.end_with?("\r\n\r\n")
-        raise "credential forwarded" if head.match?(/authorization:|x-agent-plane-ticket:/i)
+        credentials = head.scan(/^(authorization|x-api-key|x-agent-plane-ticket|anthropic-version): ([^\r\n]+)/i)
+        raise "wrong credentials" unless credentials.size == expected.size && credentials.to_h.transform_keys(&:downcase) == expected
         data = JSON.parse(socket.read(Integer(head[/content-length: (\d+)/i, 1])))
         before_headers&.call
         if content
@@ -498,23 +572,24 @@ class HarnessesTest < PlacementsTest
     peer&.join
   end
 
-  def start_inference
+  def start_inference(overrides = {})
     @env.merge!("BROKER_GATEWAY_TOKEN" => SecureRandom.hex(32), "BROKER_SESSION_REQUEST_LIMIT" => "2",
       "BROKER_PI_UPSTREAM_URL" => "https://model.invalid/v1/chat/completions", "BROKER_PI_UPSTREAM_MODEL" => "upstream-model")
     configure
     InferenceCall.delete_all
     provider_status("running")
-    place(hosted)
+    place(hosted(overrides))
     assert_response :ok
     HarnessLease.sole
   end
 
   def proof(lease, issued: Time.now.to_i, purpose: "model")
     nonce = SecureRandom.hex(16)
-    msg = ["ap-model-request-v1", lease.harness_id, "chat/completions", "local/model", issued, nonce].join("\n")
+    route = InferenceCall::ROUTES.fetch(lease.harness)
+    msg = ["ap-model-request-v1", lease.harness_id, route, lease.model_id, issued, nonce].join("\n")
     key = lease.token(BrokerSettings.current, purpose)
     signature = OpenSSL::HMAC.hexdigest("SHA256", key, msg)
-    {harness_id: lease.harness_id, route: "chat/completions", model: "local/model", proof: "v1.#{issued}.#{nonce}.#{signature}"}
+    {harness_id: lease.harness_id, route: route, model: lease.model_id, proof: "v1.#{issued}.#{nonce}.#{signature}"}
   end
 
   def exchange(body, token: @env.fetch("BROKER_GATEWAY_TOKEN"))

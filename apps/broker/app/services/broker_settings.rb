@@ -56,9 +56,10 @@ class BrokerSettings
       @request_limit = bound(env, "BROKER_SESSION_REQUEST_LIMIT", 1..1_000_000)
       InferenceCall::ROUTES.each do |harness, route|
         prefix = "BROKER_#{harness.upcase}_UPSTREAM"
-        next unless env.key?("#{prefix}_URL")
+        next unless env.key?("#{prefix}_URL") || env.key?("#{prefix}_API_KEY_FILE")
         raise ArgumentError, "Missing hosted model" unless @models.key?(harness)
-        @inference[route] = InferenceRoute.new(route, required(env, "#{prefix}_URL"), required(env, "#{prefix}_MODEL"))
+        @inference[route] = InferenceRoute.new(route, required(env, "#{prefix}_URL"), required(env, "#{prefix}_MODEL"),
+          key_file: env["#{prefix}_API_KEY_FILE"])
       end
       raise ArgumentError, "Missing inference route" if @inference.empty?
     end
