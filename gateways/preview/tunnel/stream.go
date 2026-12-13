@@ -18,7 +18,7 @@ func (r *Registry) Dial(ctx context.Context, previewID string) (net.Conn, error)
 	r.mu.Lock()
 	rt := r.routes[previewID]
 	r.mu.Unlock()
-	if rt == nil || rt.ctx.Err() != nil {
+	if rt == nil || rt.availability() != nil {
 		return nil, ErrRouteUnavailable
 	}
 
@@ -42,6 +42,10 @@ func (r *Registry) Dial(ctx context.Context, previewID string) (net.Conn, error)
 }
 
 func (rt *route) dial(openCtx context.Context) (net.Conn, error) {
+	if err := rt.availability(); err != nil {
+		<-rt.streams
+		return nil, err
+	}
 	streamCtx, cancel := context.WithCancelCause(rt.ctx)
 	stopOpen := context.AfterFunc(openCtx, func() { cancel(openCtx.Err()) })
 	defer stopOpen()
@@ -65,19 +69,19 @@ func (rt *route) dial(openCtx context.Context) (net.Conn, error) {
 		s.finish(err)
 		return nil, fmt.Errorf("open preview stream: %w", err)
 	}
-	if !stopOpen() || openCtx.Err() != nil || streamCtx.Err() != nil {
-		err := openCtx.Err()
-		if err == nil {
-			err = context.Cause(streamCtx)
-		}
+	s.responseBody = response.Body
+	stopOpen()
+	if err := openCtx.Err(); err != nil {
 		s.finish(err)
-		response.Body.Close()
+		return nil, err
+	}
+	if err := rt.availability(); err != nil {
+		s.finish(err)
 		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
 		err := fmt.Errorf("open preview stream: unexpected HTTP/2 status %d", response.StatusCode)
 		s.finish(err)
-		response.Body.Close()
 		return nil, err
 	}
 
@@ -86,18 +90,18 @@ func (rt *route) dial(openCtx context.Context) (net.Conn, error) {
 		_, err := io.Copy(downWriter, response.Body)
 		stopStream()
 		s.finish(err)
-		response.Body.Close()
 	}()
 	return s, nil
 }
 
 type stream struct {
-	route      *route
-	cancel     context.CancelCauseFunc
-	upReader   net.Conn
-	upWriter   net.Conn
-	downReader net.Conn
-	downWriter net.Conn
+	route        *route
+	cancel       context.CancelCauseFunc
+	upReader     net.Conn
+	upWriter     net.Conn
+	downReader   net.Conn
+	downWriter   net.Conn
+	responseBody io.ReadCloser
 
 	once     sync.Once
 	finished chan struct{}
@@ -112,14 +116,14 @@ func (s *stream) finish(err error) {
 		s.downWriter.Close()
 		s.upWriter.Close()
 		s.upReader.Close()
+		if s.responseBody != nil {
+			s.responseBody.Close()
+		}
 		<-s.route.streams
 	})
 }
 
 func (s *stream) terminalError(fallback error) error {
-	if cause := context.Cause(s.route.ctx); cause != nil {
-		return cause
-	}
 	select {
 	case <-s.finished:
 		if s.err != nil {
@@ -131,10 +135,13 @@ func (s *stream) terminalError(fallback error) error {
 }
 
 func (s *stream) Read(p []byte) (int, error) {
-	if cause := context.Cause(s.route.ctx); cause != nil {
-		return 0, cause
+	if err := s.route.availability(); err != nil {
+		return 0, err
 	}
 	n, err := s.downReader.Read(p)
+	if cause := s.route.availability(); cause != nil {
+		return 0, cause
+	}
 	if err == io.EOF {
 		err = s.terminalError(err)
 	}
@@ -142,10 +149,13 @@ func (s *stream) Read(p []byte) (int, error) {
 }
 
 func (s *stream) Write(p []byte) (int, error) {
-	if cause := context.Cause(s.route.ctx); cause != nil {
-		return 0, cause
+	if err := s.route.availability(); err != nil {
+		return 0, err
 	}
 	n, err := s.upWriter.Write(p)
+	if cause := s.route.availability(); cause != nil {
+		return n, cause
+	}
 	if errors.Is(err, io.ErrClosedPipe) {
 		err = s.terminalError(net.ErrClosed)
 	}
