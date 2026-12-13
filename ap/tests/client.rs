@@ -1127,6 +1127,268 @@ fn pane_input(harness: &str, offset: Option<u64>, input: &[u8], eof: bool) -> Va
     json!({"harness_id":harness, "offset":offset, "input":URL_SAFE_NO_PAD.encode(input), "eof":eof})
 }
 
+fn defer_session(lab: &Lab, harness: &str, interface: &str) -> String {
+    let output = lab.finish_without_another_request(
+        lab.ap(&[
+            "new",
+            "--github",
+            REPO,
+            "--harness",
+            harness,
+            "--interface",
+            interface,
+            "--defer",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout.iter().filter(|&&byte| byte == b'\n').count(),
+        1
+    );
+    assert_eq!(output.stdout.last(), Some(&b'\n'));
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = receipt["session_id"].as_str().unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(
+        id.bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(
+        receipt,
+        json!({"session_id":id,"model_id":format!("test/{harness}"),"harness":harness,"interface":interface})
+    );
+    id.to_owned()
+}
+
+#[test]
+fn defer_rejects_unusable_bindings_before_writing_an_intent() {
+    let lab = Lab::new();
+    let path = lab.home.path().join("client.json");
+    let config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, value, error) in [
+        (
+            "dispatcher_url",
+            "http://invalid.example",
+            "dispatcher_url must",
+        ),
+        ("dispatcher_url", "unix://relative", "dispatcher_url must"),
+        ("policy_revision", "  ", "launch bindings cannot be blank"),
+    ] {
+        let mut changed = config.clone();
+        changed[field] = json!(value);
+        fs::write(&path, changed.to_string()).unwrap();
+        let output = lab
+            .ap(&[
+                "new",
+                "--github",
+                REPO,
+                "--harness",
+                "pi",
+                "--interface",
+                "rpc",
+                "--defer",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        failure(output, error);
+        assert_eq!(fs::read_dir(lab.home.path()).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn new_defer_and_discard_are_local_and_leave_no_per_session_lock() {
+    let lab = Lab::new();
+    fs::remove_file(lab.home.path().join("operator.token")).unwrap();
+    for (harness, interface) in [("pi", "rpc"), ("claude", "stream-json"), ("pi", "rpc")] {
+        let id = defer_session(&lab, harness, interface);
+        let pending = lab.home.path().join(format!("session-{id}-pending.json"));
+        assert_eq!(
+            pending.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for (field, replacement, message) in [
+            (
+                "dispatcher_url",
+                json!("http://127.0.0.1:1"),
+                "Dispatcher URL has changed",
+            ),
+            (
+                "policy_revision",
+                json!("changed"),
+                "launch bindings have changed",
+            ),
+            (
+                "models",
+                json!({"pi":"test/other", "claude":"test/other"}),
+                "does not match the session model",
+            ),
+        ] {
+            let config_path = lab.home.path().join("client.json");
+            let original = fs::read(&config_path).unwrap();
+            let mut changed: Value = serde_json::from_slice(&original).unwrap();
+            changed[field] = replacement;
+            fs::write(&config_path, changed.to_string()).unwrap();
+            let intent = fs::read(&pending).unwrap();
+            failure(lab.ap(&["discard", &id]).output().unwrap(), message);
+            assert_eq!(fs::read(&pending).unwrap(), intent);
+            fs::write(config_path, original).unwrap();
+        }
+        let output = lab.ap(&["discard", &id]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        assert!(!pending.exists());
+        failure(
+            lab.ap(&["discard", &id]).output().unwrap(),
+            "no deferred session intent",
+        );
+    }
+    let mut files: Vec<_> = fs::read_dir(lab.home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["client.json", "session-deferred.lock"]);
+    failure(
+        lab.ap(&["new", "--github", REPO, "--harness", "pi", "--defer"])
+            .output()
+            .unwrap(),
+        "--interface must be rpc or stream-json",
+    );
+    failure(
+        lab.ap(&[
+            "new",
+            "--github",
+            REPO,
+            "--harness",
+            "pi",
+            "--interface",
+            "stream-json",
+            "--defer",
+        ])
+        .output()
+        .unwrap(),
+        "--interface must be tui or rpc for pi",
+    );
+    assert_eq!(
+        lab.dispatcher.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn resume_deferred_session_fences_wrong_interface_and_replays_interrupted_posts() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let id = defer_session(&lab, "pi", "rpc");
+    let pending = lab.home.path().join(format!("session-{id}-pending.json"));
+    let spawn = |args: &[&str]| {
+        lab.ap(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let deny_mismatch = || {
+        let original = fs::read(&pending).unwrap();
+        failure(
+            lab.finish_without_another_request(spawn(&[
+                "resume",
+                &id,
+                "--interface",
+                "stream-json",
+            ])),
+            "session interface is rpc; expected stream-json",
+        );
+        assert_eq!(fs::read(&pending).unwrap(), original);
+    };
+    let deny_discard = |message| {
+        failure(
+            lab.finish_without_another_request(spawn(&["discard", &id])),
+            message,
+        );
+    };
+    deny_mismatch();
+    let mut child = spawn(&["resume", &id, "--interface", "rpc"]);
+    let (request, workspace_body) = lab.request("POST /v1/sandboxes");
+    assert_eq!(
+        workspace_claims(&workspace_body, &key)["workspace"],
+        json!({"session_id":id,"resume_from":null})
+    );
+    deny_discard("not a never-started deferred intent");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(request);
+    deny_mismatch();
+
+    let mut child = lab.resume(&id, false);
+    let (request, replay) = lab.request("POST /v1/sandboxes");
+    assert_eq!(replay, workspace_body);
+    respond(request, "200 OK", "", json!({"sandbox_id":ID}));
+    workspace_status(&lab, ID, workspace_entry(&id, ID, None, "running"));
+    let (request, launch_body) = lab.request("POST /v1/sessions");
+    let claims = signed_claims(&launch_body, &key, "ap-host+jwt");
+    assert_eq!(claims["session_id"], id);
+    assert_eq!(claims["interface"], "rpc");
+    assert_eq!(claims["model_id"], "test/pi");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(request);
+    deny_mismatch();
+    deny_discard("not a never-started deferred intent");
+
+    let child = spawn(&["resume", &id, "--interface", "rpc"]);
+    let (request, replay) = lab.request("POST /v1/sessions");
+    assert_eq!(replay, launch_body);
+    respond(request, "200 OK", "", hosted(&id, "running", "pi", "rpc"));
+    session_status(&lab, &id, "200 OK", hosted(&id, "running", "pi", "rpc"));
+    ready_workspace(&lab, &id);
+    let (request, body) = lab.request(&format!("POST /v1/sessions/{id}/pane"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, b"", false)
+    );
+    respond(request, "200 OK", "", pane_frame(0, b"{}\n", true));
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"{}\n");
+    deny_discard("no deferred session intent");
+}
+
+#[test]
+fn resume_expected_interface_fences_remote_wake_and_attach() {
+    let lab = Lab::new();
+    lab.signing_key();
+    for (status, interface, harness) in [
+        ("running", "stream-json", "claude"),
+        ("suspended", "tui", "pi"),
+    ] {
+        let child = lab
+            .ap(&["resume", SESSION, "--interface", "rpc"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        session_status(
+            &lab,
+            SESSION,
+            "200 OK",
+            hosted(SESSION, status, harness, interface),
+        );
+        failure(
+            lab.finish_without_another_request(child),
+            &format!("session interface is {interface}; expected rpc"),
+        );
+    }
+}
+
 #[test]
 fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claude_prompt() {
     let lab = Lab::new();

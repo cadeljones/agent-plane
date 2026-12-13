@@ -82,7 +82,7 @@ impl ClientConfig {
         }
     }
 
-    fn bindings(&self, lifetime: u64) -> Result<Value> {
+    fn validate_bindings(&self) -> Result<()> {
         ensure!(
             [
                 &self.broker_id,
@@ -94,6 +94,11 @@ impl ClientConfig {
             .all(|value| !value.trim().is_empty()),
             "client.json launch bindings cannot be blank"
         );
+        Ok(())
+    }
+
+    fn bindings(&self, lifetime: u64) -> Result<Value> {
+        self.validate_bindings()?;
         let issued_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_secs()
