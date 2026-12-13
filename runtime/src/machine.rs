@@ -82,7 +82,7 @@ pub fn command(job: &Path, smolvm: &Path) -> Command {
         .env("HOME", &home)
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("TMPDIR", home.join("tmp"))
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", engine::SYSTEM_PATH)
         .env("SMOLVM_BOOT_BINARY", &entry)
         .env("SMOLVM_IMAGE_SEEDS", "0")
         .env("AP_RUNTIME_SMOLVM", smolvm)

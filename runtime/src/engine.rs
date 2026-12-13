@@ -175,10 +175,16 @@ pub fn open_directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+pub const SYSTEM_PATH: &str = if cfg!(target_os = "linux") {
+    "/usr/bin:/bin:/run/current-system/sw/bin"
+} else {
+    "/usr/bin:/bin"
+};
+
 pub fn check_version(engine: &Path) -> Result<()> {
     let output = Command::new(engine)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", SYSTEM_PATH)
         .arg("--version")
         .output()?;
     ensure!(

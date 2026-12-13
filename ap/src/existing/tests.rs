@@ -234,7 +234,7 @@ fn tunnel_registration_is_create_only_and_drops_host_privileges_before_running_s
     let mut c = cluster();
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("runtime.json");
-    let task = json!({"Name":"runtime","Driver":"raw_exec","Env":{"HOME":"/srv/ap"},"Config":{"command":"/usr/bin/ssh","args":["worker"]}});
+    let task = json!({"Name":"runtime","Driver":"raw_exec","Env":{"HOME":"/srv/ap"},"Config":{"command":Worker::ssh(),"args":["worker"]}});
     fs::write(&spec, json!({"TaskGroups":[{"Tasks":[task]}]}).to_string()).unwrap();
     let requests = serve(
         &mut c,
@@ -271,7 +271,7 @@ fn tunnel_registration_is_create_only_and_drops_host_privileges_before_running_s
     }
     assert_eq!(
         &args[args.len() - 2..],
-        &[json!("/usr/bin/ssh"), json!("worker")]
+        &[json!(Worker::ssh()), json!("worker")]
     );
     let mut runtime =
         json!({"Env":{"HOME":"/srv/ap"},"Config":{"command":"/srv/ap/ap-runtime","args":[]}});

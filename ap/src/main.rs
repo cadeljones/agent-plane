@@ -234,7 +234,14 @@ fn command(root: &Path, program: impl AsRef<OsStr>) -> Command {
     command
         .current_dir(root)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env(
+            "PATH",
+            if cfg!(target_os = "linux") {
+                "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"
+            } else {
+                "/usr/bin:/bin:/usr/sbin:/sbin"
+            },
+        )
         .env("HOME", root)
         .env("TMPDIR", root.join("tmp"))
         .env("LC_ALL", "C");

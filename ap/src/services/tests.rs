@@ -742,7 +742,7 @@ fn inference_adds_only_the_gateway_reverse_forward_to_remote_workers() {
         let services = Services::load(&root).unwrap().unwrap();
         let dir = &services.dir;
         let config = job_config(&services, "runtime");
-        assert_eq!(config["command"], "/usr/bin/ssh");
+        assert_eq!(config["command"], Worker::ssh());
         assert_eq!(
             config["args"].as_array().unwrap().last().unwrap(),
             "worker.local"

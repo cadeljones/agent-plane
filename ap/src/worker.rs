@@ -92,7 +92,6 @@ pub fn manage_runtime(root: &Path, action: crate::Action<'_>, lock: File) -> Res
     }
 }
 
-const SSH: &str = "/usr/bin/ssh";
 pub const STREAMLOCAL_PROBE: &str = "worker-streamlocal-probe";
 const PROBE_PREFIX: &str = ".ap-ssh-";
 const PROBE_RANDOM_LEN: usize = 12;
@@ -237,6 +236,17 @@ impl Enrollment {
 }
 
 impl Worker {
+    pub fn ssh() -> &'static str {
+        const STANDARD: &str = "/usr/bin/ssh";
+        const NIXOS: &str = "/run/current-system/sw/bin/ssh";
+        if cfg!(target_os = "linux") && !Path::new(STANDARD).is_file() && Path::new(NIXOS).is_file()
+        {
+            NIXOS
+        } else {
+            STANDARD
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let worker: Self = serde_json::from_slice(&fs::read(path)?)?;
         worker.validate()?;
@@ -334,7 +344,8 @@ impl Worker {
             .tempdir_in("/tmp")?;
         let control = scratch.path().join("control");
         let ready = scratch.path().join("ready");
-        let mut master = command(dir, SSH)
+        let ssh_path = Self::ssh();
+        let mut master = command(dir, ssh_path)
             .args(self.options())
             .args(["-M", "-S"])
             .arg(&control)
@@ -370,7 +381,7 @@ impl Worker {
             let listener = UnixListener::bind(&sink)?;
             let local = format!("{}:{remote}", source.display());
             let reverse = format!("{remote}:{}", sink.display());
-            let mut ssh = command(dir, SSH)
+            let mut ssh = command(dir, ssh_path)
                 .args(self.options())
                 .arg("-S")
                 .arg(&control)
@@ -439,7 +450,7 @@ impl Worker {
 
     pub fn enroll(&self, dir: &Path) -> Result<()> {
         let bytes = serde_json::to_vec(&Enrollment::load(dir, BROKER_HOST_KEY)?)?;
-        let mut ssh = command(dir, SSH)
+        let mut ssh = command(dir, Self::ssh())
             .args(self.options())
             .arg(&self.host)
             .args([
@@ -491,7 +502,7 @@ impl Worker {
             }
         }
         args.push(self.host.clone());
-        json!({"command":SSH,"args":args})
+        json!({"command":Self::ssh(),"args":args})
     }
 }
 
