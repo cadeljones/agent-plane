@@ -4,14 +4,23 @@ class InferenceStream
   class Interrupted < StandardError; end
   class Revoked < Interrupted; end
 
+  module LeaseTimer
+    attr_writer :guard
+
+    def next_tick
+      @alarm ||= after(@guard.call) { @alarm = nil }
+      super
+    end
+  end
+
   class Transport < HTTPX.plugin(:stream).class
     attr_accessor :guard
 
     private
 
     def receive_requests(requests, selector)
-      check = -> { selector.after(guard.call, check) }
-      check.call
+      guard.call
+      selector.extend(LeaseTimer).guard = guard
       super
     ensure
       selector.each_connection.to_a.each { |connection| connection.force_close(true) }
@@ -120,7 +129,8 @@ class InferenceStream
     session.guard = method(:guard)
     stream = session.post(@provider.url, json: data, stream: true)
     stream.request.on(:response_started) do |response|
-      unless response.is_a?(HTTPX::Response) && response.status == 200 &&
+      next if response.is_a?(HTTPX::ErrorResponse)
+      unless response.status == 200 &&
           response.headers["content-type"].to_s.split(";").first == "text/event-stream"
         raise Interrupted
       end

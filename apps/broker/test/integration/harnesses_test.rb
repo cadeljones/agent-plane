@@ -80,6 +80,31 @@ class HarnessesTest < PlacementsTest
     end
   end
 
+  test "an authorized provider can pause across a lease check without starving the socket" do
+    lease = start_inference
+    lease.update!(expires_at: Time.now.to_i + 7)
+    checks = 0
+    count = ->(*) { checks += 1 }
+    content = "data: {\"choices\":[{}]}\n\ndata: [DONE]\n\n"
+    with_model(lease, content, before_headers: -> { sleep 2.4 }) do |ticket, peer|
+      ActiveSupport::Notifications.subscribed(count, "sql.active_record") { invoke(ticket) }
+      assert_response :ok
+      assert_equal content, response.body
+      assert_operator checks, :<, 80
+      assert peer.value
+    end
+  end
+
+  test "revocation while waiting for provider headers does not become an upstream failure" do
+    lease = start_inference
+    with_model(lease, nil, before_headers: -> { lease.update!(status: "stopping") }) do |ticket, peer|
+      invoke(ticket)
+      assert_error 502, "inference_unavailable"
+      assert peer.value
+      assert_equal "revoked", InferenceCall.sole.outcome
+    end
+  end
+
   test "a provider failure, including an empty stream, closes without disclosing or retrying" do
     lease = start_inference
     ["", "data: {\"error\":{\"message\":\"private provider detail\"}}\n\ndata: [DONE]\n\n"].each do |payload|
@@ -400,7 +425,7 @@ class HarnessesTest < PlacementsTest
 
   private
 
-  def with_model(lease, content, stalled: false)
+  def with_model(lease, content, stalled: false, before_headers: nil)
     server = TCPServer.new("127.0.0.1", 0)
     settings = BrokerSettings.current
     route = settings.inference.fetch("chat/completions").dup
@@ -415,8 +440,11 @@ class HarnessesTest < PlacementsTest
         head << socket.gets until head.end_with?("\r\n\r\n")
         raise "credential forwarded" if head.match?(/authorization:|x-agent-plane-ticket:/i)
         data = JSON.parse(socket.read(Integer(head[/content-length: (\d+)/i, 1])))
-        length = content.bytesize + (stalled ? 1024 : 0)
-        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: #{length}\r\nConnection: close\r\n\r\n#{content}")
+        before_headers&.call
+        if content
+          length = content.bytesize + (stalled ? 1024 : 0)
+          socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: #{length}\r\nConnection: close\r\n\r\n#{content}")
+        end
         raise "provider socket not closed" unless socket.wait_readable(6) && socket.read(1).nil?
         data
       ensure
