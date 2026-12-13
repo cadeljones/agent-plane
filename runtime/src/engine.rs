@@ -184,7 +184,7 @@ impl ProcessIdentity {
     fn get(pid: i32) -> Result<Option<Self>> {
         ensure!(pid > 0, "invalid engine PID");
         #[cfg(target_os = "linux")]
-        let start = match LinuxProcess::live(pid)? {
+        let start = match LinuxProcess::live(pid, None)? {
             Some(process) => process.start,
             None => return Ok(None),
         };
@@ -290,13 +290,24 @@ struct LinuxProcess {
 
 #[cfg(target_os = "linux")]
 impl LinuxProcess {
-    fn live(pid: i32) -> Result<Option<Self>> {
+    fn live(pid: i32, expected_group: Option<i32>) -> Result<Option<Self>> {
+        if let Some(group) = expected_group
+            && process_group(pid)? != Some(group)
+        {
+            return Ok(None);
+        }
         let stat = match fs::read(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                if let Some(group) = expected_group
+                    && process_group(pid)? == Some(group)
+                {
+                    return Err(e)
+                        .with_context(|| format!("reading process {pid} in target group"));
+                }
                 return Ok(None);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).with_context(|| format!("reading process {pid}")),
         };
         let end = stat
             .iter()
@@ -321,11 +332,24 @@ impl LinuxProcess {
 }
 
 #[cfg(target_os = "linux")]
+fn process_group(pid: i32) -> Result<Option<i32>> {
+    let group = unsafe { libc::getpgid(pid) };
+    if group >= 0 {
+        return Ok(Some(group));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(None);
+    }
+    Err(error).with_context(|| format!("getting process group for {pid}"))
+}
+
+#[cfg(target_os = "linux")]
 fn group_live(group: i32) -> Result<bool> {
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         if let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>()
-            && LinuxProcess::live(pid)?.is_some_and(|process| process.group == group)
+            && LinuxProcess::live(pid, Some(group))?.is_some_and(|process| process.group == group)
         {
             return Ok(true);
         }

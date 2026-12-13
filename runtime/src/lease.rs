@@ -68,16 +68,22 @@ pub struct LifecycleGrant {
 }
 
 impl LifecycleGrant {
-    pub fn verify(token: &str, key: &VerifyingKey, host: &str, id: &str, typ: &str) -> Result<()> {
+    pub async fn verify(
+        token: &str,
+        key: &VerifyingKey,
+        host: &str,
+        id: &str,
+        typ: &str,
+    ) -> Result<()> {
         let grant: Self = signed(token, key, typ)?;
+        ensure!(
+            grant.aud == host && grant.sub == id && valid_id(id),
+            "invalid lifecycle grant"
+        );
+        wait_for_issue(grant.iat).await?;
         let time = now()?;
         ensure!(
-            grant.aud == host
-                && grant.sub == id
-                && valid_id(id)
-                && grant.iat <= time
-                && time < grant.exp
-                && grant.exp - grant.iat <= 60,
+            grant.iat <= time && time < grant.exp && grant.exp - grant.iat <= 60,
             "invalid lifecycle grant"
         );
         Ok(())
@@ -151,13 +157,18 @@ impl Lease {
             },
             "expected one command or workspace"
         );
-        let issued_at = Duration::from_secs(lease.iat);
-        let wait = issued_at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?);
-        ensure!(wait <= Duration::from_secs(2), "lease issued in the future");
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-            ensure!(lease.iat <= now()?, "lease not yet valid");
-        }
+        wait_for_issue(lease.iat).await?;
         Ok(lease)
     }
+}
+
+pub async fn wait_for_issue(iat: u64) -> Result<()> {
+    let issued_at = Duration::from_secs(iat);
+    let wait = issued_at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?);
+    ensure!(wait <= Duration::from_secs(2), "lease issued in the future");
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+        ensure!(iat <= now()?, "lease not yet valid");
+    }
+    Ok(())
 }
