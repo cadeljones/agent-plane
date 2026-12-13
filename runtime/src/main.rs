@@ -2,6 +2,7 @@ mod engine;
 mod harness;
 mod lease;
 mod machine;
+mod nomad;
 mod preview;
 mod reservations;
 mod snapshot;
@@ -46,6 +47,8 @@ struct Config {
     max_cpus: Option<u32>,
     max_memory_mib: Option<u32>,
     sandbox_sha256: Option<String>,
+    #[serde(default)]
+    nomad: bool,
 }
 
 impl Config {
@@ -149,6 +152,9 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+    if result.is_none() && claim.nomad && !job.join("allocation").try_exists().map_err(internal)? {
+        return Err(StatusCode::ACCEPTED);
+    }
     let status = match &result {
         Some(_) if is_workspace && job.join("archived").is_file() => "archived",
         Some(result) if result.suspended => "suspended",
@@ -195,6 +201,7 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
     let scope = snapshot::scope(&lease, &runtime.key, runtime.config.sandbox_identity())
         .map_err(internal)?;
     let allocation = Allocation {
+        nomad: runtime.config.nomad,
         sub: &lease.sub,
         jti: &lease.jti,
         exp: lease.exp,
@@ -215,6 +222,7 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
 
 fn start(runtime: &Runtime, allocation: Allocation<'_>, body: Launch) -> Result<(), StatusCode> {
     let id = allocation.sub;
+    let exp = allocation.exp;
     let lock = runtime.reservations.lock().map_err(internal)?.reserve(
         allocation,
         &body.lease,
@@ -223,6 +231,9 @@ fn start(runtime: &Runtime, allocation: Allocation<'_>, body: Launch) -> Result<
         &runtime.executable,
     )?;
     if let Some(lock) = lock {
+        if runtime.config.nomad {
+            return nomad::queue(id, lock, body.lease, exp).map_err(internal);
+        }
         let mut child = Command::new(&runtime.executable)
             .args([".", "supervise", id])
             .env_clear()
@@ -254,13 +265,11 @@ fn start(runtime: &Runtime, allocation: Allocation<'_>, body: Launch) -> Result<
     Ok(())
 }
 
-async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
+async fn supervise(config: Config, key: VerifyingKey, id: &str, signed: String) -> Result<()> {
     ensure!(valid_id(id), "invalid sandbox ID");
     let job = env::current_dir()?.join("jobs").join(id);
     let claim = Claim::read(&job)?;
     let start = async {
-        let mut signed = String::new();
-        io::stdin().take(65537).read_to_string(&mut signed)?;
         ensure!(claim.matches(&signed), "lease does not match its claim");
         if job.join("harness").try_exists()? {
             return harness::supervise(&job, &config, &key, &signed).await;
@@ -336,11 +345,24 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let key = VerifyingKey::from_public_key_pem(&fs::read_to_string("broker.pem")?)?;
     if let Some(mode) = args.next() {
         let id = args.next().context("missing sandbox ID")?;
+        let id = id.to_str().context("invalid sandbox ID")?;
+        if mode == "allocated" && config.nomad {
+            let alloc = args.next().context("missing allocation ID")?;
+            ensure!(args.next().is_none(), "unexpected allocation arguments");
+            let (_lock, signed) =
+                nomad::receive(id, alloc.to_str().context("invalid allocation ID")?)?;
+            let sink = File::options().write(true).open("/dev/null")?;
+            rustix::stdio::dup2_stdout(&sink)?;
+            rustix::stdio::dup2_stderr(&sink)?;
+            return supervise(config, key, id, signed).await;
+        }
         ensure!(
-            mode == "supervise" && args.next().is_none(),
+            mode == "supervise" && !config.nomad && args.next().is_none(),
             "unknown arguments"
         );
-        return supervise(config, key, id.to_str().context("invalid sandbox ID")?).await;
+        let mut signed = String::new();
+        io::stdin().take(65537).read_to_string(&mut signed)?;
+        return supervise(config, key, id, signed).await;
     }
     let lock = File::create("runtime.lock")?;
     lock.try_lock()
@@ -394,11 +416,16 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
+    let (harnesses, sandboxes) = if runtime.config.nomad {
+        ("/v1/nomad/harnesses", "/v1/nomad/sandboxes")
+    } else {
+        ("/v1/harnesses", "/v1/sandboxes")
+    };
     let routes = Router::new()
-        .route("/v1/harnesses", post(harness::launch))
+        .route(harnesses, post(harness::launch))
         .route("/v1/harnesses/{id}", get(harness::status))
         .route("/v1/harnesses/{id}/suspend", post(harness::suspend))
-        .route("/v1/sandboxes", post(launch))
+        .route(sandboxes, post(launch))
         .route("/v1/sandboxes/{id}", get(status))
         .route("/v1/sandboxes/{id}/cancel", post(cancel))
         .route("/v1/sandboxes/{id}/suspend", post(workspace::suspend))

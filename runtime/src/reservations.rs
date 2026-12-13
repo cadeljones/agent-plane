@@ -31,6 +31,8 @@ pub struct Claim {
     digest: [u8; 32],
     cpus: u32,
     memory_mib: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nomad: bool,
     pub boot: String,
     pub exp: u64,
     pub engine: engine::State,
@@ -45,7 +47,7 @@ impl Claim {
         let claim: Self = serde_json::from_slice(&fs::read(job.join("claim"))?)?;
         ensure!(
             valid_id(&claim.jti)
-                && engine::valid_boot_id(&claim.boot)
+                && engine::valid_uuid(&claim.boot)
                 && (1..=4).contains(&claim.cpus)
                 && (256..=4096).contains(&claim.memory_mib),
             "invalid runtime claim"
@@ -70,6 +72,7 @@ pub struct Allocation<'a> {
     pub exp: u64,
     pub cpus: u8,
     pub memory_mib: u32,
+    pub nomad: bool,
     pub kind: Kind<'a>,
 }
 
@@ -375,6 +378,7 @@ impl Reservations {
         }
         let pending = TempDir::new_in("pending").map_err(internal)?;
         let claim = Claim {
+            nomad: lease.nomad,
             jti: lease.jti.to_owned(),
             digest,
             cpus: lease.cpus.into(),
