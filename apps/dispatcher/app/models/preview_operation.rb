@@ -5,7 +5,9 @@ class PreviewOperation < ActiveRecord::Base
 
   def self.reserve!(workspace, claims, token)
     digest = Digest::SHA256.hexdigest(token)
-    record = create_or_find_by!(preview_id: claims.fetch("jti")) do |preview|
+    record = find_or_create_by!(preview_id: claims.fetch("jti")) do |preview|
+      now = Time.now.to_i
+      raise OperatorJws::Invalid unless claims["iat"] <= now && now < claims["exp"]
       preview.assign_attributes(sandbox_operation: workspace, port: claims.fetch("port"), launch_digest: digest)
     end
     raise Conflict if record.revoked_at || record.launch_digest != digest || record.sandbox_operation_id != workspace.id

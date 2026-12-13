@@ -13,9 +13,9 @@ class PreviewsController < OperatorController
   end
 
   def create
-    claims = verify!("ap-preview-request+jwt", REQUEST)
+    claims = OperatorJws.verify_session!(@launch_token, configuration, "ap-preview-request+jwt", REQUEST, 60)
     port, duration = claims.values_at("port", "lease_seconds")
-    unless OperatorJws.id?(claims["jti"]) && port.is_a?(Integer) && port.between?(1024, 65535) &&
+    unless OperatorJws.id?(claims["sub"]) && OperatorJws.id?(claims["jti"]) && port.is_a?(Integer) && port.between?(1024, 65535) &&
         duration.is_a?(Integer) && duration.between?(1, 3600) && claims["audience"] == "operator"
       raise OperatorJws::Invalid
     end
@@ -26,7 +26,9 @@ class PreviewsController < OperatorController
   end
 
   def revoke
-    claims = verify!("ap-preview-revoke+jwt", REVOKE)
+    claims = OperatorJws.verify_session!(@launch_token, configuration, "ap-preview-revoke+jwt", REVOKE, 60)
+    now = Time.now.to_i
+    raise OperatorJws::Invalid unless claims["iat"] <= now && now < claims["exp"]
     id = request.path_parameters.fetch(:id)
     raise OperatorJws::Invalid unless id == claims["sub"]
     operation = PreviewOperation.find_by(preview_id: id, sandbox_operation: workspaces(claims))
@@ -35,13 +37,6 @@ class PreviewsController < OperatorController
   end
 
   private
-
-  def verify!(type, keys)
-    claims = OperatorJws.verify_session!(@launch_token, configuration, type, keys, 60)
-    now = Time.now.to_i
-    raise OperatorJws::Invalid unless OperatorJws.id?(claims["sub"]) && claims["iat"] <= now && now < claims["exp"]
-    claims
-  end
 
   def workspaces(claims)
     SandboxOperation.confirmed.where(owner: @owner, broker_id: configuration.broker_id, session_id: claims["session_id"])

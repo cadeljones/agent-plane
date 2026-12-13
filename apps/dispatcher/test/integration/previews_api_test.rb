@@ -54,7 +54,7 @@ class PreviewsApiTest < ActionDispatch::IntegrationTest
       submit(token("port" => 4000))
       assert_response :conflict
       reply 200, @result
-      submit(launch)
+      travel(35.seconds) { submit(launch) }
       assert_response :ok
       assert_equal @result, response.parsed_body
       assert_equal "no-store", response.headers["Cache-Control"]
