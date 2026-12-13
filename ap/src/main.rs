@@ -17,7 +17,7 @@ use std::{
     process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n       ap [--home ABSOLUTE_PATH] new --github owner/repo --harness pi|claude [--interface tui|rpc|stream-json]\n       ap [--home ABSOLUTE_PATH] sessions\n       ap [--home ABSOLUTE_PATH] resume|suspend SESSION_ID\n       ap [--home ABSOLUTE_PATH] resume SESSION_ID --abandon\n       ap [--home ABSOLUTE_PATH] workspace list|recover|abandon\n       ap [--home ABSOLUTE_PATH] workspace start --github owner/repo\n       ap [--home ABSOLUTE_PATH] workspace wake|suspend|archive SESSION_ID SANDBOX_ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nFor brokered inference, add inference.json and model.tar; its routes must match the harnesses in hosted.json.\nInference with a remote worker requires an updated worker ap and sshd with AllowStreamLocalForwarding yes and StreamLocalBindUnlink yes.\nSome OpenSSH versions also apply AllowTcpForwarding and PermitOpen to Unix socket forwarding.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nClient commands use client.json and operator.token. Changes require operator-private.pem.\nHosted sessions default to tui; press Ctrl-] to detach without stopping the harness.\nResume --abandon forgets an expired local harness submission without ending the remote session.\nWorkspace list shows recorded placements; sandbox checks live status. Archive deletes the suspended disk.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON] [--provider-keys-stdin]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n       ap [--home ABSOLUTE_PATH] new --github owner/repo --harness pi|claude [--interface tui|rpc|stream-json]\n       ap [--home ABSOLUTE_PATH] sessions\n       ap [--home ABSOLUTE_PATH] resume|suspend SESSION_ID\n       ap [--home ABSOLUTE_PATH] resume SESSION_ID --abandon\n       ap [--home ABSOLUTE_PATH] workspace list|recover|abandon\n       ap [--home ABSOLUTE_PATH] workspace start --github owner/repo\n       ap [--home ABSOLUTE_PATH] workspace wake|suspend|archive SESSION_ID SANDBOX_ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nFor brokered inference, add inference.json and model.tar; its routes must match the harnesses in hosted.json.\nProvider keys require --worker on a separate compute host without access to the control appliance.\nWith --provider-keys-stdin, pipe a JSON array of {url,model,api_key} records for the exact upstreams. No subscription tokens.\nInference with a remote worker requires an updated worker ap and sshd with AllowStreamLocalForwarding yes and StreamLocalBindUnlink yes.\nSome OpenSSH versions also apply AllowTcpForwarding and PermitOpen to Unix socket forwarding.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nClient commands use client.json and operator.token. Changes require operator-private.pem.\nHosted sessions default to tui; press Ctrl-] to detach without stopping the harness.\nResume --abandon forgets an expired local harness submission without ending the remote session.\nWorkspace list shows recorded placements; sandbox checks live status. Archive deletes the suspended disk.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -34,18 +34,19 @@ fn main() -> Result<ExitCode> {
         [verb, flag, port] if verb == "install" && flag == "--port" => Action::Install(
             nomad::Ports::new(port.parse().context("invalid HTTP port")?)?,
         ),
-        [verb, opt, bundle, github, repo]
+        [verb, opt, bundle, github, repo, rest @ ..]
             if verb == "deploy" && opt == "--bundle" && github == "--github" =>
         {
-            Action::Deploy(Path::new(bundle), repo, None)
-        }
-        [verb, opt, bundle, github, repo, flag, path]
-            if verb == "deploy"
-                && opt == "--bundle"
-                && github == "--github"
-                && flag == "--worker" =>
-        {
-            Action::Deploy(Path::new(bundle), repo, Some(Path::new(path)))
+            let (rest, keys) = match rest {
+                [rest @ .., flag] if flag == "--provider-keys-stdin" => (rest, true),
+                _ => (rest, false),
+            };
+            let worker = match rest {
+                [] => None,
+                [flag, path] if flag == "--worker" => Some(Path::new(path)),
+                _ => bail!("{USAGE}"),
+            };
+            Action::Deploy(Path::new(bundle), repo, worker, keys)
         }
         [verb, opt, bundle] if verb == "worker" && opt == "--bundle" => {
             Action::Worker(Path::new(bundle))
@@ -102,9 +103,14 @@ fn main() -> Result<ExitCode> {
             install::prepare(&home, &root, ports)?;
             nomad::Appliance::open(root)?.start()
         }
-        Action::Deploy(bundle, repo, target) => {
+        Action::Deploy(bundle, repo, target, keys) => {
+            let keys = if keys {
+                inference::ProviderKey::receive()?
+            } else {
+                Vec::new()
+            };
             let worker = target.map(worker::Worker::load).transpose()?;
-            nomad::Appliance::open(root)?.deploy(bundle, repo, worker)
+            nomad::Appliance::open(root)?.deploy(bundle, repo, worker, &keys)
         }
         Action::Worker(bundle) => {
             nomad::Appliance::open(root)?.enroll(bundle, worker::Enrollment::receive()?)
@@ -124,7 +130,7 @@ fn main() -> Result<ExitCode> {
 
 enum Action<'a> {
     Install(nomad::Ports),
-    Deploy(&'a Path, &'a str, Option<&'a Path>),
+    Deploy(&'a Path, &'a str, Option<&'a Path>, bool),
     Worker(&'a Path),
     WorkerStreamlocalProbe,
     Upgrade(&'a str, &'a Path),
