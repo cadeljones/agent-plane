@@ -1,4 +1,4 @@
-use super::Grant;
+use super::{Grant, demand::Workspace};
 use crate::{lease, workspace};
 use anyhow::Result;
 use axum::{
@@ -9,13 +9,12 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{body::Incoming, client::conn::http1, server, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use sha2::{Sha256, Sha512};
+use sha2::Sha256;
 use std::{
     convert::Infallible,
     future::Future,
@@ -106,15 +105,13 @@ enum Target {
         secret: String,
     },
     Tools {
-        binding: Box<workspace::Binding>,
-        original: String,
+        workspace: Box<Workspace>,
         incoming: String,
-        handoff_key: String,
     },
 }
 
 impl Target {
-    fn destination(&self) -> Result<(PathBuf, String)> {
+    async fn destination(&self) -> Result<(PathBuf, String)> {
         match self {
             Self::Model {
                 socket,
@@ -134,20 +131,7 @@ impl Target {
                 let proof = format!("v1.{issued}.{nonce}.{:x}", mac.finalize().into_bytes());
                 Ok((socket.clone(), proof))
             }
-            Self::Tools {
-                binding,
-                original,
-                handoff_key,
-                ..
-            } => {
-                let (socket, successor) = binding.current()?;
-                let Some(id) = successor else {
-                    return Ok((socket, original.clone()));
-                };
-                let mut mac = Hmac::<Sha512>::new_from_slice(handoff_key.as_bytes())?;
-                mac.update(format!("ap-workspace-v1:{id}").as_bytes());
-                Ok((socket, URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())))
-            }
+            Self::Tools { workspace, .. } => workspace.destination().await,
         }
     }
 }
@@ -237,10 +221,17 @@ async fn forward<'a>(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let permit = route
-        .permits
-        .try_acquire()
-        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let permit = match route.target {
+        Target::Tools { .. } => route
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        Target::Model { .. } => route
+            .permits
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
+    };
     admitted
         .set(permit)
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
@@ -260,10 +251,14 @@ async fn forward<'a>(
         })?
         .to_bytes();
     route.check_suspend()?;
-    let (socket, token) = route
-        .target
-        .destination()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if matches!(route.target, Target::Tools { .. }) {
+        serde_json::from_slice::<workspace::Tool>(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
+    let (socket, token) = route.target.destination().await.map_err(|error| {
+        eprintln!("harness endpoint unavailable: {error}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+    route.check_suspend()?;
     send(&socket, &route.path, &token, body).await
 }
 
@@ -375,17 +370,13 @@ pub fn tools(
     vm: &mut Command,
     home: &Path,
     job: &Path,
-    binding: workspace::Binding,
-    original: String,
+    workspace: Workspace,
     incoming: String,
-    handoff_key: String,
 ) -> Result<Listener> {
     let route = Route {
         target: Target::Tools {
-            binding: Box::new(binding),
-            original,
+            workspace: Box::new(workspace),
             incoming,
-            handoff_key,
         },
         path: "/v1/tools".into(),
         permits: Semaphore::new(1),
