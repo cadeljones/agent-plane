@@ -101,6 +101,17 @@ class HarnessesTest < PlacementsTest
     assert_equal 1, SandboxLease.count
   end
 
+  test "rejects oversized or malformed placement replies without exposing them" do
+    token = hosted
+    [200, 500].each do |code|
+      @provider.replies << ->(_) { ["#{code} Test", "untrusted" * 3000] }
+      place(token)
+      assert_error 502, "provisioner_unconfirmed"
+      assert_equal "identity", @provider.requests.pop(true).headers["accept-encoding"]
+      assert_equal "reserved", HarnessLease.sole.status
+    end
+  end
+
   test "hosted scope limits are enforced before signing" do
     %w[BROKER_PROJECT BROKER_COMPARTMENT].each do |name|
       assert_raises(ArgumentError) { BrokerSettings.new(@env.merge(name => "x" * 257)) }

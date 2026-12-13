@@ -58,9 +58,10 @@ class ProvisionerClient
   private
 
   def perform(method, url, lease, limit, **options)
-    session = HTTPX.with(**@transport, debug_redact: true,
+    session = HTTPX.with(**@transport, debug_redact: true, http1_class: BoundedHttp1,
+      decompress_response_body: false,
       timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
-      headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Connection" => "close"})
+      headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
     reply = session.request(method, url, **options)
     raise Unconfirmed if reply.is_a?(HTTPX::ErrorResponse)
     if method == :get && reply.status == 404 && (reply.to_s.empty? || CompactJws.parse_json(reply.to_s) == {"error" => "unknown_sandbox"})
