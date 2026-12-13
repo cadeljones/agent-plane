@@ -38,7 +38,9 @@ class HarnessLease < ActiveRecord::Base
     tokens = {generation: generation, pane_token: token(settings, "pane"), model_token: token(settings, "model")}
     if sandbox_id
       tokens[:tool_token] = token(settings, "session-tools")
-      tokens[:workspace_token] = settings.workspace_token(session_id, sandbox_id)
+      sandbox = SandboxLease.authorized(settings).find_by!(session_id: session_id, sandbox_id: sandbox_id)
+      tokens[:workspace_token] = settings.workspace_token(session_id, sandbox_id, sandbox.bound_harness_id)
+      tokens[:handoff_key] = settings.handoff_key(session_id, harness_id)
     end
     cipher = OpenSSL::Cipher.new("aes-256-gcm").encrypt
     cipher.key = settings.host_key

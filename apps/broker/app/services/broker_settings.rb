@@ -69,7 +69,15 @@ class BrokerSettings
     raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
   end
 
-  def workspace_token(session_id, placement)
+  def handoff_key(session_id, harness_id)
+    Base64.urlsafe_encode64(lease_key.sign(nil, "ap-rebind-v1:#{session_id}:#{harness_id}"), padding: false)
+  end
+
+  def workspace_token(session_id, placement, bound_harness_id = nil)
+    if bound_harness_id
+      mac = OpenSSL::HMAC.digest("SHA512", handoff_key(session_id, bound_harness_id), "ap-workspace-v1:#{placement}")
+      return Base64.urlsafe_encode64(mac, padding: false)
+    end
     Base64.urlsafe_encode64(lease_key.sign(nil, "ap-tools-v1:#{session_id}:#{placement}"), padding: false)
   end
 

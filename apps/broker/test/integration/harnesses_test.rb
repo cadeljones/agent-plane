@@ -167,9 +167,40 @@ class HarnessesTest < PlacementsTest
     grant = CompactJws.verify(@provider.requests.pop(true).body.fetch("lease"), @runtime_key, type: "ap-harness+jwt")
     secrets = decrypt(grant)
     assert_equal BrokerSettings.current.workspace_token(@session_id, id), secrets.fetch("workspace_token")
-    assert_equal 4, secrets.except("generation").values.uniq.size
+    assert_equal 5, secrets.except("generation").values.uniq.size
     refute_includes response.body, secrets.fetch("tool_token")
     assert_equal 1, SandboxLease.count
+  end
+
+  test "a wake authorizes the live harness and a later harness receives only the new placement credential" do
+    @env.merge!("BROKER_MAX_MEMORY_MIB" => "4096", "BROKER_MAX_CPUS" => "4")
+    configure
+    submit(workspace_launch(@session_id))
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    provider_status("running")
+    place(hosted("sandbox_id" => id, "lease_seconds" => 60))
+    first = payload(@provider.requests.pop(true).body.fetch("lease"))
+    original = decrypt(first)
+    @provider.replies << ->(_) { reply(id, "suspended") }
+    lifecycle(id, "suspend", @session_id)
+    assert_response :ok
+    @provider.requests.pop(true)
+    submit(workspace_launch(@session_id, id))
+    assert_response :ok
+    wake = payload(@provider.requests.pop(true).body.fetch("lease"))
+    mac = OpenSSL::HMAC.digest("SHA512", original.fetch("handoff_key"), "ap-workspace-v1:#{wake.fetch('sub')}")
+    credential = Base64.urlsafe_encode64(mac, padding: false)
+    assert_equal Digest::SHA256.hexdigest(credential), wake.dig("workspace", "token_sha256")
+    refute_equal original.fetch("workspace_token"), credential
+    refute_includes JSON.generate(wake), credential
+    travel 61.seconds
+    provider_status("running")
+    place(hosted("sandbox_id" => wake.fetch("sub"), "resume_from" => first.fetch("sub")))
+    assert_response :ok
+    replacement = decrypt(payload(@provider.requests.pop(true).body.fetch("lease")))
+    assert_equal credential, replacement.fetch("workspace_token")
+    refute_equal original.fetch("handoff_key"), replacement.fetch("handoff_key")
   end
 
   test "rejects oversized or malformed placement replies without exposing them" do
