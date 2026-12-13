@@ -450,6 +450,146 @@ fn signed_claims(body: &str, key: &SigningKey, kind: &str) -> Value {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments[1]).unwrap()).unwrap()
 }
 
+fn configure_preview(lab: &Lab, origin: &str) {
+    let path = lab.home.path().join("client.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["preview_origin"] = json!(origin);
+    fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn preview_signs_only_operator_access_and_uses_the_configured_browser_origin() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    configure_preview(&lab, "http://localhost:18100");
+    let child = lab
+        .ap(&["preview", "start", SESSION, ID, "3000"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, body) = lab.request("POST /v1/previews");
+    let claims = signed_claims(&body, &key, "ap-preview-request+jwt");
+    assert_eq!(claims["session_id"], SESSION);
+    assert_eq!(claims["sub"], ID);
+    assert_eq!(claims["port"], 3000);
+    assert_eq!(claims["audience"], "operator");
+    assert_eq!(claims["lease_seconds"], 300);
+    assert_eq!(claims["repository"], REPO);
+    assert_eq!(
+        claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
+        60
+    );
+    let id = claims["jti"].as_str().unwrap();
+    let expiry = claims["exp"].as_u64().unwrap() + 100;
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"preview_id":id, "sandbox_id":ID, "status":"connected",
+        "audience":"operator", "expires_at":expiry, "port":3000}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        format!("http://{id}.localhost:18100/\n").as_bytes()
+    );
+    let child = lab
+        .ap(&["preview", "revoke", SESSION, id])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, body) = lab.request(&format!("POST /v1/previews/{id}/revoke"));
+    let revoke = signed_claims(&body, &key, "ap-preview-revoke+jwt");
+    assert_eq!(revoke["sub"], id);
+    assert_eq!(revoke["session_id"], SESSION);
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"preview_id":id,"status":"revoked"}),
+    );
+    assert!(lab.finish_without_another_request(child).status.success());
+}
+
+#[test]
+fn preview_login_is_local_and_bound_to_the_exact_preview_origin_and_challenge() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let nonce = "a".repeat(64);
+    let login = || lab.ap(&["preview", "login", ID, &nonce]).output().unwrap();
+    for site in [
+        "http://example.com",
+        "http://localhost:8000/path",
+        "https://user@example.com",
+        "https://example.com#other",
+        "http://127.0.0.1:80",
+        "https://*.example.com",
+    ] {
+        configure_preview(&lab, site);
+        let output = login();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    configure_preview(&lab, "https://preview.example.com");
+    let output = login();
+    assert!(output.status.success(), "{output:?}");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(String::from_utf8(output.stdout).unwrap().trim())
+        .unwrap();
+    let signature = Signature::from_slice(&bytes).unwrap();
+    let message = format!("ap-preview-view-v1\nhttps://{ID}.preview.example.com\n{nonce}");
+    key.verifying_key()
+        .verify_strict(message.as_bytes(), &signature)
+        .unwrap();
+    assert_eq!(
+        lab.dispatcher.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn preview_never_prints_an_unconfirmed_link_or_submits_again() {
+    let lab = Lab::new();
+    lab.signing_key();
+    configure_preview(&lab, "http://localhost:18100");
+    for lost in [true, false] {
+        let child = lab
+            .ap(&["preview", "start", SESSION, ID, "3000"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (request, body) = lab.request("POST /v1/previews");
+        let claims = signed_claims(
+            &body,
+            &SigningKey::from_bytes(&[42; 32]),
+            "ap-preview-request+jwt",
+        );
+        let id = claims["jti"].as_str().unwrap();
+        if lost {
+            drop(request);
+        } else {
+            respond(
+                request,
+                "200 OK",
+                "",
+                json!({"preview_id":id,"sandbox_id":ID, "status":"connected",
+                "audience":"operator","expires_at":claims["exp"],"port":3000,"url":"https://elsewhere.test"}),
+            );
+        }
+        let output = lab.finish_without_another_request(child);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains(&format!("ap preview revoke {SESSION} {id}"))
+        );
+    }
+}
+
 fn workspace_claims(body: &str, key: &SigningKey) -> Value {
     signed_claims(body, key, "JWT")
 }
