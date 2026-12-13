@@ -399,7 +399,6 @@ async fn run(
     let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":grant.sandbox_id.is_some(),"model_id":grant.model_id,"model_url":model_url});
     fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
     let mut vm = machine::command(job, &config.smolvm);
-    vm.kill_on_drop(false);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
     ensure!(seconds > 0, "lease too short");
     vm.args(["machine", "run", "--image"])

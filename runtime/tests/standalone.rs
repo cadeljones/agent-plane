@@ -932,6 +932,34 @@ fn cancel_requires_command_specific_authority_and_preserves_completed_output() {
 }
 
 #[test]
+fn cancel_before_boot_cleans_the_stopped_cli_and_its_helper() {
+    let (_dir, vm) = engine(
+        r#"
+sleep 15 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$$" "$!" >"$events/group"
+kill -STOP "$$"
+touch "$events/resumed"
+"#,
+    );
+    let server = one_slot(vm);
+    server.request(TOKEN, Some(&server.sign(&claims())), 200);
+    let pids = wait_for_pids(&server.events.join("group"), 2);
+    let started = Instant::now();
+    while !process_state(pids[0]).trim_start().starts_with('T') {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    lifecycle(&server, ID, "cancel", 200);
+    wait_for_file(&job(&server).join("result"));
+    for pid in pids {
+        assert_process_stopped(pid);
+    }
+    assert!(!server.events.join("resumed").exists());
+    assert_eq!(server.wait()["stderr"], "command canceled");
+    assert_clean(&job(&server));
+}
+
+#[test]
 fn cancel_retains_capacity_across_restart_until_an_unverifiable_vm_exits() {
     let (_dir, vm) = fake_machine();
     let mut server = one_slot(vm);
@@ -973,7 +1001,8 @@ fn lost_supervisor_does_not_release_a_live_vm_or_extend_its_deadline() {
     server.request(TOKEN, Some(&signed), 200);
     let pid = wait_for_invocations(&server, 1)[0];
     wait_for_pids(&server.events.join("boots"), 1);
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let supervisor = sandbox_supervisor(&server, ID);
+    assert_eq!(unsafe { libc::kill(supervisor as i32, libc::SIGKILL) }, 0);
     server.restart();
     assert_eq!(
         server.request(TOKEN, Some(&signed), 200)["status"],
@@ -1276,7 +1305,7 @@ fn workspace_disk(server: &Server) -> PathBuf {
     server.dir.path().join("spaces").join(ID).join("vm")
 }
 
-fn workspace_supervisor(server: &Server, id: &str) -> u32 {
+fn sandbox_supervisor(server: &Server, id: &str) -> u32 {
     child_pid(server.process.id(), |cmd| {
         cmd.get(1..) == Some(&[".", "supervise", id])
     })
@@ -1362,7 +1391,7 @@ fn pending_wake_blocks_stale_archive_and_another_wake_until_its_vm_stops() {
     let cli = wait_for_pids(&server.events.join("resume-cli"), 1)[0];
     let vmm = workspace_vmm(&server);
     lifecycle(&server, ID, "archive", 409);
-    let supervisor = workspace_supervisor(&server, WAKE) as i32;
+    let supervisor = sandbox_supervisor(&server, WAKE) as i32;
     assert_eq!(unsafe { libc::kill(supervisor, libc::SIGKILL) }, 0);
     let start = Instant::now();
     while !process_state(supervisor).trim().is_empty() {
@@ -1405,7 +1434,7 @@ fn expired_ready_workspace_has_one_terminal_result_and_can_be_recovered() {
     let signed = server.sign(&workspace_lease(ID, None, 6));
     server.request(TOKEN, Some(&signed), 200);
     wait_status(&server, ID, "running");
-    let supervisor = workspace_supervisor(&server, ID);
+    let supervisor = sandbox_supervisor(&server, ID);
     let stopped = Stopped::new(supervisor);
     let terminal = workspace_result(&server, ID);
     assert_eq!(
@@ -1592,7 +1621,7 @@ fn lost_workspace_supervisor_reaps_create_group_and_failed_disk_on_restart() {
     let stopped = Stopped::new(pids[0] as u32);
     assert!(job(&server).join("cli").is_file());
     assert_eq!(
-        unsafe { libc::kill(workspace_supervisor(&server, ID) as i32, libc::SIGKILL) },
+        unsafe { libc::kill(sandbox_supervisor(&server, ID) as i32, libc::SIGKILL) },
         0
     );
     server.restart();
@@ -1630,7 +1659,7 @@ fn lost_workspace_cli_guard_leaves_capacity_and_disk_reserved_when_cleanup_is_un
     assert_eq!(unsafe { libc::kill(pids[0], libc::SIGKILL) }, 0);
     wait_for_process_stop(pids[0]);
     assert_eq!(
-        unsafe { libc::kill(workspace_supervisor(&server, ID) as i32, libc::SIGKILL) },
+        unsafe { libc::kill(sandbox_supervisor(&server, ID) as i32, libc::SIGKILL) },
         0
     );
     server.restart();
@@ -1697,7 +1726,7 @@ fn workspace_cli_deadline_kills_its_group_without_runtime_or_supervisor() {
     let pids = wait_for_pids(&server.events.join("create-group"), 2);
     let stopped = (
         Stopped::new(pids[0] as u32),
-        Stopped::new(workspace_supervisor(&server, ID)),
+        Stopped::new(sandbox_supervisor(&server, ID)),
         Stopped::new(server.process.id()),
     );
     let expires = UNIX_EPOCH + Duration::from_secs(data["exp"].as_u64().unwrap());
@@ -1848,7 +1877,7 @@ fn real_workspace_recovers_unpushed_edits_after_expiry_and_supervisor_loss() {
         200,
     );
     assert_eq!(edit["exit_code"], 0, "{edit}");
-    let stopped = Stopped::new(workspace_supervisor(&server, ID));
+    let stopped = Stopped::new(sandbox_supervisor(&server, ID));
     let expired = workspace_result(&server, ID);
     assert_eq!(expired["status"], "exited");
     assert_eq!(expired["stderr"], "compute lease expired");
@@ -1886,7 +1915,7 @@ fn real_workspace_recovers_unpushed_edits_after_expiry_and_supervisor_loss() {
     );
     assert_eq!(write["exit_code"], 0, "{write}");
     assert_eq!(
-        unsafe { libc::kill(workspace_supervisor(&server, WAKE) as i32, libc::SIGKILL) },
+        unsafe { libc::kill(sandbox_supervisor(&server, WAKE) as i32, libc::SIGKILL) },
         0
     );
     let start = Instant::now();
@@ -2042,7 +2071,8 @@ fn real_vmm_obeys_lease_deadline_with_both_supervisor_and_cli_stopped() {
     let supervisor = child_pid(server.process.id(), |cmd| {
         cmd.get(1..) == Some(&[".", "supervise", ID])
     });
-    let cli = child_pid(supervisor, |cmd| cmd.get(1..3) == Some(&["machine", "run"]));
+    let guard = child_pid(supervisor, |cmd| cmd.get(1..3) == Some(&["machine", "run"]));
+    let cli = child_pid(guard, |cmd| cmd.get(1..3) == Some(&["machine", "run"]));
     let stopped_supervisor = Stopped::new(supervisor);
     let stopped_cli = Stopped::new(cli);
     server.request(TOKEN, Some(&next), 503);
@@ -2080,7 +2110,7 @@ fn real_command_cancel_stops_the_vm_with_a_stalled_supervisor() {
     server.request(TOKEN, Some(&signed), 200);
     wait_for_vmm(&server);
     let disk = storage_disk(&server);
-    let stopped = Stopped::new(workspace_supervisor(&server, ID));
+    let stopped = Stopped::new(sandbox_supervisor(&server, ID));
     let start = Instant::now();
     let receipt = lifecycle(&server, ID, "cancel", 200);
     assert_eq!(receipt, json!({"sandbox_id":ID,"status":"running"}));

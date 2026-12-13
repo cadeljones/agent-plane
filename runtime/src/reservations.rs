@@ -229,21 +229,17 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     if same_boot && !workspace && !harness && engine::vm_live(job)? {
         if pending.try_exists()? {
             engine::stop_ephemeral_vmm(job)?;
-            engine::stop_ephemeral_cli(job)?;
         }
         return Ok(false);
     }
     if !pending.try_exists()? {
         stage_completion(job, claim, result)?;
     }
-    if same_boot && !harness {
-        if workspace {
-            if !engine::workspace_cli_clean(job)? || engine::vm_live(job)? {
-                return Ok(false);
-            }
-        } else if !engine::stop_ephemeral_cli(job)? {
-            return Ok(false);
-        }
+    if same_boot
+        && !harness
+        && (!engine::guarded_cli_clean(job)? || (workspace && engine::vm_live(job)?))
+    {
+        return Ok(false);
     }
     if workspace && !workspace::cleanup(job)? {
         return Ok(false);

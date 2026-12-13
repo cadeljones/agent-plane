@@ -25,8 +25,8 @@ const SMOLVM_VERSION: &[u8] = b"smolvm 1.41.0\n";
 pub const ENTRY: &str = "engine-entry";
 pub const IMAGE_CACHE: &str = "public-images";
 const CLI: &str = "cli";
-const WORKSPACE_CLI_GUARD: &str = "cli-guard";
-const WORKSPACE_CLI_WORKER: &str = "workspace-cli-worker";
+const CLI_GUARD: &str = "cli-guard";
+const CLI_WORKER: &str = "cli-worker";
 pub const PREVIEW_CLI: &str = "preview-cli";
 pub const PREVIEW_CANCEL_FD: i32 = 3;
 pub const PREVIEW_SLOTS: usize = 16;
@@ -40,9 +40,9 @@ struct CliRoles {
 }
 
 impl CliRoles {
-    fn workspace() -> Self {
+    fn primary() -> Self {
         Self {
-            guard: WORKSPACE_CLI_GUARD.into(),
+            guard: CLI_GUARD.into(),
             worker: CLI.into(),
             preview_slot: None,
         }
@@ -279,7 +279,9 @@ impl ProcessIdentity {
     fn publish(job: &Path, role: &str) -> Result<()> {
         let current = Self::get(std::process::id().try_into()?)?
             .context("missing engine process identity")?;
-        let current = if !job.join("workspace").try_exists()? {
+        let current = if job.join("harness").try_exists()?
+            || (role == VMM && !job.join("workspace").try_exists()?)
+        {
             Self {
                 unique_id: unique_process_id(current.pid)?,
                 ..current
@@ -477,13 +479,13 @@ pub fn stop_ephemeral_cli(job: &Path) -> Result<bool> {
     stop_ephemeral_process(job, CLI)
 }
 
-pub fn workspace_cli_clean(job: &Path) -> Result<bool> {
+pub fn guarded_cli_clean(job: &Path) -> Result<bool> {
     for slot in 0..PREVIEW_SLOTS {
         if !CliRoles::preview(slot).clean(job)? {
             return Ok(false);
         }
     }
-    CliRoles::workspace().clean(job)
+    CliRoles::primary().clean(job)
 }
 
 fn kill_group(group: i32) -> Result<()> {
@@ -646,18 +648,18 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
         .and_then(|mode| mode.strip_prefix(PREVIEW_WORKER_PREFIX))
         .and_then(|slot| slot.parse::<usize>().ok())
         .filter(|&slot| slot < PREVIEW_SLOTS);
-    let worker = mode == Some(WORKSPACE_CLI_WORKER) || slot.is_some();
+    let worker = mode == Some(CLI_WORKER) || slot.is_some();
     if preview || worker {
         args.next();
     }
-    let mut roles = slot.map_or_else(CliRoles::workspace, CliRoles::preview);
+    let mut roles = slot.map_or_else(CliRoles::primary, CliRoles::preview);
     let args: Vec<_> = args.collect();
     let boot = args.len() == 3 && args[0] == "_boot-vm-owned";
     let op = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     let machine = args.first().is_some_and(|arg| arg == "machine");
     let workspace_cli = machine && matches!(op, "create" | "start" | "exec" | "stop");
     ensure!(
-        workspace_cli || (!preview && !worker && (boot || (machine && op == "run"))),
+        workspace_cli || (!worker && boot) || (machine && op == "run"),
         "invalid engine operation"
     );
     ensure!(
@@ -679,6 +681,7 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     let engine = PathBuf::from(env::var_os("AP_RUNTIME_SMOLVM").context("missing smolvm path")?);
     ensure!(engine.is_absolute(), "invalid smolvm path");
     let is_workspace = job.join("workspace").try_exists()?;
+    let harness = job.join("harness").try_exists()?;
     let gate = File::open(job.join("gate"))?;
     if preview {
         if unsafe { libc::fcntl(PREVIEW_CANCEL_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -694,16 +697,14 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
-    } else if is_workspace {
+    } else if is_workspace || worker {
         gate.lock()?;
     } else {
         gate.try_lock()?;
     }
     ensure!(!ending(job)?, "sandbox already terminated");
     ensure!(
-        !job.join("harness").try_exists()?
-            || !job.join("suspend").try_exists()?
-            || job.join("ready").try_exists()?,
+        !harness || !job.join("suspend").try_exists()? || job.join("ready").try_exists()?,
         "harness boot canceled"
     );
     claim.engine.open(&State::path(job))?;
@@ -733,45 +734,46 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
                     "workspace unavailable for preview"
                 );
             }
-            if worker {
-                let guard = ProcessIdentity::live(job, &roles.guard)?
-                    .context("missing workspace CLI guard")?;
-                ensure!(
-                    guard.pid == unsafe { libc::getppid() },
-                    "unexpected workspace CLI parent"
-                );
-                ensure!(
-                    unsafe { libc::getpgrp() } == i32::try_from(std::process::id())?,
-                    "workspace CLI needs its own process group"
-                );
-            } else {
-                let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
-                let limit = if preview {
-                    ensure!(!preview_cancelled()?, "preview canceled");
-                    roles = CliRoles::free_preview(job)?;
-                    deadline
-                } else {
-                    match op {
-                        "exec" => SystemTime::now() + Duration::from_secs(120),
-                        "stop" => SystemTime::now() + Duration::from_secs(15),
-                        _ => deadline,
-                    }
-                };
-                return run_workspace_cli(job, gate, entry, &roles, &args, deadline.min(limit));
-            }
-        } else if unsafe { libc::getpgrp() } != i32::try_from(std::process::id())?
+        }
+    }
+    if boot && !harness {
+        if unsafe { libc::getpgrp() } != i32::try_from(std::process::id())?
             && unsafe { libc::setpgid(0, 0) } != 0
         {
-            return Err(io::Error::last_os_error())
-                .context("isolating workspace VMM process group");
+            return Err(io::Error::last_os_error()).context("isolating VMM process group");
         }
+    } else if worker {
+        ensure!(!harness, "unexpected harness CLI worker");
+        let guard = ProcessIdentity::live(job, &roles.guard)?.context("missing CLI guard")?;
+        ensure!(
+            guard.pid == unsafe { libc::getppid() },
+            "unexpected CLI parent"
+        );
+        ensure!(
+            unsafe { libc::getpgrp() } == i32::try_from(std::process::id())?,
+            "CLI needs its own process group"
+        );
+    } else if !harness {
+        let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
+        let limit = if preview {
+            ensure!(!preview_cancelled()?, "preview canceled");
+            roles = CliRoles::free_preview(job)?;
+            deadline
+        } else {
+            match op {
+                "exec" => SystemTime::now() + Duration::from_secs(120),
+                "stop" => SystemTime::now() + Duration::from_secs(15),
+                _ => deadline,
+            }
+        };
+        return run_guarded_cli(job, gate, entry, &roles, &args, deadline.min(limit));
     }
     arm_timer(claim.exp)?;
     ProcessIdentity::publish(job, if boot { VMM } else { &roles.worker })?;
     Err(Command::new(engine).args(args).exec().into())
 }
 
-fn run_workspace_cli(
+fn run_guarded_cli(
     job: &Path,
     gate: File,
     entry: &Path,
@@ -779,17 +781,11 @@ fn run_workspace_cli(
     args: &[OsString],
     deadline: SystemTime,
 ) -> Result<()> {
-    ensure!(
-        SystemTime::now() < deadline,
-        "workspace CLI deadline expired"
-    );
-    ensure!(
-        roles.clean(job)?,
-        "previous workspace CLI cleanup is unconfirmed"
-    );
+    ensure!(SystemTime::now() < deadline, "CLI deadline expired");
+    ensure!(roles.clean(job)?, "previous CLI cleanup is unconfirmed");
     ProcessIdentity::publish(job, &roles.guard)?;
     let worker = roles.preview_slot.map_or_else(
-        || WORKSPACE_CLI_WORKER.to_owned(),
+        || CLI_WORKER.to_owned(),
         |slot| format!("{PREVIEW_WORKER_PREFIX}{slot}"),
     );
     let child = Command::new(entry)
@@ -819,7 +815,7 @@ fn run_workspace_cli(
     let gate = File::open(job.join("gate"))?;
     gate.lock()?;
     roles.clear(job)?;
-    ensure!(completed?, "workspace CLI interrupted");
+    ensure!(completed?, "CLI interrupted");
     std::process::exit(exit.code().unwrap_or(125));
 }
 
@@ -872,7 +868,7 @@ fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime, preview: bool) -> Re
         } else {
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error).context("waiting for workspace CLI");
+                return Err(error).context("waiting for CLI");
             }
         }
         sleep(left.min(Duration::from_millis(10)));

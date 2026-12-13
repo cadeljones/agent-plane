@@ -78,8 +78,7 @@ pub fn command(job: &Path, smolvm: &Path) -> Command {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
+        .process_group(0);
     command
 }
 
@@ -125,10 +124,7 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
     let finish = async { tokio::join!(child.wait(), send, drain(output), drain(errors)) };
     tokio::select! {
         biased;
-        _ = expiry(deadline) => {
-            child.kill().await?;
-            Ok(Output::failure("compute lease expired"))
-        }
+        _ = expiry(deadline) => Ok(Output::failure("compute lease expired")),
         (status, sent, stdout, stderr) = finish => {
             let status = status?;
             if SystemTime::now() >= deadline {
