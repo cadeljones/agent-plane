@@ -24,6 +24,8 @@ class HarnessLease < ActiveRecord::Base
       HarnessLease.where(id: id, status: TRANSITIONS.fetch(observed))
         .update_all(status: observed, signed_lease: nil, updated_at: Time.now)
       reload
+      raise ProvisionerClient::Unconfirmed if status == "running" && observed != "running"
+      self
     end
   end
 

@@ -31,7 +31,7 @@ class BrokerSettings
     @broker_id = required(env, "BROKER_ID")
     @project = required(env, "BROKER_PROJECT")
     @compartment = required(env, "BROKER_COMPARTMENT")
-    if !@models.empty? && [@project, @compartment].any? { |value| value.bytesize > 256 || !value.valid_encoding? }
+    if !@models.empty? && [@project, @compartment].any? { |value| value.bytesize > 256 || !value.valid_encoding? || value.blank? }
       raise ArgumentError, "Invalid hosted placement scope"
     end
     @policy_revision = required(env, "BROKER_POLICY_REVISION")
