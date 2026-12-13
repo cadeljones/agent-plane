@@ -142,9 +142,13 @@ impl Appliance {
     }
 
     pub fn start(&self) -> Result<()> {
+        let services = Services::load(&self.root)?;
+        if let Some(services) = &services {
+            services.check_compute_isolation()?;
+        }
         let (process, node) = self.start_node()?;
         self.print_running(process.pid, &node);
-        if let Some(services) = Services::load(&self.root)? {
+        if let Some(services) = services {
             services.start(self, node.id)?;
         }
         Ok(())

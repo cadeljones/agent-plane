@@ -232,6 +232,10 @@ impl Services {
             keys.is_empty() || inference.is_some(),
             "provider keys require inference.json"
         );
+        ensure!(
+            keys.is_empty() || worker.is_some(),
+            "provider keys require --worker on a separate compute host"
+        );
         let placement = worker.map_or(Placement::Local, Placement::Remote);
         if let Some(inference) = &inference {
             inference.validate_models(hosted.as_ref().map(|hosted| &hosted.models))?;
@@ -493,6 +497,21 @@ impl Services {
                 _ => thread::sleep(Duration::from_millis(250)),
             }
         }
+    }
+
+    pub fn check_compute_isolation(&self) -> Result<()> {
+        if matches!(self.placement, Placement::Local) {
+            for name in ["pi", "claude"] {
+                ensure!(
+                    !self
+                        .dir
+                        .join(format!("broker/config/{name}.key.json"))
+                        .try_exists()?,
+                    "refusing to start local compute alongside a provider key"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn start(&self, appliance: &Appliance, node: Uuid) -> Result<()> {

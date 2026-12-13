@@ -312,10 +312,15 @@ fn deployment_binds_private_provider_keys_without_exporting_them_to_workers_or_j
         json!([{"url":PI_URL,"model":"different","api_key":secret}]),
     ] {
         let keys = ProviderKey::read(invalid.to_string().as_bytes()).unwrap();
-        assert!(Services::install(&root, &bundle, REPO, None, &keys).is_err());
+        assert!(Services::install(&root, &bundle, REPO, Some(worker_target()), &keys).is_err());
         assert!(!root.join("services").exists());
     }
     let keys = ProviderKey::read(json!([key]).to_string().as_bytes()).unwrap();
+    let error = Services::install(&root, &bundle, REPO, None, &keys)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("--worker"));
+    assert!(!root.join("services").exists());
     let services = Services::install(&root, &bundle, REPO, Some(worker_target()), &keys).unwrap();
     let dir = &services.dir;
     let path = dir.join("broker/config/pi.key.json");
