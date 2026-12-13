@@ -653,11 +653,30 @@ func TestRegistryReconnectRequiresFreshPulse(t *testing.T) {
 		}
 		return f.signedPulse(t, lease, 15*time.Second), nil
 	})
+	var previousOpen func(context.Context) (net.Conn, error)
 	for range 2 {
 		raw := f.startRuntime(t, http.HandlerFunc(echo))
 		stream := dialRoute(t, f.registry)
+		routeCtx, open := f.registry.Lookup(testID)
+		if routeCtx == nil || open == nil || routeCtx.Err() != nil {
+			t.Fatal("active route not available for browser lookup")
+		}
+		if previousOpen != nil {
+			if conn, err := previousOpen(t.Context()); !errors.Is(err, ErrRouteUnavailable) {
+				if conn != nil {
+					conn.Close()
+				}
+				t.Fatalf("old browser lookup admitted a stream to the replacement connection: %v", err)
+			}
+		}
+		previousOpen = open
 		raw.Close()
 		requireRouteClosed(t, f.registry, stream, time.Second)
+		select {
+		case <-routeCtx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("browser route context remained active after disconnect")
+		}
 		deadline := time.Now().Add(time.Second)
 		for {
 			f.registry.mu.Lock()

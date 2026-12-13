@@ -126,6 +126,25 @@ func NewRegistry(cfg Config) (*Registry, error) {
 	}, nil
 }
 
+func (r *Registry) Active(id string) bool {
+	ctx, _ := r.Lookup(id)
+	return ctx != nil
+}
+
+func (r *Registry) Lookup(id string) (context.Context, func(context.Context) (net.Conn, error)) {
+	r.mu.Lock()
+	rt := r.routes[id]
+	r.mu.Unlock()
+	if rt != nil && rt.availability() == nil {
+		select {
+		case <-rt.ready:
+			return rt.ctx, rt.open
+		default:
+		}
+	}
+	return nil, nil
+}
+
 func (r *Registry) Serve(listener net.Listener) error {
 	if listener.Addr().Network() != "unix" {
 		return errors.New("preview tunnel requires a Unix stream listener")

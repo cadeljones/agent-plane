@@ -18,10 +18,19 @@ func (r *Registry) Dial(ctx context.Context, previewID string) (net.Conn, error)
 	r.mu.Lock()
 	rt := r.routes[previewID]
 	r.mu.Unlock()
-	if rt == nil || rt.availability() != nil {
+	if rt == nil {
 		return nil, ErrRouteUnavailable
 	}
+	return rt.open(ctx)
+}
 
+func (rt *route) open(ctx context.Context) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := rt.availability(); err != nil {
+		return nil, err
+	}
 	select {
 	case rt.streams <- struct{}{}:
 	default:
