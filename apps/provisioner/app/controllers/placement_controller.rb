@@ -12,11 +12,19 @@ class PlacementController < ActionController::API
 
   def create_placement(verifier, operations, placement_key)
     claims = verifier.verify(@compact, configuration)
+    nomad_route = request.path_parameters[:surface] == "nomad"
+    return render_error(:unsupported_surface, 404) unless nomad_route == configuration.nomad?
+
     operation_id, placement_id, runtime_id = claims.values_at("jti", "sub", "aud")
     digest = Digest::SHA256.hexdigest(@compact)
     operation = reserve(operations, {operation_id: operation_id, placement_key => placement_id, runtime_id: runtime_id}, digest)
     return render_error(:operation_conflict, 409) unless operation&.lease_digest == digest
     if operation.response_status
+      if configuration.nomad?
+        return forward_result(runtime.replay_nomad_create(operation.response_status, operation.response_body, placement_id, id_key: placement_key))
+      end
+      return render_error(:operation_conflict, 409) if operation.response_status == 202
+
       return forward(operation.response_status, operation.response_body, operation.response_content_type)
     end
     return render_error(:operation_pending, 503) unless operation.claim_dispatch

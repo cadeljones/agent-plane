@@ -4,6 +4,10 @@ class ProvisionerConfiguration
   attr_reader :broker_authorization, :runtime_authorization, :runtime_id, :runtime_socket, :lease_public_key
 
   def initialize(env)
+    @surface = env.fetch("PROVISIONER_SURFACE", "direct")
+    raise ArgumentError, "Invalid PROVISIONER_SURFACE" unless %w[direct nomad].include?(@surface)
+
+    @surface = @surface.dup.freeze
     @broker_authorization = bearer(env, "PROVISIONER_BROKER_TOKEN")
     @runtime_authorization = bearer(env, "PROVISIONER_RUNTIME_TOKEN")
     @runtime_id = env.fetch("PROVISIONER_RUNTIME_ID").dup.freeze
@@ -18,6 +22,10 @@ class ProvisionerConfiguration
     raise ArgumentError, "Expected an Ed25519 public key" unless @lease_public_key.oid == "ED25519"
 
     freeze
+  end
+
+  def nomad?
+    @surface == "nomad"
   end
 
   private

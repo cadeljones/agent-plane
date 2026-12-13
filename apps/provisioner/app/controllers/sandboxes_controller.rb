@@ -22,7 +22,8 @@ class SandboxesController < PlacementController
 
     sandbox_id = request.path_parameters.fetch(:id)
     claims = SandboxLease.verify_cancel(@compact, configuration, sandbox_id)
-    load_placement(SandboxOperation.where(response_status: 200), :sandbox_id, :unknown_sandbox)
+    confirmed = configuration.nomad? ? [200, 202] : 200
+    load_placement(SandboxOperation.where(response_status: confirmed), :sandbox_id, :unknown_sandbox)
     return if performed?
 
     SignedLease.check_window!(claims)

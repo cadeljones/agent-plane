@@ -6,18 +6,23 @@ class RuntimeClient
   Response = Data.define(:status, :body, :content_type)
   PATH = "http://localhost/v1/sandboxes"
   HARNESSES_PATH = "http://localhost/v1/harnesses"
+  NOMAD_SANDBOXES_PATH = "http://localhost/v1/nomad/sandboxes"
+  NOMAD_HARNESSES_PATH = "http://localhost/v1/nomad/harnesses"
   PREVIEWS_PATH = "http://localhost/v1/previews"
   BOUNDED_TRANSPORT = {
     debug: Logger.new(nil), body_threshold_size: Float::INFINITY, max_response_body_size: 4096,
     http1_class: BoundedResponseHttp1, decompress_response_body: false
   }.freeze
+  SANDBOX_OUTPUT_TRANSPORT = BOUNDED_TRANSPORT.merge(max_response_body_size: 4 * 1024 * 1024).freeze
+  SANDBOX_STATUSES = %w[starting running suspended archived exited].freeze
 
   def initialize(configuration)
     @configuration = configuration
   end
 
   def create(lease, sandbox_id:)
-    request(:post, PATH, sandbox_id, json: {lease: lease})
+    path = @configuration.nomad? ? NOMAD_SANDBOXES_PATH : PATH
+    request(:post, path, sandbox_id, pending: :queued, json: {lease: lease})
   end
 
   def lifecycle(action, lease, sandbox_id:)
@@ -29,29 +34,52 @@ class RuntimeClient
   end
 
   def show(sandbox_id)
-    request(:get, "#{PATH}/#{sandbox_id}", sandbox_id)
+    request(:get, "#{PATH}/#{sandbox_id}", sandbox_id, pending: :queued)
   end
 
   def create_harness(lease, harness_id:)
-    request(:post, HARNESSES_PATH, harness_id, kind: :harness, json: {lease: lease})
+    path = @configuration.nomad? ? NOMAD_HARNESSES_PATH : HARNESSES_PATH
+    request(:post, path, harness_id, kind: :harness, pending: :queued, json: {lease: lease})
   end
 
   def show_harness(harness_id)
-    request(:get, "#{HARNESSES_PATH}/#{harness_id}", harness_id, kind: :harness)
+    request(:get, "#{HARNESSES_PATH}/#{harness_id}", harness_id, kind: :harness, pending: :queued)
   end
 
   def suspend_harness(lease, harness_id:)
-    request(:post, "#{HARNESSES_PATH}/#{harness_id}/suspend", harness_id, kind: :harness, json: {lease: lease})
+    request(:post, "#{HARNESSES_PATH}/#{harness_id}/suspend", harness_id, kind: :harness, pending: :suspend, json: {lease: lease})
   end
 
   def connect_preview(body, preview_id:)
     request(:post, PREVIEWS_PATH, preview_id, kind: :preview, body: body)
   end
 
+  def replay_nomad_create(status, body, resource_id, id_key:)
+    case status
+    when 200
+      return harness_success(body, resource_id) if id_key == :harness_id
+
+      nomad_sandbox_success(body, resource_id, details: false, show: false)
+    when 202
+      queued_response(resource_id, id_key)
+    when 400..499
+      rejection(status)
+    else
+      failure(:invalid_runtime_response)
+    end
+  end
+
   private
 
-  def request(method, url, resource_id, kind: :sandbox, **options)
-    bounded = kind != :sandbox
+  def request(method, url, resource_id, kind: :sandbox, pending: nil, **options)
+    sandbox_show = kind == :sandbox && method == :get
+    sandbox_details = kind == :sandbox && (sandbox_show || pending.nil?)
+    bounded = kind != :sandbox || @configuration.nomad?
+    transport = if bounded
+      sandbox_details ? SANDBOX_OUTPUT_TRANSPORT : BOUNDED_TRANSPORT
+    else
+      {}
+    end
     headers = {"Authorization" => @configuration.runtime_authorization, "Accept" => "application/json", "Connection" => "close"}
     headers["Accept-Encoding"] = "identity" if bounded
     headers["Content-Type"] = "application/json" if kind == :preview
@@ -59,7 +87,7 @@ class RuntimeClient
       transport: "unix", addresses: [@configuration.runtime_socket],
       debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 30},
       headers: headers,
-      **(bounded ? BOUNDED_TRANSPORT : {})
+      **transport
     )
     upstream = session.request(method, url, **options)
     return failure(:runtime_unavailable) if upstream.is_a?(HTTPX::ErrorResponse)
@@ -69,11 +97,19 @@ class RuntimeClient
       return harness_success(body, resource_id) if kind == :harness
       return preview_success(body, resource_id) if kind == :preview
       return cancel_success(body, resource_id) if kind == :cancel
-      return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, resource_id, output: method == :get)
+      return nomad_sandbox_success(body, resource_id, details: sandbox_details, show: sandbox_show) if @configuration.nomad?
+      return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, resource_id, output: sandbox_show)
 
       Response.new(200, body, "application/json")
+    elsif upstream.status == 202 && @configuration.nomad? && pending && upstream.to_s.empty?
+      if pending == :suspend
+        Response.new(503, JSON.generate(error: :operation_pending), "application/json")
+      else
+        id_key = (kind == :harness) ? :harness_id : :sandbox_id
+        queued_response(resource_id, id_key)
+      end
     elsif (400..599).cover?(upstream.status)
-      return Response.new(upstream.status, JSON.generate(error: :runtime_rejected), "application/json") if bounded
+      return rejection(upstream.status) if bounded
 
       content_type = upstream.headers["content-type"].to_s.split(";", 2).first
       Response.new(upstream.status, upstream.to_s, (content_type == "application/json") ? content_type : "text/plain")
@@ -83,6 +119,14 @@ class RuntimeClient
   ensure
     upstream&.close
     session&.close
+  end
+
+  def queued_response(resource_id, id_key)
+    Response.new(202, JSON.generate(id_key => resource_id, status: "queued"), "application/json")
+  end
+
+  def rejection(status)
+    Response.new(status, JSON.generate(error: :runtime_rejected), "application/json")
   end
 
   def failure(error)
@@ -132,13 +176,41 @@ class RuntimeClient
     [Encoding::BINARY, Encoding::UTF_8, Encoding::US_ASCII].include?(body.encoding) && body.ascii_only?
   end
 
+  def nomad_sandbox_success(body, sandbox_id, details:, show:)
+    result = JSON.parse(body, allow_comments: false, allow_duplicate_key: false)
+    return failure(:invalid_runtime_response) unless sandbox_status?(result, sandbox_id)
+
+    keys = %w[sandbox_id status]
+    if result.key?("workspace_ready")
+      return failure(:invalid_runtime_response) unless result["status"] == "exited" && [true, false].include?(result["workspace_ready"])
+
+      keys << "workspace_ready"
+    end
+    output_keys = %w[exit_code stdout stderr]
+    if (show && result["status"] == "exited") || (details && output_keys.any? { |key| result.key?(key) })
+      return failure(:invalid_runtime_response) unless sandbox_output?(result)
+
+      keys.concat(output_keys)
+    end
+    return failure(:invalid_runtime_response) unless (result.keys - keys).empty?
+
+    Response.new(200, JSON.generate(result), "application/json")
+  rescue JSON::ParserError
+    failure(:invalid_runtime_response)
+  end
+
   def valid_sandbox_success?(body, sandbox_id, output:)
     result = JSON.parse(body, allow_duplicate_key: false)
-    return false unless result.is_a?(Hash) && result["sandbox_id"] == sandbox_id && %w[starting running suspended archived exited].include?(result["status"])
-    return true unless output && result["status"] == "exited"
-
-    result["exit_code"].is_a?(Integer) && result["stdout"].is_a?(String) && result["stderr"].is_a?(String)
+    sandbox_status?(result, sandbox_id) && (!output || result["status"] != "exited" || sandbox_output?(result))
   rescue JSON::ParserError
     false
+  end
+
+  def sandbox_status?(result, sandbox_id)
+    result.is_a?(Hash) && result["sandbox_id"] == sandbox_id && SANDBOX_STATUSES.include?(result["status"])
+  end
+
+  def sandbox_output?(result)
+    result["exit_code"].is_a?(Integer) && result["stdout"].is_a?(String) && result["stderr"].is_a?(String)
   end
 end
