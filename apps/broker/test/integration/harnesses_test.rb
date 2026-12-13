@@ -1,3 +1,4 @@
+require "rake"
 require_relative "../support/placements_test"
 
 class HarnessesTest < PlacementsTest
@@ -115,8 +116,55 @@ class HarnessesTest < PlacementsTest
   test "hosted scope limits are enforced before signing" do
     %w[BROKER_PROJECT BROKER_COMPARTMENT].each do |name|
       assert_raises(ArgumentError) { BrokerSettings.new(@env.merge(name => "x" * 257)) }
+      assert_raises(ArgumentError) { BrokerSettings.new(@env.merge(name => "\u00a0")) }
       assert BrokerSettings.new(@env.merge(name => "x" * 256))
     end
+  end
+
+  test "contradictory starting evidence cannot refresh a running pane token" do
+    provider_status("running")
+    place(hosted)
+    assert_response :ok
+    lease = HarnessLease.sole
+    provider_status("starting")
+    get "/v1/harnesses/#{lease.harness_id}", headers: headers
+    assert_error 502, "provisioner_unconfirmed"
+    assert_equal "running", lease.reload.status
+    provider_status("running")
+    get "/v1/harnesses/#{lease.harness_id}", headers: headers
+    assert_response :ok
+    assert response.parsed_body.key?("pane_token")
+  end
+
+  test "TLS placement requests offer only the bounded HTTP protocol" do
+    server = TCPServer.new("127.0.0.1", 0)
+    @env["BROKER_PROVISIONER_URL"] = "https://127.0.0.1:#{server.local_address.ip_port}"
+    configure
+    tls = OpenSSL::SSL::SSLContext.new
+    tls.key = key = OpenSSL::PKey::RSA.generate(2048)
+    cert = OpenSSL::X509::Certificate.new
+    cert.version = 2
+    cert.serial = 1
+    cert.subject = cert.issuer = OpenSSL::X509::Name.parse("/CN=localhost")
+    cert.public_key = key.public_key
+    cert.not_before = Time.now - 60
+    cert.not_after = Time.now + 60
+    cert.sign(key, OpenSSL::Digest.new("SHA256"))
+    tls.cert = cert
+    offered = Queue.new
+    tls.alpn_select_cb = ->(protocols) { offered << protocols; "http/1.1" }
+    peer = Thread.new do
+      OpenSSL::SSL::SSLServer.new(server, tls).accept.close
+    rescue OpenSSL::SSL::SSLError
+      nil
+    end
+    place(hosted)
+    assert_error 502, "provisioner_unconfirmed"
+    assert_equal ["http/1.1"], offered.pop(timeout: 3)
+  ensure
+    server&.close
+    peer&.kill
+    peer&.join
   end
 
   test "the expiration task removes sealed bootstrap material without releasing the operation ID" do

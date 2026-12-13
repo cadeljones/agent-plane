@@ -59,7 +59,7 @@ class ProvisionerClient
 
   def perform(method, url, lease, limit, **options)
     session = HTTPX.with(**@transport, debug_redact: true, http1_class: BoundedHttp1,
-      decompress_response_body: false,
+      ssl: {alpn_protocols: ["http/1.1"]}, decompress_response_body: false,
       timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
       headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
     reply = session.request(method, url, **options)
