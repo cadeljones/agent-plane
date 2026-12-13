@@ -1,0 +1,239 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for spec/1_client.md.
+# spec/1_client.md itself stays untouched; status lives here.
+# Note: "Each client signs in as one operator." is already registered in
+# security.steps.rb (SEC-P28-OPERATOR-SIGN-IN) and matched there.
+module ClientSteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "CLI-STATELESS-DISPATCHER-ONLY",
+      spec: "spec/1_client.md#client",
+      sentences: [
+        "It owns no session state and talks only to the dispatcher."
+      ],
+      status: :implemented,
+      files: ["ap/src/client.rs", "ap/src/client/session.rs"],
+      note: "CLI client holds no session state and communicates exclusively with the dispatcher."
+    ),
+    Rule.new(
+      id: "CLI-MESSAGE-ACCOUNT-LINK",
+      spec: "spec/1_client.md#client",
+      sentences: [
+        "A message client is linked to the operator's account on its message service, and its channel adapter acts only on messages from that account."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): message clients and channel adapters."
+    ),
+    Rule.new(
+      id: "CLI-OPERATOR-AUTHORITY-AND-REVOCATION",
+      spec: "spec/1_client.md#client",
+      sentences: [
+        "A client acts with its operator's authority until its sign-in expires or is revoked.",
+        "Revoking an operator, a device, or a message link makes the dispatcher end every session it started, closing all session and sandbox identities within one minute and opening no new ones."
+      ],
+      status: :todo,
+      note: "Needs multi-operator/device revocation and 1-minute identity/session teardown."
+    ),
+    Rule.new(
+      id: "CLI-APPROVALS-OUTSIDE-CLIENT",
+      spec: "spec/1_client.md#client",
+      sentences: [
+        "A person decides access requests in the [access broker's operator interface](6_capabilities.md#access-requests), which is not a client."
+      ],
+      status: :todo,
+      note: "Needs dedicated access broker operator approval UI outside clients."
+    ),
+    Rule.new(
+      id: "CLI-API-CLIENT",
+      spec: "spec/1_client.md#kinds",
+      sentences: [
+        "An API client acts for the operator it signs in as, so a session it starts records that operator as who started it.",
+        "Starting sessions on a schedule or an event, chaining them, and acting on their results is the API client's job, not the plane's."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): unattended API clients."
+    ),
+    Rule.new(
+      id: "CLI-SUPPORTED-HARNESS-ADAPTER",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "A harness is supported when it has a harness adapter.",
+        "Only a supported harness can run a session, hosted or client-run."
+      ],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs uniform harness adapter registry gating all hosted and client-run sessions."
+    ),
+    Rule.new(
+      id: "CLI-COMMON-SESSION-OPS",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "Every kind of client can start, list, inspect and end sessions, and read transcripts."
+      ],
+      status: :todo,
+      note: "Start/list/inspect/end exist for terminal CLI; needs transcript API and multi-client support."
+    ),
+    Rule.new(
+      id: "CLI-TERMINAL-PANE-ATTACH",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "Only terminal clients attach to a hosted harness's pane."
+      ],
+      status: :implemented,
+      files: ["ap/src/client/pane.rs", "apps/dispatcher/app/services/pane_exchange.rb", "runtime/src/harness/pane.rs"],
+      note: "Terminal pane attach implemented over Dispatcher tunnel with Broker-signed pane_token."
+    ),
+    Rule.new(
+      id: "CLI-GUI-STRUCTURED-EVENTS",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "Only GUI clients get structured events."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs normalized SSE/WebSocket structured event stream for GUI clients."
+    ),
+    Rule.new(
+      id: "CLI-NOTIFICATIONS",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "Only message and GUI clients get notifications."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): push and channel notifications."
+    ),
+    Rule.new(
+      id: "CLI-HARNESS-CLIENT-CONTRACT",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "A harness client runs the harness, so it gets what that harness's own interface gives it, and the plane gives it the session's identity, the permitted gateways and a sandbox endpoint only when configured."
+      ],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs client-run session mode returning session identity, gateway endpoints, and optional sandbox endpoint."
+    ),
+    Rule.new(
+      id: "CLI-LAUNCH-BY-REPO",
+      spec: "spec/1_client.md#support",
+      sentences: [
+        "Where possible, we expose multiple projects to a client in their native format.",
+        "A client needs no list of projects: it can start a session by naming a repository, and the dispatcher [finds or creates its project](2_dispatcher.md#launching-by-repository)."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs project resolution and rule-based project creation by repository in Dispatcher."
+    ),
+    Rule.new(
+      id: "CLI-AP-HARNESS-ZERO-FLAG",
+      spec: "spec/1_client.md#harness-client-ergonomics",
+      sentences: [
+        "An operator starts a client-run session on their laptop with `ap <harness>` (such as `ap claude` or `ap pi`) with zero required flags.",
+        "Inside a git checkout, `ap <harness>` infers the repository from `git remote`, submits a signed client-run launch to the dispatcher, resolves the project and default template via project rules, and attaches or omits a remote sandbox automatically based on the resolved template.",
+        "Outside a git checkout, `ap <harness>` launches a client-run session bound to the declared `scratch` project and compartment, and `ap <harness> owner/repo` targets a repository directly without requiring `--github`."
+      ],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs zero-flag `ap <harness>` client-run UX, git remote inference, and `scratch` fallback."
+    ),
+    Rule.new(
+      id: "CLI-AP-HARNESS-PASSTHROUGH",
+      spec: "spec/1_client.md#harness-client-ergonomics",
+      sentences: [
+        "`ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last client-run session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell."
+      ],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs transparent CLI argument, `--continue`, stdio, and exit-status forwarding in `ap <harness>`."
+    ),
+    Rule.new(
+      id: "CLI-LOCAL-DEFAULTS-TRUST",
+      spec: "spec/1_client.md#local-agent-plane-defaults",
+      sentences: [
+        "`ap` reads a trusted `.agent-plane` file in `$PWD` or an ancestor directory for default launch hints (`plane`, `project`, `template`, `harness`, `model`, `harness_placement`), enabling bare `ap` in a directory.",
+        "`plane` resolves only against named planes pre-registered in the operator's local config.",
+        "`ap` refuses any untrusted or modified `.agent-plane` file until the operator explicitly runs `ap trust`, and never allows `.agent-plane` to specify an arbitrary dispatcher URL, execute host commands, or widen grants beyond the template catalog."
+      ],
+      status: :todo,
+      note: "Needs `.agent-plane` directory hint discovery and `ap trust` allowlisting."
+    ),
+    Rule.new(
+      id: "CLI-GUI-INTEGRATION",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "A GUI client (such as T3 Code, BB, or Paseo) connects to the dispatcher through the session API to launch, stream, cancel, and resume hosted sessions across all supported harnesses (`pi`, `claude`, `codex`, `agy`)."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs client-neutral GUI session API support across all four harnesses."
+    ),
+    Rule.new(
+      id: "CLI-GUI-STREAM-CANCEL-RESUME",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**Streaming, cancellation, and resume:** Invocations stream incremental assistant text, tool calls, tool results, and thread title updates from the harness adapter; stopping an invocation cancels it cleanly without breaking the session; reconnecting or sending a follow-up to a suspended session reattaches to the existing session, opens fresh identities in the access broker, and wakes the harness and sandbox transparently."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs incremental event streaming, clean cancellation, and transparent reconnect/wake."
+    ),
+    Rule.new(
+      id: "CLI-GUI-ATTACHMENTS-AND-USAGE",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**Attachments and usage:** Image attachments are forwarded to the harness and model gateway, and per-session token and cost usage is readable from the dispatcher."
+      ],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs image attachment forwarding and per-session usage reporting in Dispatcher."
+    ),
+    Rule.new(
+      id: "CLI-GUI-CROSS-HARNESS-HANDOFF",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**In-place cross-harness handoff:** Handing off a session from one harness to another stops the previous harness, closes its session identity (refused within one minute), validates `allowed_harnesses` and the project's inference policy for the target harness, opens a fresh session identity on the same session, and attaches the new harness (seeded with handoff context) to the same session's existing sandbox endpoint—preserving uncommitted workspace state without ever mounting a sandbox disk across sessions."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs in-place harness handoff preserving the same session's sandbox endpoint."
+    ),
+    Rule.new(
+      id: "CLI-GUI-CONTEXT-FORKING",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**Context forking:** Forking a session starts a new session in the same compartment seeded with the forked context, with an isolated sandbox and transcript and zero inherited grants or temporary approvals."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs session forking into a new isolated session with zero inherited grants."
+    ),
+    Rule.new(
+      id: "CLI-GUI-UPFRONT-MODEL-VALIDATION",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**Up-front model validation:** The dispatcher validates `(harness, model, thinking_level)` up front and rejects invalid combinations cleanly without leaving a session stuck in a failed state."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs up-front `(harness, model, thinking_level)` validation in Dispatcher."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+ClientSteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

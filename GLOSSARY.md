@@ -50,7 +50,7 @@ Permission for one identity to use one capability within a scope, possibly until
 
 **Grant policy**
 
-The part of a template that says what the access broker grants at launch (`given`) and what else a session may ask an operator to approve (`requestable`).
+The part of a template that classifies each tool or capability as `granted` at launch, `requestable` through an access request, or `forbidden` (omitted).
 
 **Harness**
 

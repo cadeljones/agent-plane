@@ -1,0 +1,145 @@
+{
+  "version": 3,
+  "oathPath": "spec/6_capabilities.md",
+  "sourceHash": "fnv1a:20d84b4f",
+  "examples": [
+    {
+      "name": "Capability providers › A capability names what can be used; a provider implements it",
+      "status": "passed",
+      "lines": [
+        14
+      ]
+    },
+    {
+      "name": "Capability providers › Starting or recovering a hosted harness uses the dispatcher's service grant bound to a verified hosted session, not a grant available to the agent",
+      "status": "passed",
+      "lines": [
+        18,
+        19,
+        20,
+        22,
+        24
+      ]
+    },
+    {
+      "name": "Identities",
+      "status": "passed",
+      "lines": [
+        28,
+        30,
+        31,
+        33,
+        35,
+        37,
+        39
+      ]
+    },
+    {
+      "name": "Access broker",
+      "status": "passed",
+      "lines": [
+        43,
+        45,
+        47,
+        49,
+        51
+      ]
+    },
+    {
+      "name": "Grants, stand-ins, and minted credentials",
+      "status": "passed",
+      "lines": [
+        55,
+        57,
+        59,
+        61,
+        62,
+        63,
+        65
+      ]
+    },
+    {
+      "name": "Grant policies",
+      "status": "passed",
+      "lines": [
+        69,
+        81,
+        83,
+        84,
+        85,
+        87
+      ]
+    },
+    {
+      "name": "Who grants",
+      "status": "passed",
+      "lines": [
+        91,
+        93,
+        95,
+        97
+      ]
+    },
+    {
+      "name": "Leases",
+      "status": "passed",
+      "lines": [
+        101,
+        103,
+        105,
+        107
+      ]
+    },
+    {
+      "name": "Access requests",
+      "status": "passed",
+      "lines": [
+        111,
+        113,
+        114,
+        115,
+        116,
+        117,
+        118,
+        119
+      ]
+    },
+    {
+      "name": "MCP gateway",
+      "status": "passed",
+      "lines": [
+        123,
+        125,
+        127,
+        129
+      ]
+    },
+    {
+      "name": "Model gateway and model routes",
+      "status": "passed",
+      "lines": [
+        133,
+        135
+      ]
+    },
+    {
+      "name": "Model route types and `allowed_harnesses`",
+      "status": "passed",
+      "lines": [
+        139,
+        141,
+        142,
+        143,
+        144
+      ]
+    },
+    {
+      "name": "Route priority and dynamic model discovery",
+      "status": "passed",
+      "lines": [
+        148,
+        150
+      ]
+    }
+  ]
+}

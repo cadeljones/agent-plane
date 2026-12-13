@@ -1,0 +1,207 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for spec/3_provisioner.md.
+# spec/3_provisioner.md itself stays untouched; status lives here.
+module ProvisionerSteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "PROV-AUTHORIZED-OPS-ONLY",
+      spec: "spec/3_provisioner.md#provisioner",
+      sentences: [
+        "It receives an authorized operation, not a launch.",
+        "It does not select a grant policy, route inference or decide whether a session needs a sandbox."
+      ],
+      status: :implemented,
+      files: ["apps/provisioner/app/controllers/sandboxes_controller.rb", "apps/provisioner/app/controllers/harnesses_controller.rb", "apps/provisioner/app/services/signed_lease.rb"],
+      note: "Provisioner accepts only Broker-signed lease operations and makes no policy or routing decisions."
+    ),
+    Rule.new(
+      id: "PROV-SANDBOX-COMPUTE-CAPABILITY",
+      spec: "spec/3_provisioner.md#provisioner",
+      sentences: [
+        "**Sandbox compute.** Choose a qualifying compute surface, start the requested runtime with the sandbox's own identity and prepare its workspace.",
+        "Start from the project's newest snapshot for that runtime, check out the requested refs through the sandbox's git grant, rerun setup if any commit differs and run resume.",
+        "Run any requested command and report its state and output.",
+        "Return an endpoint if a harness needs access.",
+        "Release the sandbox according to the requested lifetime, not on every command exit."
+      ],
+      status: :todo,
+      note: "Core sandbox execution and snapshot start exist in runtime/src/workspace.rs; needs multi-surface selection, git grant checkout, setup/resume rerun, and full lifetime control."
+    ),
+    Rule.new(
+      id: "PROV-HOSTED-HARNESS-PLACEMENT",
+      spec: "spec/3_provisioner.md#provisioner",
+      sentences: [
+        "**Hosted harness placement.** Place the harness on a harness host on an allowed surface.",
+        "Start it through the adapter with the session's identity and only the configured endpoints.",
+        "This operation neither creates nor requires a sandbox.",
+        "Client-run harnesses skip it."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Hosted harness placement exists in apps/provisioner and runtime/src/harness.rs; needs uniform adapter startup, sandbox-optional mode, and client-run skip."
+    ),
+    Rule.new(
+      id: "PROV-LEASE-ENFORCEMENT",
+      spec: "spec/3_provisioner.md#provisioner",
+      sentences: [
+        "For leased work the provisioner checks the lease before starting or waking, places only within its constraints and stops work at expiry unless renewed.",
+        "It reports failure, suspension and termination for release."
+      ],
+      status: :implemented,
+      files: ["apps/provisioner/app/services/signed_lease.rb", "apps/provisioner/app/services/sandbox_lease.rb", "apps/provisioner/app/services/harness_lease.rb", "runtime/src/lease.rs"],
+      note: "Provisioner and runtime independently verify Broker Ed25519 leases and enforce expiry and cancellation."
+    ),
+    Rule.new(
+      id: "PROV-SUSPEND-WAKE-LIFECYCLE",
+      spec: "spec/3_provisioner.md#provisioner",
+      sentences: [
+        "It stops, suspends, wakes, and deletes sandboxes and hosted harnesses independently and releases their resources.",
+        "Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface with no live identity on disk (without stopping an attached hosted harness); waking opens a fresh sandbox identity, starts the sandbox from its saved disk, runs the project's resume script, and reopens the sandbox endpoint.",
+        "A hosted harness stops on its own idle threshold once no client is attached, closing its session identity and keeping its conversation state until woken or archived."
+      ],
+      status: :todo,
+      note: "Needs independent sandbox/harness suspend, wake with fresh identity, and idle-threshold stop."
+    ),
+    Rule.new(
+      id: "PROV-ARCHIVE-AND-CLEANUP",
+      spec: "spec/3_provisioner.md#provisioner",
+      sentences: [
+        "When a suspended sandbox is archived—because it passed its configured archive threshold, because a compute surface crossed its configured disk-usage threshold (evicting least-recently-used suspended sandboxes first without touching running sandboxes), or on explicit request—the provisioner deletes its disk and any saved harness state.",
+        "Before cleanup it preserves the transcript of a hosted harness in durable storage.",
+        "For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host."
+      ],
+      status: :todo,
+      note: "Needs archive threshold, LRU disk-usage eviction, durable transcript preservation, and native runtime cleanup."
+    ),
+    Rule.new(
+      id: "PROV-SNAPSHOT-SCRIPTS",
+      spec: "spec/3_provisioner.md#snapshots",
+      sentences: [
+        "A project names two optional scripts, by default `.agents/setup` and `.agents/resume` in its primary repository, or overrides them in its project configuration:",
+        "**Setup** does finite, repeatable work for a fresh workspace: installing dependencies, building, migrating, seeding.",
+        "It must be safe to run again on a workspace it already prepared.",
+        "**Resume** does what a disk cannot keep, every time a sandbox starts from a snapshot or wakes: starting databases and dev servers, and anything that needs the sandbox's own identity."
+      ],
+      status: :todo,
+      note: "Needs `.agents/setup` and `.agents/resume` (plus project config overrides) execution on snapshot build and sandbox start/wake."
+    ),
+    Rule.new(
+      id: "PROV-SNAPSHOT-BUILD",
+      spec: "spec/3_provisioner.md#snapshots",
+      sentences: [
+        "The provisioner builds a snapshot as a standalone sandbox in the project, launched with the template the project names for snapshot builds.",
+        "The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity.",
+        "Only then does the provisioner save its disk, ensuring nothing left on the snapshot disk grants access to any capability.",
+        "A build that fails leaves the newest snapshot in place.",
+        "Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule."
+      ],
+      status: :implemented,
+      files: ["runtime/src/snapshot.rs", "runtime/src/base.rs"],
+      note: "Snapshot build from base/newest snapshot, atomic promotion on success, and identity-free saved disk implemented in runtime/src/snapshot.rs."
+    ),
+    Rule.new(
+      id: "PROV-SNAPSHOT-ISOLATION-AND-GC",
+      spec: "spec/3_provisioner.md#snapshots",
+      sentences: [
+        "A snapshot belongs to one project and starts sandboxes only in that project.",
+        "A sandbox keeps the snapshot it started from until it is archived or ends; a newer snapshot never changes a running or suspended sandbox.",
+        "The provisioner garbage-collects a superseded snapshot only when it is not the newest for its project and runtime and no running or suspended sandbox started from it remains."
+      ],
+      status: :implemented,
+      files: ["runtime/src/snapshot.rs"],
+      note: "Per-project snapshot isolation, immutable clone binding, and reference-safe GC implemented in runtime/src/snapshot.rs."
+    ),
+    Rule.new(
+      id: "PROV-COMPUTE-SURFACE-ABSTRACTION",
+      spec: "spec/3_provisioner.md#compute-surfaces-and-placement",
+      sentences: [
+        "The provisioner manages one or more compute surfaces and implements the lifecycle operations for each supported sandbox runtime.",
+        "A compute surface may be a local single-machine host (such as an Apple Silicon MacBook running `smolvm` with zero cluster, namespace, or node-pool configuration), an existing external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider.",
+        "A compute surface can run both sandboxes and hosted harnesses."
+      ],
+      status: :todo,
+      note: "Local smolvm and Nomad exist; needs unified compute surface abstraction across local MacBook, Nomad/K8s, and elastic cloud."
+    ),
+    Rule.new(
+      id: "PROV-HARNESS-SANDBOX-VM-SEPARATION",
+      spec: "spec/3_provisioner.md#compute-surfaces-and-placement",
+      sentences: [
+        "A hosted harness never shares a VM with a sandbox: on a compute surface that runs both, every sandbox runs in its own VM or microVM, and the harness runs outside all of them."
+      ],
+      status: :implemented,
+      files: ["runtime/src/machine.rs", "runtime/src/harness/docker.rs", "runtime/src/harness.rs"],
+      note: "Every sandbox runs in its own smolvm microVM; hosted harnesses run in separate microVMs or loopback-only Docker containers."
+    ),
+    Rule.new(
+      id: "PROV-NOMAD-NAMESPACES-AND-ACL",
+      spec: "spec/3_provisioner.md#nomad-compute-surface",
+      sentences: [
+        "Continuing control-plane services run in the `services` namespace; ephemeral sandboxes and hosted harnesses are dispatched into the `sandboxes` namespace on their configured node pool, with the placement ACL token restricted solely to `sandboxes` and denied on `services` and `system`."
+      ],
+      status: :implemented,
+      files: ["ap/src/existing.rs", "apps/broker/app/services/nomad_dispatch.rb", "runtime/src/nomad.rs"],
+      note: "Control plane runs in `services`; ephemeral workloads dispatch into `sandboxes` with a sandboxes-only Nomad ACL token."
+    ),
+    Rule.new(
+      id: "PROV-NOMAD-DYNAMIC-RESOURCES",
+      spec: "spec/3_provisioner.md#nomad-compute-surface",
+      sentences: [
+        "Per-template CPU and memory requests are honored across enrolled cluster hosts rather than pinned to a single fixed profile, and the access broker reserves and releases the exact requested resources."
+      ],
+      status: :todo,
+      note: "Needs per-template CPU/memory requests honored dynamically across enrolled hosts."
+    ),
+    Rule.new(
+      id: "PROV-NOMAD-INDEPENDENT-ALLOCATIONS",
+      spec: "spec/3_provisioner.md#nomad-compute-surface",
+      sentences: [
+        "Running sandboxes and hosted harnesses live in independent Nomad allocations, so control-plane restarts and rolling upgrades (`max_parallel = 1`, health checks, `auto_revert`) never interrupt live workloads."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/nomad_dispatch.rb", "ap/src/existing.rs"],
+      note: "Sandboxes and hosted harnesses dispatch as independent parameterized batch allocations in `sandboxes`."
+    ),
+    Rule.new(
+      id: "PROV-SURFACE-CAPABILITIES-AND-FILTERING",
+      spec: "spec/3_provisioner.md#per-request-placement-and-overflow",
+      sentences: [
+        "Each compute surface declares its static capabilities—supported sandbox runtimes, OS and architecture, features (such as GPUs or browsers), and tier (`owned` or `elastic`).",
+        "The provisioner does not reimplement cluster scheduling or track global capacity across heterogeneous surfaces.",
+        "Filter compute surfaces by the request's hard requirements (sandbox runtime, resources, features, and the compute surfaces the template requires, if it names any) and order them by the template's preference.",
+        "Ask each candidate surface in order to place that specific request.",
+        "A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them.",
+        "To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows."
+      ],
+      status: :todo,
+      note: "Needs declared compute surface capabilities, per-request filtering/ordering, and compartment hardware pinning."
+    ),
+    Rule.new(
+      id: "PROV-OVERFLOW-AND-QUEUEING",
+      spec: "spec/3_provisioner.md#per-request-placement-and-overflow",
+      sentences: [
+        "If a surface has no capacity for that specific request, follow the template's overflow policy: try the next candidate surface (for example, spilling from an `owned` cluster to an `elastic` cloud surface) or queue the request by priority until a qualifying surface can take it (releasing the reservation cleanly if cancelled while queued)."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): multi-surface overflow, spilling, and priority queueing."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+ProvisionerSteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

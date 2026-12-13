@@ -1,0 +1,196 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for spec/5_sandbox.md.
+# spec/5_sandbox.md itself stays untouched; status lives here.
+module SandboxSteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "SANDBOX-PROJECT-AND-SESSION-OWNERSHIP",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "Every sandbox belongs to a project, and optionally to a session."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/sandbox_launch.rb", "apps/broker/app/services/workspace_demand.rb"],
+      note: "Standalone sandboxes belong to a project; session workspaces belong to both a project and a session."
+    ),
+    Rule.new(
+      id: "SANDBOX-COMMAND-VS-LIFETIME",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "A command finishing and a sandbox ending are separate events.",
+        "A launch can request cleanup when a command exits, or keep the workspace for later commands within its authorized lifetime."
+      ],
+      status: :implemented,
+      files: ["runtime/src/engine.rs", "runtime/src/workspace.rs", "apps/broker/app/services/sandbox_launch.rb"],
+      note: "Standalone runs clean up on exit while session sandboxes keep their workspace alive across tool calls."
+    ),
+    Rule.new(
+      id: "SANDBOX-MULTI-SANDBOX-PER-SESSION",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "A session may use several sandboxes, for example to edit code and run tests in parallel, each with its own sandbox identity and lease."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): multiple concurrent sandboxes per session."
+    ),
+    Rule.new(
+      id: "SANDBOX-STANDALONE-API-APP",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "An API client may launch an app directly in a project without a session."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): standalone app launches by an API client without a session."
+    ),
+    Rule.new(
+      id: "SANDBOX-SNAPSHOT-OR-PREPARED-BASE",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "Every sandbox in a project starts from that project's newest [snapshot](3_provisioner.md#snapshots) for its sandbox runtime (or from a sealed prepared base when no snapshot exists), so dependencies and builds are already in its workspace."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Sealed prepared base is implemented (runtime/src/base.rs); per-project snapshots are todo."
+    ),
+    Rule.new(
+      id: "SANDBOX-DEFERRED-WORKSPACE",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "Hosted sessions may also launch with a deferred workspace that materializes on demand on the first sandbox tool call."
+      ],
+      status: :implemented,
+      files: ["runtime/src/harness/demand.rs", "apps/broker/app/services/workspace_demand.rb"],
+      note: "Hosted harnesses support on-demand workspace materialization via demand.rs and WorkspaceDemand."
+    ),
+    Rule.new(
+      id: "SANDBOX-GIT-ONLY-HANDOFF",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "Workspace handoff between sandboxes happens only via Git: an additional sandbox checks out a repository ref through its git sandbox grant rather than mounting or copying another sandbox's filesystem."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): multi-sandbox workspace handoff via Git."
+    ),
+    Rule.new(
+      id: "SANDBOX-ISOLATION-BOUNDARY",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "Every runtime keeps a sandbox out of other sandboxes' filesystems and processes (including other sandboxes belonging to the same session), out of every harness host, and out of the compute surface's own files and credentials."
+      ],
+      status: :implemented,
+      files: ["runtime/src/machine.rs", "runtime/src/harness/docker.rs", "harnesses/guest/src/container.rs"],
+      note: "Each sandbox runs in its own smolvm microVM isolated from other sandboxes, harnesses, and host files."
+    ),
+    Rule.new(
+      id: "SANDBOX-DISABLE-OUTBOUND-NETWORK",
+      spec: "spec/5_sandbox.md#sandbox",
+      sentences: [
+        "A template can disable a sandbox's direct outbound network access so only explicitly granted brokered endpoints remain reachable."
+      ],
+      status: :todo,
+      note: "Needs template-level network policy to disable direct outbound sandbox egress."
+    ),
+    Rule.new(
+      id: "SANDBOX-ENDPOINT-ISOLATION",
+      spec: "spec/5_sandbox.md#sandbox-endpoint",
+      sentences: [
+        "A harness reaches a sandbox only through its sandbox endpoint, which runs a command, reads a file, or writes a file in the workspace, and returns the result.",
+        "It accepts calls only from its session's identity.",
+        "A sandbox cannot call the harness, the dispatcher, or the gateways, and it cannot read the harness's context."
+      ],
+      status: :implemented,
+      files: ["runtime/src/workspace.rs", "runtime/src/tool.py"],
+      note: "Harnesses invoke workspace commands and file ops exclusively through the authenticated sandbox endpoint."
+    ),
+    Rule.new(
+      id: "SANDBOX-SEPARATE-IDENTITY",
+      spec: "spec/5_sandbox.md#sandbox-identity",
+      sentences: [
+        "Each sandbox has its own identity, apart from any session's."
+      ],
+      status: :implemented,
+      files: ["runtime/src/workspace.rs", "apps/broker/app/services/sandbox_launch.rb"],
+      note: "Each sandbox receives its own workspace_token/lease distinct from the session's harness identity."
+    ),
+    Rule.new(
+      id: "SANDBOX-GRANTS-AND-STAND-INS",
+      spec: "spec/5_sandbox.md#sandbox-identity",
+      sentences: [
+        "It holds only the grants the template marks as sandbox grants (or a narrower subset for an additional or standalone sandbox), for what must happen inside the sandbox:",
+        "the git remote, for the sandbox's repositories",
+        "upstream APIs that tools in the sandbox call themselves, such as the GitHub API for `gh`, through a stand-in backed by a repo-scoped or dynamically minted credential",
+        "dynamic secrets that tools in the sandbox use directly, such as a database login for a test suite"
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs template-declared sandbox grants, brokered stand-ins, and dynamic secret issuance."
+    ),
+    Rule.new(
+      id: "SANDBOX-STANDALONE-NO-SESSION-GRANTS",
+      spec: "spec/5_sandbox.md#sandbox-identity",
+      sentences: [
+        "An app running without a session uses these same sandbox grants.",
+        "It receives no session identity or session grants."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): standalone app launches without a session."
+    ),
+    Rule.new(
+      id: "SANDBOX-NO-GATEWAYS-OR-REQUESTS",
+      spec: "spec/5_sandbox.md#sandbox-identity",
+      sentences: [
+        "A sandbox identity files no access requests and reaches neither gateway."
+      ],
+      status: :implemented,
+      files: ["runtime/src/workspace.rs", "runtime/src/tool.py"],
+      note: "Sandbox tokens are not accepted by model/MCP gateways or Dispatcher."
+    ),
+    Rule.new(
+      id: "SANDBOX-SUSPEND-WAKE-AND-DISPOSABILITY",
+      spec: "spec/5_sandbox.md#sandbox-identity",
+      sentences: [
+        "The sandbox is disposable.",
+        "A sandbox may be suspended (stopped with its workspace disk preserved on the compute surface and no live identity) and woken on demand; its workspace is deleted when the sandbox is archived or ends.",
+        "Unpushed workspace changes are lost with it unless pushed through its git grant, and the transcript or the command output reported to the dispatcher says what happened in it."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs sandbox suspend/wake with preserved disk and archive/end disk reclamation."
+    ),
+    Rule.new(
+      id: "SANDBOX-PREVIEW-TUNNELS",
+      spec: "spec/5_sandbox.md#preview-tunnels",
+      sentences: [
+        "An operator can expose a port running inside a sandbox through an authenticated preview tunnel (`ap preview start`, `ap preview list`, `ap preview revoke`).",
+        "The preview gateway terminates browser connections over a reverse mTLS HTTP/2 tunnel from the sandbox's compute host, requires an operator-signed Ed25519 challenge-response login (`ap preview login`) before setting a browser session cookie, enforces periodic broker liveness pulses, and stops forwarding immediately on revocation or sandbox exit."
+      ],
+      status: :implemented,
+      files: [
+        "gateways/preview/main.go",
+        "apps/broker/app/controllers/previews_controller.rb",
+        "runtime/src/preview.rs",
+        "ap/src/client/preview.rs"
+      ],
+      note: "Implemented end-to-end across gateways/preview, apps/broker, runtime/src/preview.rs, and ap CLI."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+SandboxSteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

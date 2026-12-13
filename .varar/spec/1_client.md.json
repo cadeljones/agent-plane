@@ -1,0 +1,64 @@
+{
+  "version": 3,
+  "oathPath": "spec/1_client.md",
+  "sourceHash": "fnv1a:32abd2f6",
+  "examples": [
+    {
+      "name": "Client",
+      "status": "passed",
+      "lines": [
+        3,
+        5,
+        7
+      ]
+    },
+    {
+      "name": "Kinds",
+      "status": "passed",
+      "lines": [
+        19
+      ]
+    },
+    {
+      "name": "Support",
+      "status": "passed",
+      "lines": [
+        25,
+        26,
+        27,
+        28,
+        30
+      ]
+    },
+    {
+      "name": "Harness client ergonomics",
+      "status": "passed",
+      "lines": [
+        34,
+        36,
+        38,
+        40
+      ]
+    },
+    {
+      "name": "Local `.agent-plane` defaults",
+      "status": "passed",
+      "lines": [
+        44,
+        46
+      ]
+    },
+    {
+      "name": "GUI clients",
+      "status": "passed",
+      "lines": [
+        50,
+        52,
+        53,
+        54,
+        55,
+        56
+      ]
+    }
+  ]
+}

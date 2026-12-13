@@ -4,8 +4,9 @@ The infinitely scalable plane for agents in your organization.
 
 | File | Job |
 |---|---|
-| [spec/](spec/README.md) | What agent-plane is |
+| [spec/](spec/) | What agent-plane is |
 | [SECURITY.md](SECURITY.md) | The threat model for the spec: assets, trust, promises and accepted risks. |
+| [PERF.md](PERF.md) | Latency budgets for key user and control-plane experiences. |
 | [GLOSSARY.md](GLOSSARY.md) | Vocabulary shared by all of the above. |
 | [references/](references/references.md) | Other systems adjacent to agent-plane that we use for inspo |
 

@@ -1,0 +1,84 @@
+{
+  "version": 3,
+  "oathPath": "SECURITY.md",
+  "sourceHash": "fnv1a:6d1032b5",
+  "examples": [
+    {
+      "name": "Credentials",
+      "status": "passed",
+      "lines": [
+        65,
+        66,
+        67
+      ]
+    },
+    {
+      "name": "Grants and sessions",
+      "status": "passed",
+      "lines": [
+        71,
+        72,
+        73,
+        74,
+        75,
+        76
+      ]
+    },
+    {
+      "name": "Approvals",
+      "status": "passed",
+      "lines": [
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86
+      ]
+    },
+    {
+      "name": "Confidential information",
+      "status": "passed",
+      "lines": [
+        90,
+        91,
+        92,
+        93
+      ]
+    },
+    {
+      "name": "Isolation",
+      "status": "passed",
+      "lines": [
+        97,
+        98
+      ]
+    },
+    {
+      "name": "Network",
+      "status": "passed",
+      "lines": [
+        102,
+        103
+      ]
+    },
+    {
+      "name": "Audit and recovery",
+      "status": "passed",
+      "lines": [
+        107,
+        108,
+        109
+      ]
+    },
+    {
+      "name": "Clients",
+      "status": "passed",
+      "lines": [
+        113,
+        114
+      ]
+    }
+  ]
+}

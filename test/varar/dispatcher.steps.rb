@@ -1,0 +1,217 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for spec/2_dispatcher.md.
+# spec/2_dispatcher.md itself stays untouched; status lives here.
+module DispatcherSteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "DISP-SESSION-SANDBOX-REGISTRY",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Basic session/sandbox records exist in apps/dispatcher; needs project, compute surface, cost/usage, and starter metadata."
+    ),
+    Rule.new(
+      id: "DISP-SESSION-API",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "The session API: start, list, inspect, submit and cancel structured invocations, stream transcript events over SSE or WebSocket, read the transcript, get an attach handle, suspend, archive, end.",
+        "A harness client starts a client-run session through the same API and gets back the session's identity and any configured sandbox endpoint instead of an attach handle.",
+        "A client may also start, list, inspect, and cancel standalone sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Start/list/inspect/end/attach and standalone sandboxes exist; needs structured invocations, SSE/WS streaming, transcripts, suspend/archive, client-run, and snapshot trigger."
+    ),
+    Rule.new(
+      id: "DISP-PROJECT-MODEL",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "Each project belongs to one compartment, carries its own repositories, inference policy, default template, setup and resume scripts, and the template its snapshots are built with, and tracks its associated sessions and sandboxes.",
+        "A project is declared in the template catalog or created from a [project rule](#launching-by-repository).",
+        "A declared `scratch` project and compartment with an explicit inference policy handles launches that require no repository."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs multi-project/compartment registry and declared `scratch` project in Dispatcher."
+    ),
+    Rule.new(
+      id: "DISP-TEMPLATE-CATALOG",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "The template catalog (a stand-alone Git repository loaded at a reviewed revision shared with the access broker).",
+        "A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments.",
+        "Templates supply instructions (`AGENTS.md`) and skills uniformly to every supported harness on its harness host, inside a read-only path readable within the harness's confinement boundary.",
+        "Templates are validated by plane-wide rules (including checking that every model in a template's model set is available on an allowed route and that its default model is in its model set)."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs Git template catalog loader, uniform read-only AGENTS.md/skills delivery, and plane-wide template validation."
+    ),
+    Rule.new(
+      id: "DISP-STATE-HOOKS",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "State hooks and client updates: per-harness state hooks report invocation transitions (`running`, `needs input`, `needs approval`, `finished`, `failed`) to the dispatcher, which persists session state and publishes updates to subscribed clients (and notifications out where configured)."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs per-harness state hooks and live client state broadcasting."
+    ),
+    Rule.new(
+      id: "DISP-DURABLE-TRANSCRIPTS",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "Durable transcripts: session transcripts are persisted encrypted at rest apart from any harness host or sandbox, backed up to storage that no session, dispatcher, or other untrusted component can delete or overwrite, and remain readable after compute resources are archived, ended, or repaved."
+      ],
+      status: :todo,
+      note: "Transcripts currently live on local harness host disk; needs encrypted off-host durable transcript storage."
+    ),
+    Rule.new(
+      id: "DISP-ACCESS-REQUEST-STATE",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "The state of its sessions' access requests, as the access broker reports them.",
+        "An invocation waiting on one is in `needs approval`."
+      ],
+      status: :todo,
+      note: "Needs broker access-request state sync and `needs approval` invocation state."
+    ),
+    Rule.new(
+      id: "DISP-INVOCATION-TUNNELING",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "Tunnels and adapts clients to send and receive results of invocations to their harnesses."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Terminal pane tunneling exists; needs structured invocation forwarding to harness adapters."
+    ),
+    Rule.new(
+      id: "DISP-IDENTITY-LIFECYCLE",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "The dispatcher is the only component that knows which session or sandbox is about to start, so at launch it forwards the authenticated launch and policy reference to the [access broker](6_capabilities.md#who-grants), which verifies them, opens only the required identities and issues their grants.",
+        "For an additional or standalone sandbox, it opens a separate sandbox identity with the template's sandbox grants (or a narrower subset).",
+        "It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch.",
+        "When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed."
+      ],
+      status: :todo,
+      note: "Launch forwarding to broker exists; needs full suspend/wake/replace closure confirmation and multi-sandbox identity lifecycle."
+    ),
+    Rule.new(
+      id: "DISP-INTERCOM-SCOPING",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "Intercom state and discovery scoped strictly to a single project, so sessions in any other project or compartment cannot read or post to that intercom."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): project-scoped intercom."
+    ),
+    Rule.new(
+      id: "DISP-CAPABILITY-OPERATIONS",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "It requests [capability operations](6_capabilities.md#capability-providers) through the broker, records their results and coordinates cleanup.",
+        "It never hands a provider a whole launch."
+      ],
+      status: :implemented,
+      files: ["apps/dispatcher/app/services/broker_client.rb", "apps/dispatcher/app/services/hosted_launch.rb", "apps/dispatcher/app/services/sandbox_launch.rb"],
+      note: "Dispatcher submits scoped capability operations through apps/broker and never hands launches directly to Provisioner."
+    ),
+    Rule.new(
+      id: "DISP-PANE-TUNNEL",
+      spec: "spec/2_dispatcher.md#dispatcher",
+      sentences: [
+        "When a terminal client asks to attach, it returns an attach handle and tunnels the connection to that one pane.",
+        "No client reaches a harness host any other way."
+      ],
+      status: :implemented,
+      files: ["apps/dispatcher/app/services/pane_exchange.rb", "ap/src/client/pane.rs", "runtime/src/harness/pane.rs"],
+      note: "Dispatcher exchanges Broker-signed pane tokens and tunnels terminal clients strictly to the session's pane."
+    ),
+    Rule.new(
+      id: "DISP-LAUNCH-RESOLVE-PROJECT",
+      spec: "spec/2_dispatcher.md#launching-by-repository",
+      sentences: [
+        "A client starts a session with as little as a repository and a prompt.",
+        "**Project.** A declared project that holds the repository.",
+        "Otherwise, the first project rule in the template catalog that matches the repository's owner and, if the rule names one, its visibility.",
+        "The dispatcher creates a project from that rule, in the rule's compartment, with the rule's inference policy and default template, and keeps it in the project list.",
+        "A repository that matches no rule is refused, so a repository never reaches a compartment that an operator did not choose for it."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs repository-to-project matching, rule-based project creation, and unmatched-repo refusal."
+    ),
+    Rule.new(
+      id: "DISP-LAUNCH-RESOLVE-TEMPLATE",
+      spec: "spec/2_dispatcher.md#launching-by-repository",
+      sentences: [
+        "**Template.** The launch's template if it names one, otherwise the project's default template.",
+        "The usual rules still apply: the template must be allowed in the project's compartment."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs template resolution and compartment allowlist enforcement."
+    ),
+    Rule.new(
+      id: "DISP-LAUNCH-RESOLVE-MODEL-ROUTE",
+      spec: "spec/2_dispatcher.md#launching-by-repository",
+      sentences: [
+        "**Model and route (session launches only).** The dispatcher uses the project's `inference_policy` unless it is `unrestricted`, in which case it uses the template's policy.",
+        "An omitted policy defaults to `unrestricted`.",
+        "The selected model (including the default) must belong to the template's model set, and its route must accept the effective policy and permit the selected harness via `allowed_harnesses`.",
+        "A route that lists `inference_policies` accepts only those policies; a missing or empty list imposes no restriction.",
+        "The dispatcher refuses the launch if any check fails."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs effective inference_policy resolution, template model-set validation, and route allowed_harnesses gating."
+    ),
+    Rule.new(
+      id: "DISP-FOLLOWUP-AND-INTERCOM-ISOLATION",
+      spec: "spec/2_dispatcher.md#launching-by-repository",
+      sentences: [
+        "With the corresponding toolkit and grant, a session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), to schedule a follow-up session.",
+        "A follow-up session gets its own template's granted scope and new identities, in the scheduling session's compartment, and records the same operator as who started it.",
+        "It inherits zero privileges, credentials, or temporary approved grants from the session that scheduled it and cannot override its template's grants or target another compartment.",
+        "The same holds for anything a session asks of another over the intercom."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): follow-up sessions via MCP and intercom."
+    ),
+    Rule.new(
+      id: "DISP-ADDITIONAL-SANDBOX-TOOL",
+      spec: "spec/2_dispatcher.md#launching-by-repository",
+      sentences: [
+        "The sandbox compute tool is a separate capability, not a dispatcher tool.",
+        "An additional sandbox requires a [compute lease](6_capabilities.md#leases) against the requesting session's grant, gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, and checks out its code via Git.",
+        "The dispatcher reports completion or failure to the requesting session."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): multi-sandbox compute tool per session."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+DispatcherSteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

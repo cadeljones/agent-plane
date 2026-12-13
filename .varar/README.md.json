@@ -1,0 +1,51 @@
+{
+  "version": 3,
+  "oathPath": "README.md",
+  "sourceHash": "fnv1a:349d4246",
+  "examples": [
+    {
+      "name": "What's agent-plane?",
+      "status": "passed",
+      "lines": [
+        24,
+        25,
+        26,
+        27,
+        28
+      ]
+    },
+    {
+      "name": "Deploy an agent with one file",
+      "status": "passed",
+      "lines": [
+        34
+      ]
+    },
+    {
+      "name": "Paranoid security without terrible UX",
+      "status": "passed",
+      "lines": [
+        75
+      ]
+    },
+    {
+      "name": "Client-neutral",
+      "status": "passed",
+      "lines": [
+        89,
+        90,
+        91,
+        92
+      ]
+    },
+    {
+      "name": "Complete observability",
+      "status": "passed",
+      "lines": [
+        98,
+        99,
+        100
+      ]
+    }
+  ]
+}
