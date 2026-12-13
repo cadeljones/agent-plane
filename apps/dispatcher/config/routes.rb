@@ -4,6 +4,7 @@ Rails.application.routes.draw do
 
     resources :sessions, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do
       post :suspend, on: :member
+      post :pane, on: :member
     end
 
     resources :sandboxes, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do

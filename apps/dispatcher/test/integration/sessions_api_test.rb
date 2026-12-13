@@ -17,6 +17,71 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
   NEXT_OPERATION_ID = "d" * 32
   PANE_TOKEN = Base64.urlsafe_encode64(SecureRandom.random_bytes(64), padding: false)
 
+  test "the pane tunnel requires a current scoped placement and forwards only its broker token" do
+    with_broker(unix: true) do
+      path = "#{PATH}/#{SESSION_ID}/pane"
+      body = {harness_id: HARNESS_ID, input: "AA", offset: 4, eof: false}
+      post path, params: body, as: :json
+      assert_response :unauthorized
+      reply 200, receipt("running")
+      submit(sign_hosted)
+      assert_response :ok
+      @broker_requests.pop(true)
+      post path, params: body, headers: AUTH, as: :json
+      assert_response :service_unavailable
+
+      socket = Rails.application.config.x.dispatcher.broker_socket
+      pane = File.join(File.dirname(socket), "pane.sock")
+      configure("unix://#{socket}", "DISPATCHER_PANE_SOCKET" => pane)
+      post path, params: body.merge(harness_id: NEXT_HARNESS_ID), headers: AUTH, as: :json
+      assert_response :conflict
+      post path, params: body.merge(input: "invalid=="), headers: AUTH, as: :json
+      assert_response :bad_request
+      assert @broker_requests.empty?
+      reply 200, receipt("running", id: NEXT_HARNESS_ID).merge("pane_token" => PANE_TOKEN)
+      post path, params: body, headers: AUTH, as: :json
+      assert_response :bad_gateway
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+      reply 200, receipt("suspended")
+      post path, params: body, headers: AUTH, as: :json
+      assert_response :conflict
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+
+      frame = {"data" => "AQI", "offset" => 6, "closed" => false}
+      UNIXServer.open(pane) do |server|
+        [frame, frame.merge("offset" => 7), frame.merge("token" => PANE_TOKEN)].each do |response_frame|
+          reply 200, receipt("running").merge("pane_token" => PANE_TOKEN)
+          exchange = Thread.new do
+            Timeout.timeout(5) do
+              client = server.accept
+              head = client.gets("\r\n\r\n")
+              input = client.read(Integer(head[/content-length: (\d+)/i, 1]))
+              payload = JSON.generate(response_frame)
+              client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n#{payload}")
+              [head, input]
+            ensure
+              client&.close
+            end
+          end
+          post path, params: body, headers: AUTH, as: :json
+          head, input = exchange.value
+          assert_match(%r{POST /v1/harnesses/#{HARNESS_ID}/pane HTTP/1.1}, head)
+          assert_includes head, "Bearer #{PANE_TOKEN}"
+          refute_includes head, OPERATOR_TOKEN
+          assert_equal body.except(:harness_id).stringify_keys, JSON.parse(input)
+          assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+          if response_frame == frame
+            assert_response :ok
+            assert_equal frame, response.parsed_body
+          else
+            assert_response :bad_gateway
+          end
+          refute_includes response.body, PANE_TOKEN
+        end
+      end
+    end
+  end
+
   test "launches and inspects a harness-only session, persisting signed metadata but no credentials" do
     with_broker(unix: true) do
       token = sign_hosted

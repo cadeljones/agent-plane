@@ -6,13 +6,18 @@ class DispatcherConfiguration
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
   REPOSITORY = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9_.-]{1,100}\z/
 
-  attr_reader :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key
+  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key
 
   def initialize(env)
     @operator_token = token(env, "DISPATCHER_OPERATOR_TOKEN")
     @broker_token = token(env, "DISPATCHER_BROKER_TOKEN")
     raise ArgumentError, "Dispatcher tokens must differ" if @operator_token == @broker_token
     configure_broker(required(env, "DISPATCHER_BROKER_URL"))
+    if env.key?("DISPATCHER_PANE_SOCKET")
+      @pane_socket = required(env, "DISPATCHER_PANE_SOCKET")
+      raise ArgumentError, "Invalid pane socket" unless @pane_socket.start_with?("/") && @pane_socket != @broker_socket
+      Socket.sockaddr_un(@pane_socket)
+    end
     @launch_bindings = {
       "aud" => required(env, "DISPATCHER_BROKER_ID"),
       "project" => required(env, "DISPATCHER_PROJECT"),

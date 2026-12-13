@@ -2,7 +2,7 @@ class SessionsController < OperatorController
   PAGE_SIZE = 100
 
   before_action :load_launch_token, only: %i[create suspend]
-  before_action :load_placement, only: %i[show suspend]
+  before_action :load_placement, only: %i[show suspend pane]
 
   rescue_from BrokerClient::Unconfirmed do
     Rails.logger.warn("Broker did not confirm hosted session request")
@@ -26,6 +26,22 @@ class SessionsController < OperatorController
   def suspend
     HostedLaunch.verify_suspend!(@launch_token, configuration, @placement)
     render json: @placement.record_result!(broker.suspend_harness(@placement.harness_id, @launch_token))
+  end
+
+  def pane
+    return render_error("pane_unavailable", 503) unless configuration.pane_socket
+    return render_error("invalid_request", 400) unless request.media_type == "application/json" && request.query_string.empty?
+
+    frame = PaneExchange.new(request.body)
+    unless frame.harness_id == @placement.harness_id && @placement.status == "running"
+      return render_error("operation_conflict", 409)
+    end
+    token = broker.pane_token(@placement.harness_id)
+    render json: frame.call(configuration.pane_socket, token)
+  rescue PaneExchange::Invalid
+    render_error("invalid_request", 400)
+  rescue PaneExchange::Unavailable
+    render_error("pane_unavailable", 502)
   end
 
   def index

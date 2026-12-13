@@ -70,6 +70,15 @@ class BrokerClient
     harness_result(*exchange(:get, "#{@harness_uri}/#{harness_id}"), expected_id: harness_id)
   end
 
+  def pane_token(harness_id)
+    status, body = exchange(:get, "#{@harness_uri}/#{harness_id}")
+    result = harness_result(status, body, expected_id: harness_id)
+    raise HostedPlacement::Conflict unless result.fetch("status") == "running"
+    token = body["pane_token"]
+    raise Unconfirmed unless token.is_a?(String) && /\A[A-Za-z0-9_-]{86}\z/.match?(token)
+    token
+  end
+
   def suspend_harness(harness_id, token)
     harness_result(*submit_launch("#{@harness_uri}/#{harness_id}/suspend", token), expected_id: harness_id,
       allowed_statuses: HARNESS_SUSPEND_STATUSES)
@@ -117,6 +126,7 @@ class BrokerClient
     transport = @socket ? {transport: "unix", addresses: [@socket]} : {}
     session = HTTPX.plugin(:stream).with(
       **transport, debug_level: 1, debug_redact: true, decompress_response_body: false,
+      http1_class: BoundedHttp1, max_response_body_size: MAX_REPLY_BYTES,
       timeout: {connect_timeout: 3, total_request_timeout: 25},
       headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"}
     )
