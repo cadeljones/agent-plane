@@ -6,9 +6,10 @@ class RuntimeClient
   Response = Data.define(:status, :body, :content_type)
   PATH = "http://localhost/v1/sandboxes"
   HARNESSES_PATH = "http://localhost/v1/harnesses"
-  HARNESS_TRANSPORT = {
+  PREVIEWS_PATH = "http://localhost/v1/previews"
+  BOUNDED_TRANSPORT = {
     debug: Logger.new(nil), body_threshold_size: Float::INFINITY, max_response_body_size: 4096,
-    http1_class: HarnessResponseHttp1, decompress_response_body: false
+    http1_class: BoundedResponseHttp1, decompress_response_body: false
   }.freeze
 
   def initialize(configuration)
@@ -28,39 +29,46 @@ class RuntimeClient
   end
 
   def create_harness(lease, harness_id:)
-    request(:post, HARNESSES_PATH, harness_id, harness: true, json: {lease: lease})
+    request(:post, HARNESSES_PATH, harness_id, kind: :harness, json: {lease: lease})
   end
 
   def show_harness(harness_id)
-    request(:get, "#{HARNESSES_PATH}/#{harness_id}", harness_id, harness: true)
+    request(:get, "#{HARNESSES_PATH}/#{harness_id}", harness_id, kind: :harness)
   end
 
   def suspend_harness(lease, harness_id:)
-    request(:post, "#{HARNESSES_PATH}/#{harness_id}/suspend", harness_id, harness: true, json: {lease: lease})
+    request(:post, "#{HARNESSES_PATH}/#{harness_id}/suspend", harness_id, kind: :harness, json: {lease: lease})
+  end
+
+  def connect_preview(body, preview_id:)
+    request(:post, PREVIEWS_PATH, preview_id, kind: :preview, body: body)
   end
 
   private
 
-  def request(method, url, placement_id, harness: false, **options)
+  def request(method, url, resource_id, kind: :sandbox, **options)
+    bounded = kind != :sandbox
     headers = {"Authorization" => @configuration.runtime_authorization, "Accept" => "application/json", "Connection" => "close"}
-    headers["Accept-Encoding"] = "identity" if harness
+    headers["Accept-Encoding"] = "identity" if bounded
+    headers["Content-Type"] = "application/json" if kind == :preview
     session = HTTPX.with(
       transport: "unix", addresses: [@configuration.runtime_socket],
       debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 30},
       headers: headers,
-      **(harness ? HARNESS_TRANSPORT : {})
+      **(bounded ? BOUNDED_TRANSPORT : {})
     )
     upstream = session.request(method, url, **options)
     return failure(:runtime_unavailable) if upstream.is_a?(HTTPX::ErrorResponse)
 
     if upstream.status == 200
       body = upstream.to_s
-      return harness_success(body, placement_id) if harness
-      return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, placement_id, output: method == :get)
+      return harness_success(body, resource_id) if kind == :harness
+      return preview_success(body, resource_id) if kind == :preview
+      return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, resource_id, output: method == :get)
 
       Response.new(200, body, "application/json")
     elsif (400..599).cover?(upstream.status)
-      return Response.new(upstream.status, JSON.generate(error: :runtime_rejected), "application/json") if harness
+      return Response.new(upstream.status, JSON.generate(error: :runtime_rejected), "application/json") if bounded
 
       content_type = upstream.headers["content-type"].to_s.split(";", 2).first
       Response.new(upstream.status, upstream.to_s, (content_type == "application/json") ? content_type : "text/plain")
@@ -85,6 +93,18 @@ class RuntimeClient
     end
 
     Response.new(200, JSON.generate(harness_id: harness_id, status: result.fetch("status")), "application/json")
+  rescue JSON::ParserError
+    failure(:invalid_runtime_response)
+  end
+
+  def preview_success(body, preview_id)
+    unless [Encoding::BINARY, Encoding::UTF_8, Encoding::US_ASCII].include?(body.encoding) && body.ascii_only? && !body.match?(%r{[/\\]})
+      return failure(:invalid_runtime_response)
+    end
+    expected = {"preview_id" => preview_id, "status" => "connected"}
+    return failure(:invalid_runtime_response) unless JSON.parse(body, allow_duplicate_key: false) == expected
+
+    Response.new(200, JSON.generate(expected), "application/json")
   rescue JSON::ParserError
     failure(:invalid_runtime_response)
   end
