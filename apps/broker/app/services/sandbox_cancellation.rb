@@ -1,0 +1,36 @@
+class SandboxCancellation
+  TYPE = "ap-cancel+jwt".freeze
+  SCOPE = %w[project compartment repository policy_revision].freeze
+  CLAIMS = (SCOPE + %w[aud sub iat exp]).sort.freeze
+  STATUSES = %w[running exited].freeze
+
+  def initialize(settings)
+    @settings = settings
+  end
+
+  def call(token, lease)
+    claims = CompactJws.verify(token, @settings.operator_key, type: TYPE, allow_comments: false)
+    now = Time.now.to_i
+    unless claims.is_a?(Hash) && claims.keys.sort == CLAIMS &&
+        claims["aud"] == @settings.broker_id && claims["sub"] == lease.sandbox_id &&
+        claims.slice(*SCOPE) == lease.attributes.slice(*SCOPE) && lease.session_id.nil? && lease.workspace_id.nil?
+      raise LaunchAuthorization::Invalid
+    end
+    issued, expiry = claims.values_at("iat", "exp")
+    unless issued.is_a?(Integer) && expiry.is_a?(Integer) && issued <= now && now < expiry && expiry - issued <= 60
+      raise LaunchAuthorization::Invalid
+    end
+
+    raise SandboxLaunch::OperationConflict unless lease.confirmed_at
+    return lease if lease.status == "exited"
+    raise SandboxLaunch::OperationConflict unless lease.status == "running" && lease.expires_at > now
+
+    grant = CompactJws.sign({"aud" => lease.runtime_id, "sub" => lease.sandbox_id, "iat" => now, "exp" => expiry},
+      @settings.lease_key, type: TYPE)
+    lease.confirm!(ProvisionerClient.new(@settings).cancel_sandbox(lease, grant))
+    raise ProvisionerClient::Unconfirmed unless STATUSES.include?(lease.status)
+    lease
+  rescue CompactJws::Invalid
+    raise LaunchAuthorization::Invalid
+  end
+end

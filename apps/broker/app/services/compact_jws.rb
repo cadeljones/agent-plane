@@ -9,7 +9,7 @@ module CompactJws
 
   class Invalid < StandardError; end
 
-  def self.verify(token, key, type: "JWT")
+  def self.verify(token, key, type: "JWT", allow_comments: true)
     raise Invalid unless token.is_a?(String) && token.bytesize <= MAX_LAUNCH_BYTES
 
     parts = token.split(".", -1)
@@ -17,9 +17,9 @@ module CompactJws
 
     header, payload, signature = parts.map { |part| Base64.urlsafe_decode64(part) }
     raise Invalid unless signature.bytesize == 64 && key.verify(nil, signature, parts.first(2).join("."))
-    raise Invalid unless parse_json(header) == HEADER.merge("typ" => type)
+    raise Invalid unless parse_json(header, allow_comments: allow_comments) == HEADER.merge("typ" => type)
 
-    parse_json(payload)
+    parse_json(payload, allow_comments: allow_comments)
   rescue ArgumentError, JSON::ParserError, OpenSSL::PKey::PKeyError
     raise Invalid
   end
@@ -29,8 +29,8 @@ module CompactJws
     "#{input}.#{encode(key.sign(nil, input))}"
   end
 
-  def self.parse_json(json)
-    JSON.parse(json, allow_duplicate_key: false, max_nesting: 4)
+  def self.parse_json(json, allow_comments: true)
+    JSON.parse(json, allow_comments: allow_comments, allow_duplicate_key: false, max_nesting: 4)
   end
 
   def self.encode(bytes)
