@@ -3,20 +3,98 @@ use crate::{
     hosted::{BROKER_HOST_KEY, Hosted},
     inference::GATEWAY_SOCKET,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixListener,
+        },
+    },
     path::Path,
-    process::Stdio,
+    process::{Child, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const SSH: &str = "/usr/bin/ssh";
+pub const STREAMLOCAL_PROBE: &str = "worker-streamlocal-probe";
+const PROBE_PREFIX: &str = ".ap-ssh-";
+const PROBE_RANDOM_LEN: usize = 12;
+const PROBE_SOCKET: &str = "socket";
+const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+const SSH_POLL: Duration = Duration::from_millis(100);
+
+fn stale_probe(home: &Path) -> Result<tempfile::TempDir> {
+    let probe = tempfile::Builder::new()
+        .prefix(PROBE_PREFIX)
+        .rand_bytes(PROBE_RANDOM_LEN)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(home)?;
+    drop(UnixListener::bind(probe.path().join(PROBE_SOCKET))?);
+    Ok(probe)
+}
+
+pub fn serve_streamlocal_probe(home: &Path) -> Result<()> {
+    let probe = stale_probe(home)?;
+    let name = probe
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid probe directory name")?;
+    {
+        let mut output = io::stdout().lock();
+        writeln!(output, "{name}")?;
+        output.flush()?;
+    }
+    let mut input = io::stdin().lock();
+    let mut fd = libc::pollfd {
+        fd: input.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut fd, 1, 60_000) } {
+        -1 => return Err(io::Error::last_os_error()).context("waiting for probe cleanup"),
+        0 => bail!("timed out waiting for probe cleanup"),
+        _ => ensure!(input.read(&mut [0])? == 0, "unexpected probe input"),
+    }
+    probe.close().context("removing worker socket probe")
+}
+
+fn probe_name(ready: &str) -> Result<Option<&str>> {
+    let Some(name) = ready.strip_suffix('\n') else {
+        return Ok(None);
+    };
+    ensure!(
+        name.strip_prefix(PROBE_PREFIX).is_some_and(|suffix| {
+            suffix.len() == PROBE_RANDOM_LEN && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        }),
+        "invalid worker socket probe reply"
+    );
+    Ok(Some(name))
+}
+
+fn wait_ssh(ssh: &mut Child, timeout: Duration, operation: &str) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = ssh.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            ssh.kill()?;
+            ssh.wait()?;
+            bail!("{operation} timed out");
+        }
+        thread::sleep(SSH_POLL);
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +239,89 @@ impl Worker {
         options
     }
 
+    pub fn check_streamlocal_unlink(&self, dir: &Path) -> Result<()> {
+        self.probe_streamlocal_unlink(dir).context(
+            "worker reverse Unix socket check failed; use an updated worker ap and configure the worker sshd with AllowStreamLocalForwarding yes and StreamLocalBindUnlink yes",
+        )
+    }
+
+    fn probe_streamlocal_unlink(&self, dir: &Path) -> Result<()> {
+        let scratch = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let control = scratch.path().join("control");
+        let ready = scratch.path().join("ready");
+        let mut master = command(dir, SSH)
+            .args(self.options())
+            .args(["-M", "-S"])
+            .arg(&control)
+            .arg(&self.host)
+            .args([&self.ap, "--home", &self.home, STREAMLOCAL_PROBE])
+            .stdin(Stdio::piped())
+            .stdout(File::create(&ready)?)
+            .spawn()
+            .context("starting worker socket probe")?;
+
+        let result = (|| {
+            let deadline = Instant::now() + SSH_PROBE_TIMEOUT;
+            let name = loop {
+                if let Some(status) = master.try_wait()? {
+                    bail!("worker socket probe exited before becoming ready: {status}");
+                }
+                let mut reply = String::new();
+                File::open(&ready)?.take(128).read_to_string(&mut reply)?;
+                if let Some(name) = probe_name(&reply)?
+                    && control.exists()
+                {
+                    break name.to_owned();
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "waiting for worker socket probe timed out"
+                );
+                thread::sleep(SSH_POLL);
+            };
+            let forward = format!(
+                "{}/{name}/{PROBE_SOCKET}:{}",
+                self.home,
+                scratch.path().join("unused").display()
+            );
+            let mut ssh = command(dir, SSH)
+                .args(self.options())
+                .arg("-S")
+                .arg(&control)
+                .args(["-O", "forward", "-R", &forward, &self.host])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .context("requesting worker socket probe forward")?;
+            let status = wait_ssh(&mut ssh, SSH_PROBE_TIMEOUT, "worker socket probe forward")?;
+            ensure!(
+                status.success(),
+                "sshd refused to replace the stale probe socket: {status}"
+            );
+            Ok(())
+        })();
+
+        drop(master.stdin.take());
+        let cleanup = wait_ssh(
+            &mut master,
+            SSH_PROBE_TIMEOUT,
+            "worker socket probe cleanup",
+        )
+        .and_then(|status| {
+            ensure!(
+                status.success(),
+                "worker socket probe cleanup exited with {status}"
+            );
+            Ok(())
+        });
+        if let (Err(probe), Err(cleanup)) = (&result, &cleanup) {
+            bail!("{probe:#}; {cleanup:#}");
+        }
+        result.and(cleanup)
+    }
+
     pub fn enroll(&self, dir: &Path) -> Result<()> {
         let bytes = serde_json::to_vec(&Enrollment::load(dir, BROKER_HOST_KEY)?)?;
         let mut ssh = command(dir, SSH)
@@ -183,18 +344,7 @@ impl Worker {
             .take()
             .context("missing SSH input")?
             .write_all(&bytes);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-        let status = loop {
-            if let Some(status) = ssh.try_wait()? {
-                break status;
-            }
-            if std::time::Instant::now() >= deadline {
-                ssh.kill()?;
-                ssh.wait()?;
-                anyhow::bail!("worker enrollment timed out");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
+        let status = wait_ssh(&mut ssh, Duration::from_secs(600), "worker enrollment")?;
         ensure!(
             status.success(),
             "worker enrollment failed; check the pinned SSH connection, worker installation and existing enrollment"
@@ -225,5 +375,23 @@ impl Worker {
         }
         args.push(self.host.clone());
         json!({"command":SSH,"args":args})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_name;
+
+    #[test]
+    fn probe_name_allows_only_a_generated_directory_component() {
+        assert_eq!(
+            probe_name(".ap-ssh-aZ0123456789\n").unwrap(),
+            Some(".ap-ssh-aZ0123456789")
+        );
+        assert_eq!(probe_name(".ap-ssh-aZ0").unwrap(), None);
+        for byte in ['/', ':', '$', '%', '\\', '.', ' ', '\n'] {
+            assert!(probe_name(&format!(".ap-ssh-aZ012345678{byte}\n")).is_err());
+        }
+        assert!(probe_name("runtime/gateway.sock\n").is_err());
     }
 }
