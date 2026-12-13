@@ -1529,7 +1529,6 @@ fn resume_abandon_checks_the_signed_lease_and_scoped_current_session_without_pos
         failure(lab.finish_without_another_request(child), message);
         assert_eq!(fs::read(&pending).unwrap(), original);
     }
-    // Dispatcher allows a replacement to change the interface, but replay must not attach to it.
     let mut replacement = standalone_pi("running");
     replacement["harness_id"] = json!(NEXT_HARNESS);
     replacement["resume_from"] = json!(HARNESS);
@@ -1630,7 +1629,6 @@ fn resume_structured_input_fences_lost_history_while_the_first_poll_is_in_flight
         serde_json::from_str::<Value>(&body).unwrap(),
         pane_input(HARNESS, Some(0), input, false)
     );
-    // The runtime rejects offsets before the retained history before writing input.
     respond(
         request,
         "409 Conflict",
@@ -1926,7 +1924,6 @@ fn resume_live_harness_attaches_without_locking_or_consuming_an_unrelated_worksp
     let (post, _) = lab.request("POST /v1/sandboxes");
     let pending = lab.home.path().join(PENDING);
     let original = fs::read(&pending).unwrap();
-    // The unrelated client still holds the POST lock while its request is in flight.
     let current = hosted(SESSION, "running", "pi", "rpc");
     let child = lab.resume(SESSION, false);
     session_status(&lab, SESSION, "200 OK", current.clone());

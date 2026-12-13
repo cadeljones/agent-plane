@@ -459,7 +459,6 @@ pub(super) fn hosted_workspace(
     new: bool,
 ) -> Result<String> {
     if let Some(prior) = prior {
-        // Preserve exact replay for this session; the locked path rereads the record.
         let pending = load_pending::<PendingPost>(home, PENDING)?;
         let own_post = pending
             .map(|pending| pending.signed_workspace())
@@ -490,7 +489,6 @@ pub(super) fn hosted_workspace(
     if new {
         return post_workspace(home, config, dispatcher, session, None);
     }
-    // Recheck under the POST lock before acting on a workspace that needs a wake.
     match discover_workspace(dispatcher, session, prior)? {
         Some((id, SandboxStatus::Running)) => report_running_workspace(id),
         Some((

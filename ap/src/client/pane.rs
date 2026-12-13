@@ -308,7 +308,6 @@ pub(super) fn attach(
         }
         if !input.is_empty() || eof {
             sent_input |= !input.is_empty();
-            // Fence structured writes at byte zero until output continuity is established.
             let offset = if tui {
                 output.offset
             } else {
