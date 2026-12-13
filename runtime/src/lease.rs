@@ -104,7 +104,7 @@ fn github_name(name: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
 
-fn signed<T: DeserializeOwned>(token: &str, key: &VerifyingKey, typ: &str) -> Result<T> {
+pub fn signed<T: DeserializeOwned>(token: &str, key: &VerifyingKey, typ: &str) -> Result<T> {
     let (message, signature) = token
         .rsplit_once('.')
         .ok_or_else(|| anyhow::anyhow!("missing signature"))?;
@@ -151,13 +151,18 @@ impl Lease {
             },
             "expected one command or workspace"
         );
-        let issued_at = Duration::from_secs(lease.iat);
-        let wait = issued_at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?);
-        ensure!(wait <= Duration::from_secs(2), "lease issued in the future");
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-            ensure!(lease.iat <= now()?, "lease not yet valid");
-        }
+        wait_for_issue(lease.iat).await?;
         Ok(lease)
     }
+}
+
+pub async fn wait_for_issue(iat: u64) -> Result<()> {
+    let issued_at = Duration::from_secs(iat);
+    let wait = issued_at.saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?);
+    ensure!(wait <= Duration::from_secs(2), "lease issued in the future");
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+        ensure!(iat <= now()?, "lease not yet valid");
+    }
+    Ok(())
 }

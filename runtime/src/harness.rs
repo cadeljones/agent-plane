@@ -1,0 +1,482 @@
+pub(crate) mod pane;
+mod relay;
+
+use crate::{
+    Config, Launch, Runtime, engine, internal,
+    lease::{self, LifecycleGrant, valid_id},
+    machine::{self, Output},
+    reservations::{Allocation, Claim, Completion, Kind, durable, ending, read_result, reconcile},
+    start, workspace,
+};
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json,
+    extract::{Path as RoutePath, State},
+    http::StatusCode,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tempfile::{NamedTempFile, TempDir};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+    time::sleep,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    aud: String,
+    jti: String,
+    sub: String,
+    session_id: String,
+    project: String,
+    compartment: String,
+    iat: u64,
+    exp: u64,
+    harness: String,
+    interface: String,
+    model_id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    sandbox_id: Option<String>,
+    cpus: u8,
+    memory_mib: u32,
+    sealed: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bootstrap {
+    generation: u64,
+    pane_token: String,
+    model_token: String,
+    tool_token: Option<String>,
+    workspace_token: Option<String>,
+}
+
+impl Grant {
+    async fn verify(signed: &str, key: &VerifyingKey, host: &str) -> Result<Self> {
+        let grant: Self = lease::signed(signed, key, "ap-harness+jwt")?;
+        ensure!(
+            grant.aud == host
+                && valid_id(&grant.jti)
+                && valid_id(&grant.sub)
+                && valid_id(&grant.session_id)
+                && grant.sandbox_id.as_deref().is_none_or(valid_id)
+                && [&grant.project, &grant.compartment]
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.len() <= 256),
+            "invalid placement binding"
+        );
+        ensure!(
+            matches!(
+                (grant.harness.as_str(), grant.interface.as_str()),
+                ("pi", "tui" | "rpc") | ("claude", "tui" | "stream-json")
+            ) && (1..=200).contains(&grant.model_id.len())
+                && grant.model_id.bytes().all(|b| b.is_ascii_graphic())
+                && grant.cpus == 1
+                && grant.memory_mib == 1536
+                && (80..=2048).contains(&grant.sealed.len())
+                && grant.exp > grant.iat
+                && grant.exp - grant.iat <= 3600,
+            "invalid harness grant"
+        );
+        lease::wait_for_issue(grant.iat).await?;
+        Ok(grant)
+    }
+
+    fn open(&self) -> Result<Bootstrap> {
+        let raw = fs::read_to_string("harnesses/host.key")?;
+        let hex = raw.strip_suffix('\n').unwrap_or(&raw);
+        ensure!(
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "invalid host key"
+        );
+        let mut key = [0u8; 32];
+        for (i, byte) in key.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)?;
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(&self.sealed)?;
+        let (nonce, msg) = bytes.split_at(12);
+        let aad = format!("ap-harness-v1:{}:{}", self.aud, self.sub);
+        let clear = Aes256Gcm::new(&key.into())
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("invalid bootstrap"))?;
+        let identity: Bootstrap =
+            serde_json::from_slice(&clear).context("invalid bootstrap fields")?;
+        let bound = self.sandbox_id.is_some();
+        let mut tokens = vec![&identity.pane_token, &identity.model_token];
+        tokens.extend(identity.tool_token.iter());
+        tokens.extend(identity.workspace_token.iter());
+        ensure!(
+            identity.generation > 0
+                && identity.tool_token.is_some() == bound
+                && identity.workspace_token.is_some() == bound
+                && tokens
+                    .iter()
+                    .all(|s| s.len() == 86 && URL_SAFE_NO_PAD.decode(s).is_ok()),
+            "invalid session credentials"
+        );
+        tokens.sort_unstable();
+        tokens.dedup();
+        ensure!(
+            tokens.len() == if bound { 4 } else { 2 },
+            "overlapping session credentials"
+        );
+        Ok(identity)
+    }
+
+    fn uuid(&self) -> String {
+        let id = &self.session_id;
+        format!(
+            "{}-{}-{}-{}-{}",
+            &id[..8],
+            &id[8..12],
+            &id[12..16],
+            &id[16..20],
+            &id[20..]
+        )
+    }
+}
+
+#[derive(Serialize)]
+pub struct Receipt {
+    harness_id: String,
+    status: &'static str,
+}
+
+type ApiResult = Result<Json<Receipt>, StatusCode>;
+
+pub async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
+    let grant = Grant::verify(&body.lease, &runtime.key, &runtime.config.host_id)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    grant.open().map_err(|_| StatusCode::FORBIDDEN)?;
+    let allocation = Allocation {
+        sub: &grant.sub,
+        jti: &grant.jti,
+        cpus: grant.cpus,
+        memory_mib: grant.memory_mib,
+        exp: grant.exp,
+        kind: Kind::Harness(&grant.session_id),
+    };
+    start(&runtime, allocation, body)?;
+    status(State(runtime), RoutePath(grant.sub)).await
+}
+
+fn job_for(id: &str) -> Result<PathBuf, StatusCode> {
+    let job = Path::new("jobs").join(id);
+    if !valid_id(id) || !job.join("harness").is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(job)
+}
+
+pub async fn status(
+    State(runtime): State<Arc<Runtime>>,
+    RoutePath(id): RoutePath<String>,
+) -> ApiResult {
+    let job = job_for(&id)?;
+    let claim = Claim::read(&job).map_err(internal)?;
+    let status = match reconcile(&job, &claim, &runtime.boot).map_err(internal)? {
+        Some(r) if r.suspended => "suspended",
+        Some(_) => "exited",
+        None if !workspace::available(&job, &claim, &runtime.boot).map_err(internal)? => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        None if job.join("ready").is_file() => "running",
+        None => "starting",
+    };
+    Ok(Json(Receipt {
+        harness_id: id,
+        status,
+    }))
+}
+
+pub async fn suspend(
+    State(runtime): State<Arc<Runtime>>,
+    RoutePath(id): RoutePath<String>,
+    Json(body): Json<Launch>,
+) -> ApiResult {
+    LifecycleGrant::verify(
+        &body.lease,
+        &runtime.key,
+        &runtime.config.host_id,
+        &id,
+        "ap-harness-suspend+jwt",
+    )
+    .map_err(|_| StatusCode::FORBIDDEN)?;
+    let job = job_for(&id)?;
+    if !ending(&job).map_err(internal)? {
+        durable(&File::create(job.join("suspend")).map_err(internal)?).map_err(internal)?;
+    }
+    status(State(runtime), RoutePath(id)).await
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Owner {
+    session_id: String,
+    project: String,
+    compartment: String,
+    harness: String,
+    model_id: String,
+    sandbox: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Transcript {
+    owner: Owner,
+    generation: u64,
+    placement: String,
+    data: engine::State,
+}
+
+fn acquire(job: &Path, grant: &Grant, generation: u64) -> Result<PathBuf> {
+    let _gate = engine::try_gate(job)?.context("placement finalizing")?;
+    ensure!(
+        !ending(job)? && lease::now()? < grant.exp,
+        "placement ended"
+    );
+    let sessions = env::current_dir()?.join("sessions");
+    let root = engine::open_directory(&sessions)?;
+    root.try_lock()?;
+    let dir = sessions.join(&grant.session_id);
+    let owner = Owner {
+        session_id: grant.session_id.clone(),
+        project: grant.project.clone(),
+        compartment: grant.compartment.clone(),
+        harness: grant.harness.clone(),
+        model_id: grant.model_id.clone(),
+        sandbox: grant.sandbox_id.is_some(),
+    };
+    let data = dir.join("data");
+    match engine::open_directory(&dir) {
+        Ok(lock) => {
+            let mut record: Transcript = serde_json::from_slice(&fs::read(dir.join("placement"))?)?;
+            ensure!(
+                record.owner == owner
+                    && record.generation < generation
+                    && valid_id(&record.placement)
+                    && read_result(&job.with_file_name(&record.placement))?.is_some(),
+                "busy or superseded transcript"
+            );
+            record.data.open(&data)?;
+            record.generation = generation;
+            record.placement.clone_from(&grant.sub);
+            let mut file = NamedTempFile::new_in(&dir)?;
+            serde_json::to_writer(&mut file, &record)?;
+            durable(file.as_file())?;
+            file.persist(dir.join("placement"))?;
+            durable(&lock)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let pending = TempDir::new_in(&sessions)?;
+            let volume = pending.path().join("data");
+            fs::create_dir(&volume)?;
+            let record = Transcript {
+                owner,
+                generation,
+                placement: grant.sub.clone(),
+                data: engine::State::record(&volume)?,
+            };
+            let file = File::create_new(pending.path().join("placement"))?;
+            serde_json::to_writer(&file, &record)?;
+            durable(&file)?;
+            durable(&File::open(pending.path())?)?;
+            fs::rename(pending.path(), &dir)?;
+            durable(&root)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(data)
+}
+
+pub async fn supervise(
+    job: &Path,
+    config: &Config,
+    key: &VerifyingKey,
+    signed: &str,
+) -> Result<Completion> {
+    let grant = Grant::verify(signed, key, &config.host_id).await?;
+    ensure!(
+        job.ends_with(&grant.sub) && fs::read_to_string(job.join("harness"))? == grant.session_id,
+        "mismatched harness placement"
+    );
+    let identity = grant
+        .open()
+        .map_err(|_| anyhow::anyhow!("invalid harness identity"))?;
+    let deadline = UNIX_EPOCH + Duration::from_secs(grant.exp);
+    tokio::select! {
+        biased;
+        _ = machine::expiry(deadline) => bail!("harness lease expired"),
+        result = run(job,config,&grant,identity,deadline) => result,
+    }
+}
+
+async fn run(
+    job: &Path,
+    config: &Config,
+    grant: &Grant,
+    identity: Bootstrap,
+    deadline: SystemTime,
+) -> Result<Completion> {
+    let root = env::current_dir()?;
+    let bundle = root.join("harnesses");
+    let image = bundle.join(format!("{}.tar", grant.harness));
+    let boot = bundle.join("boot");
+    ensure!(
+        boot.join("ap-harness-guest").is_file() && image.is_file(),
+        "missing trusted harness bundle"
+    );
+    ensure!(
+        !root.as_os_str().as_encoded_bytes().contains(&b':'),
+        "invalid harness mount path"
+    );
+    let home = engine::State::path(job);
+    let data = acquire(job, grant, identity.generation)?;
+    let settings = home.join("config");
+    fs::create_dir(&settings)?;
+    let model_url = if grant.harness == "pi" {
+        "http://127.0.0.1:18267/v1"
+    } else {
+        "http://127.0.0.1:18267"
+    };
+    let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":grant.sandbox_id.is_some(),"model_id":grant.model_id,"model_url":model_url});
+    fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
+    let mut vm = machine::command(job, &config.smolvm);
+    let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
+    ensure!(seconds > 0, "lease too short");
+    vm.args(["machine", "run", "--image"])
+        .arg(image)
+        .args([
+            "--cpus",
+            "1",
+            "--mem",
+            "1536",
+            "--storage",
+            "2",
+            "--overlay",
+            "2",
+            "--user",
+            "0",
+            "--timeout",
+            &format!("{seconds}s"),
+            "-i",
+        ])
+        .args([
+            "-v",
+            &format!("{}:/boot-ap:ro", boot.display()),
+            "-v",
+            &format!("{}:/config:ro", settings.display()),
+            "-v",
+            &format!("{}:/data:rw", data.display()),
+        ]);
+    if grant.interface == "tui" {
+        vm.arg("-t");
+    }
+    let sockets = tempfile::Builder::new()
+        .prefix("ap-harness-")
+        .tempdir_in("/tmp")?;
+    let control = UnixListener::bind(sockets.path().join("control"))?;
+    vm.args([
+        "--mount-socket",
+        &format!(
+            "{}/control:/run/agent-plane/control.sock",
+            sockets.path().display()
+        ),
+    ]);
+    let _model = relay::model(&mut vm, sockets.path(), grant, identity.model_token)?;
+    let _tools = match (
+        grant.sandbox_id.as_ref(),
+        identity.workspace_token,
+        identity.tool_token,
+    ) {
+        (Some(id), Some(workspace_token), Some(tool_token)) => {
+            let endpoint =
+                workspace::endpoint(id, &grant.session_id, &grant.project, &grant.compartment)?;
+            fs::write(settings.join("session.token"), &tool_token)?;
+            Some(relay::tools(
+                &mut vm,
+                sockets.path(),
+                endpoint,
+                workspace_token,
+                tool_token,
+            )?)
+        }
+        (None, None, None) => None,
+        _ => bail!("invalid sandbox binding"),
+    };
+    let mut child = vm
+        .args([
+            "--",
+            "/boot-ap/ap-harness-guest",
+            &grant.harness,
+            &grant.interface,
+        ])
+        .spawn()?;
+    let stderr = child.stderr.take().context("missing harness stderr")?;
+    let _drain = tokio::spawn(machine::drain(stderr));
+    let mut pane = pane::Pane::start(
+        &mut child,
+        &Path::new("jobs").join(&grant.sub),
+        identity.pane_token,
+    )?;
+    let handshake = async {
+        let (mut guest, _) = control.accept().await?;
+        ensure!(guest.read_u8().await? == 1, "guest readiness failed");
+        Ok::<_, anyhow::Error>(guest)
+    };
+    let mut guest = tokio::select! {
+        status = child.wait() => bail!("harness boot failed: {}",status?),
+        result = handshake => result?,
+    };
+    {
+        let _gate = engine::try_gate(job)?.context("placement finalizing")?;
+        ensure!(
+            engine::vm_live(job)? && !ending(job)? && SystemTime::now() < deadline,
+            "guest stopped"
+        );
+        durable(&File::create_new(job.join("ready"))?)?;
+    }
+    let suspend = async {
+        while !job.join("suspend").try_exists()? {
+            sleep(Duration::from_millis(100)).await;
+        }
+        guest.write_u8(0).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        status = child.wait() => {
+            let code = status?.code().unwrap_or(125);
+            pane.finish().await?;
+            Ok(Completion::exited(Output{exit_code:code,stdout:String::new(),stderr:String::new()}))
+        }
+        result = suspend => {
+            result?;
+            ensure!(child.wait().await?.success(),"guest failed to suspend");
+            Ok(Completion::suspended())
+        }
+    }
+}

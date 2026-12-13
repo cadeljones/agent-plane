@@ -1,6 +1,6 @@
 use crate::{
     engine, internal,
-    lease::{self, Lease, valid_id},
+    lease::{self, valid_id},
     machine::Output,
     workspace,
 };
@@ -51,15 +51,30 @@ impl Claim {
         Ok(claim)
     }
 
-    pub fn matches(&self, lease: &Lease, signed: &str) -> bool {
+    pub fn matches(&self, signed: &str) -> bool {
         let digest: [u8; 32] = Sha256::digest(signed.as_bytes()).into();
-        self.digest == digest && self.jti == lease.jti && self.exp == lease.exp
+        self.digest == digest
     }
 }
 
 struct Live {
     job: PathBuf,
     claim: Claim,
+}
+
+pub struct Allocation<'a> {
+    pub sub: &'a str,
+    pub jti: &'a str,
+    pub exp: u64,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    pub kind: Kind<'a>,
+}
+
+pub enum Kind<'a> {
+    Command,
+    Workspace(&'a str),
+    Harness(&'a str),
 }
 
 pub struct Reservations {
@@ -242,15 +257,15 @@ impl Reservations {
 
     pub fn reserve(
         &mut self,
-        lease: &Lease,
+        lease: Allocation<'_>,
         signed: &str,
         max_cpus: u32,
         max_memory_mib: u32,
         supervisor: &Path,
     ) -> Result<Option<File>, StatusCode> {
-        let job = Path::new("jobs").join(&lease.sub);
+        let job = Path::new("jobs").join(lease.sub);
         let digest: [u8; 32] = Sha256::digest(signed.as_bytes()).into();
-        if let Some(existing) = self.operations.get(&lease.jti) {
+        if let Some(existing) = self.operations.get(lease.jti) {
             return if *existing == digest {
                 Ok(None)
             } else {
@@ -275,7 +290,7 @@ impl Reservations {
         }
         let pending = TempDir::new_in("pending").map_err(internal)?;
         let claim = Claim {
-            jti: lease.jti.clone(),
+            jti: lease.jti.to_owned(),
             digest,
             cpus: lease.cpus.into(),
             memory_mib: lease.memory_mib,
@@ -283,14 +298,8 @@ impl Reservations {
             exp: lease.exp,
             engine: engine::State::prepare(pending.path()).map_err(internal)?,
         };
-        let lock = prepare(
-            pending.path(),
-            &job,
-            &claim,
-            supervisor,
-            lease.workspace.as_ref().map(|w| w.id.as_str()),
-        )
-        .map_err(internal)?;
+        let lock =
+            prepare(pending.path(), &job, &claim, supervisor, lease.kind).map_err(internal)?;
         self.operations.insert(claim.jti.clone(), digest);
         self.live.push(Live { job, claim });
         durable(&File::open("jobs").map_err(internal)?).map_err(internal)?;
@@ -303,14 +312,19 @@ fn prepare(
     job: &Path,
     claim: &Claim,
     supervisor: &Path,
-    workspace: Option<&str>,
+    kind: Kind<'_>,
 ) -> Result<File> {
     let lock = File::create_new(path.join("active"))?;
     lock.try_lock()?;
     File::create_new(path.join("gate"))?;
-    if let Some(id) = workspace {
-        fs::write(path.join("workspace"), id)?;
-        durable(&File::open(path.join("workspace"))?)?;
+    let marker = match kind {
+        Kind::Workspace(id) => Some(("workspace", id)),
+        Kind::Harness(id) => Some(("harness", id)),
+        Kind::Command => None,
+    };
+    if let Some((name, id)) = marker {
+        fs::write(path.join(name), id)?;
+        durable(&File::open(path.join(name))?)?;
     }
     let file = File::create_new(path.join("claim"))?;
     serde_json::to_writer(&file, claim)?;

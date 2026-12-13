@@ -383,6 +383,23 @@ fn workspace_dir(job: &Path) -> Result<PathBuf> {
     Ok(runtime_dir(job)?.join("spaces").join(id))
 }
 
+pub fn endpoint(id: &str, session: &str, project: &str, compartment: &str) -> Result<PathBuf> {
+    ensure!(valid_id(id), "invalid workspace placement");
+    let job = Path::new("jobs").join(id);
+    let placement = Placement::read(&workspace_dir(&job)?)?;
+    ensure!(
+        placement.id == id
+            && placement.owner.session_id == session
+            && placement.owner.project == project
+            && placement.owner.compartment == compartment
+            && job.join("ready").is_file()
+            && !job.join("suspend").try_exists()?
+            && available(&job, &Claim::read(&job)?, &engine::boot_id()?)?,
+        "unavailable workspace"
+    );
+    tool_socket(&job)
+}
+
 fn tool_socket(job: &Path) -> Result<PathBuf> {
     Ok(runtime_dir(job)?
         .join("tools")
