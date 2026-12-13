@@ -184,29 +184,9 @@ impl ProcessIdentity {
     fn get(pid: i32) -> Result<Option<Self>> {
         ensure!(pid > 0, "invalid engine PID");
         #[cfg(target_os = "linux")]
-        let start = {
-            let stat = match fs::read(format!("/proc/{pid}/stat")) {
-                Ok(stat) => stat,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            let end = stat
-                .iter()
-                .rposition(|&b| b == b')')
-                .context("invalid process stat")?;
-            let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
-            let state = fields.next().context("missing process state")?;
-            let threads: u32 = fields
-                .nth(16)
-                .context("missing process thread count")?
-                .parse()?;
-            if matches!(state, "Z" | "X") && threads <= 1 {
-                return Ok(None);
-            }
-            fields
-                .nth(1)
-                .context("missing process start time")?
-                .parse()?
+        let start = match LinuxProcess::live(pid)? {
+            Some(process) => process.start,
+            None => return Ok(None),
         };
         #[cfg(target_os = "macos")]
         let start = {
@@ -272,6 +252,9 @@ pub fn vm_live(job: &Path) -> Result<bool> {
 }
 
 pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
+    if workspace {
+        return workspace_cli_clean(job);
+    }
     if let Some(cli) = ProcessIdentity::live(job, CLI)? {
         let group = unsafe { libc::getpgid(cli.pid) };
         if ProcessIdentity::get(cli.pid)?.as_ref() == Some(&cli) {
@@ -280,7 +263,7 @@ pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(!workspace || ProcessIdentity::live(job, WORKSPACE_CLI_GUARD)?.is_none())
+    Ok(true)
 }
 
 fn kill_group(group: i32) -> Result<()> {
@@ -291,7 +274,7 @@ fn kill_group(group: i32) -> Result<()> {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if error.raw_os_error() == Some(libc::EPERM) && !macos_group_live(group)? {
+        if error.raw_os_error() == Some(libc::EPERM) && !group_live(group)? {
             return Ok(());
         }
         return Err(error).context("terminating engine CLI process group");
@@ -299,13 +282,74 @@ fn kill_group(group: i32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxProcess {
+    group: i32,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProcess {
+    fn live(pid: i32) -> Result<Option<Self>> {
+        let stat = match fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let end = stat
+            .iter()
+            .rposition(|&b| b == b')')
+            .context("invalid process stat")?;
+        let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
+        let state = fields.next().context("missing process state")?;
+        let group = fields.nth(1).context("missing process group")?.parse()?;
+        let threads: u32 = fields
+            .nth(14)
+            .context("missing process thread count")?
+            .parse()?;
+        if matches!(state, "Z" | "X") && threads <= 1 {
+            return Ok(None);
+        }
+        let start = fields
+            .nth(1)
+            .context("missing process start time")?
+            .parse()?;
+        Ok(Some(Self { group, start }))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn group_live(group: i32) -> Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>()
+            && LinuxProcess::live(pid)?.is_some_and(|process| process.group == group)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "macos")]
-fn macos_group_live(group: i32) -> Result<bool> {
+fn group_live(group: i32) -> Result<bool> {
     let mut pids = vec![0i32; 16];
     loop {
         let bytes = std::mem::size_of_val(pids.as_slice()).try_into()?;
-        let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes) };
-        let count = usize::try_from(count).context("listing engine CLI process group")?;
+        let count = unsafe {
+            *libc::__error() = 0;
+            libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes)
+        };
+        if count <= 0 {
+            let error = io::Error::last_os_error();
+            ensure!(
+                count == 0 && error.raw_os_error() == Some(0),
+                "listing engine CLI process group: {error}"
+            );
+        }
+        let count = usize::try_from(count)?;
         if count < pids.len() {
             for &pid in &pids[..count] {
                 if ProcessIdentity::get(pid)?.is_some() {
@@ -450,34 +494,61 @@ fn run_workspace_cli(
         "workspace CLI deadline expired"
     );
     ensure!(
-        ProcessIdentity::live(job, WORKSPACE_CLI_GUARD)?.is_none()
-            && ProcessIdentity::live(job, CLI)?.is_none(),
-        "another workspace CLI is active"
+        workspace_cli_clean(job)?,
+        "previous workspace CLI cleanup is unconfirmed"
     );
-    for role in [CLI, WORKSPACE_CLI_GUARD] {
-        match fs::remove_file(job.join(role)) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
     ProcessIdentity::publish(job, WORKSPACE_CLI_GUARD)?;
-    let mut child = Command::new(entry)
+    let child = Command::new(entry)
         .arg(WORKSPACE_CLI_WORKER)
         .args(args)
         .process_group(0)
-        .spawn()?;
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            clear_workspace_cli(job)?;
+            return Err(error.into());
+        }
+    };
     drop(gate);
     let pid = child.id();
-    let completed = wait_for_cli(pid, deadline)?;
-    kill_group(pid.try_into()?)?;
+    let completed = wait_for_cli(job, pid, deadline)?;
+    let group = pid.try_into()?;
+    loop {
+        kill_group(group)?;
+        if !group_live(group)? {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
     let exit = child.wait()?;
-    ensure!(completed, "workspace CLI deadline expired");
+    let gate = File::open(job.join("gate"))?;
+    gate.lock()?;
+    clear_workspace_cli(job)?;
+    ensure!(completed, "workspace CLI interrupted");
     std::process::exit(exit.code().unwrap_or(125));
 }
 
-fn wait_for_cli(pid: u32, deadline: SystemTime) -> Result<bool> {
+fn workspace_cli_clean(job: &Path) -> Result<bool> {
+    Ok(!job.join(WORKSPACE_CLI_GUARD).try_exists()? && !job.join(CLI).try_exists()?)
+}
+
+fn clear_workspace_cli(job: &Path) -> Result<()> {
+    match fs::remove_file(job.join(CLI)) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_file(job.join(WORKSPACE_CLI_GUARD))?;
+    durable(&File::open(job)?)?;
+    Ok(())
+}
+
+fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime) -> Result<bool> {
     loop {
+        if ending(job)? {
+            return Ok(false);
+        }
         let Ok(left) = deadline.duration_since(SystemTime::now()) else {
             return Ok(false);
         };

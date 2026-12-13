@@ -130,10 +130,7 @@ pub async fn suspend(
         return status(State(runtime), RoutePath(id)).await;
     }
     let claim = Claim::read(&job).map_err(internal)?;
-    if !job.join("ready").is_file()
-        || !available(&job, &claim, &runtime.boot).map_err(internal)?
-        || ending(&job).map_err(internal)?
-    {
+    if !job.join("ready").is_file() || !available(&job, &claim, &runtime.boot).map_err(internal)? {
         return Err(StatusCode::CONFLICT);
     }
     File::create(job.join("suspend")).map_err(internal)?;
@@ -141,7 +138,10 @@ pub async fn suspend(
 }
 
 pub fn available(job: &Path, claim: &Claim, boot: &str) -> Result<bool> {
-    Ok(claim.boot == boot && crate::lease::now()? < claim.exp && supervisor_live(job)?)
+    Ok(claim.boot == boot
+        && crate::lease::now()? < claim.exp
+        && supervisor_live(job)?
+        && !ending(job)?)
 }
 
 pub async fn archive(
@@ -161,10 +161,10 @@ pub async fn archive(
     if !job.join("workspace").is_file() {
         return Err(StatusCode::NOT_FOUND);
     }
-    if !read_result(&job)
-        .map_err(internal)?
-        .is_some_and(|r| r.suspended)
-    {
+    let Some(result) = read_result(&job).map_err(internal)? else {
+        return Err(StatusCode::CONFLICT);
+    };
+    if !result.suspended && !job.join("ready").try_exists().map_err(internal)? {
         return Err(StatusCode::CONFLICT);
     }
     if job.join("archived").is_file() {

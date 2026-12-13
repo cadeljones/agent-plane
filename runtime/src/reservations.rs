@@ -130,7 +130,7 @@ pub fn read_result(job: &Path) -> Result<Option<Completion>> {
 }
 
 pub fn ending(job: &Path) -> Result<bool> {
-    Ok(job.join(RESULT).try_exists()? || job.join(PENDING_RESULT).try_exists()?)
+    Ok(job.join(PENDING_RESULT).try_exists()? || job.join(RESULT).try_exists()?)
 }
 
 fn stage_result(job: &Path, result: &Completion) -> Result<()> {

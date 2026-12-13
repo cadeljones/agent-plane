@@ -111,7 +111,7 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
         }
     }
     let status = match &result {
-        Some(result) if result.suspended && job.join("archived").is_file() => "archived",
+        Some(_) if is_workspace && job.join("archived").is_file() => "archived",
         Some(result) if result.suspended => "suspended",
         Some(_) => "exited",
         None if is_workspace && !job.join("ready").is_file() => "starting",

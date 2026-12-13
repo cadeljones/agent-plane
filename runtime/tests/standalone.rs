@@ -125,6 +125,23 @@ impl Server {
         body: &str,
         expected: u16,
     ) -> Value {
+        let (code, body) = self.http_response(socket, token, verb, path, body);
+        assert_eq!(code, expected, "{verb} {path}: {body}");
+        if expected == 200 {
+            serde_json::from_str(&body).unwrap()
+        } else {
+            Value::Null
+        }
+    }
+
+    fn http_response(
+        &self,
+        socket: &str,
+        token: &str,
+        verb: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
         let mut sock = UnixStream::connect(self.dir.path().join(socket)).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -132,16 +149,10 @@ impl Server {
         let mut result = String::new();
         sock.read_to_string(&mut result).unwrap();
         let (head, body) = result.split_once("\r\n\r\n").unwrap();
-        assert_eq!(
-            head.split_whitespace().nth(1).unwrap(),
-            expected.to_string(),
-            "{head}"
-        );
-        if expected == 200 {
-            serde_json::from_str(body).unwrap()
-        } else {
-            Value::Null
-        }
+        (
+            head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            body.to_owned(),
+        )
     }
 
     fn wait(&self) -> Value {
@@ -684,14 +695,23 @@ fn real_engine() -> PathBuf {
 fn wait_status(server: &Server, id: &str, status: &str) {
     let start = Instant::now();
     loop {
-        let data = server.request_for(TOKEN, id, None, 200);
-        if data["status"] == status {
-            return;
-        }
-        assert!(
-            data["status"] != "exited" && start.elapsed() < Duration::from_secs(100),
-            "{data}"
+        let (code, body) = server.http_response(
+            "runtime.sock",
+            TOKEN,
+            "GET",
+            &format!("/v1/sandboxes/{id}"),
+            "",
         );
+        if code == 200 {
+            let data: Value = serde_json::from_str(&body).unwrap();
+            if data["status"] == status {
+                return;
+            }
+            assert_ne!(data["status"], "exited", "{data}");
+        } else {
+            assert_eq!(code, 503, "{body}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(100), "{code}: {body}");
         sleep(Duration::from_millis(150));
     }
 }
@@ -768,7 +788,12 @@ case "$1:$2" in
         exec sleep 120
       fi
     fi;;
-  machine:stop) kill "$(cat vm.pid)";;
+  machine:stop)
+    if test -f "$events/fail-stop"; then
+      while ! test -f "$events/release-stop"; do sleep 0.02; done
+      exit 1
+    fi
+    kill "$(cat vm.pid)";;
   _boot-vm-owned:*)
     printf '%s\n' "$$" >vm.pid
     exec sleep 120;;
@@ -811,16 +836,27 @@ fn start_workspace(server: &Server, id: &str, previous: Option<&str>) {
     wait_status(server, id, "running");
 }
 
-fn workspace_result(server: &Server, id: &str) -> Value {
-    let result = server.dir.path().join("jobs").join(id).join("result");
+fn workspace_vmm(server: &Server) -> i32 {
+    fs::read_to_string(workspace_disk(server).join("vm.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn wait_for_file(path: &Path) {
     let start = Instant::now();
-    while !result.is_file() {
+    while !path.is_file() {
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "job {id} did not finalize"
+            "missing {path:?}"
         );
         sleep(Duration::from_millis(25));
     }
+}
+
+fn workspace_result(server: &Server, id: &str) -> Value {
+    wait_for_file(&server.dir.path().join("jobs").join(id).join("result"));
     server.request_for(TOKEN, id, None, 200)
 }
 
@@ -834,11 +870,7 @@ fn pending_wake_blocks_stale_archive_and_another_wake_until_its_vm_stops() {
     let wake = server.sign(&workspace_lease(WAKE, Some(ID), 6));
     server.request(TOKEN, Some(&wake), 200);
     let cli = wait_for_pids(&server.events.join("resume-cli"), 1)[0];
-    let vmm = fs::read_to_string(workspace_disk(&server).join("vm.pid"))
-        .unwrap()
-        .trim()
-        .parse::<i32>()
-        .unwrap();
+    let vmm = workspace_vmm(&server);
     lifecycle(&server, ID, "archive", 409);
     let supervisor = workspace_supervisor(&server, WAKE) as i32;
     assert_eq!(unsafe { libc::kill(supervisor, libc::SIGKILL) }, 0);
@@ -901,8 +933,8 @@ fn expired_ready_workspace_has_one_terminal_result_and_can_be_recovered() {
         sleep(Duration::from_millis(10));
     }
     assert_eq!(workspace_result(&server, ID), terminal);
-    lifecycle(&server, ID, "archive", 409);
     start_workspace(&server, WAKE, Some(ID));
+    lifecycle(&server, ID, "archive", 409);
     assert_eq!(
         fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
         "unpushed edits\n"
@@ -921,7 +953,10 @@ fn failed_fresh_checkout_reclaims_workspace_disk_but_failed_resume_keeps_it() {
         Some(&server.sign(&workspace_lease(ID, None, 30))),
         200,
     );
-    assert_eq!(workspace_result(&server, ID)["exit_code"], 125);
+    let failed = workspace_result(&server, ID);
+    assert_eq!(failed["exit_code"], 125);
+    assert_eq!(failed["workspace_ready"], false);
+    lifecycle(&server, ID, "archive", 409);
     assert!(!workspace_disk(&server).exists());
     fs::remove_file(server.events.join("fail-checkout")).unwrap();
 
@@ -942,6 +977,79 @@ fn failed_fresh_checkout_reclaims_workspace_disk_but_failed_resume_keeps_it() {
         "unpushed edits\n"
     );
     assert_eq!(lifecycle(&server, ID, "archive", 200)["status"], "archived");
+}
+
+#[test]
+fn archives_latest_ready_exited_workspace_after_a_failed_resume_without_another_wake() {
+    let (_dir, vm) = fake_workspace();
+    let mut server = one_slot(vm);
+    let signed = server.sign(&workspace_lease(ID, None, 30));
+    server.request(TOKEN, Some(&signed), 200);
+    wait_status(&server, ID, "running");
+    assert_eq!(
+        unsafe { libc::kill(workspace_vmm(&server), libc::SIGKILL) },
+        0
+    );
+    let mut terminal = workspace_result(&server, ID);
+    assert_eq!(terminal["status"], "exited");
+    assert_eq!(terminal["workspace_ready"], true);
+    let stored = job(&server).join("result");
+    let original = fs::read(&stored).unwrap();
+
+    fs::File::create(server.events.join("fail-resume")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(WAKE, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, WAKE)["workspace_ready"], false);
+    lifecycle(&server, WAKE, "archive", 409);
+    assert!(workspace_disk(&server).is_dir());
+
+    terminal["status"] = json!("archived");
+    terminal.as_object_mut().unwrap().remove("workspace_ready");
+    assert_eq!(lifecycle(&server, ID, "archive", 200), terminal);
+    assert!(!workspace_disk(&server).exists());
+    server.restart();
+    assert_eq!(lifecycle(&server, ID, "archive", 200), terminal);
+    assert_eq!(server.request(TOKEN, None, 200), terminal);
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200),
+        json!({"sandbox_id":ID,"status":"archived"})
+    );
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(NEXT, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, NEXT)["workspace_ready"], false);
+    assert_eq!(fs::read(stored).unwrap(), original);
+    assert!(!workspace_disk(&server).exists());
+}
+
+#[test]
+fn failed_workspace_stop_does_not_report_a_dead_tool_endpoint_as_running() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    start_workspace(&server, ID, None);
+    let vmm = workspace_vmm(&server);
+    let socket = server.dir.path().join("tools").join(ID);
+    assert!(UnixStream::connect(&socket).is_ok());
+    fs::File::create(server.events.join("fail-stop")).unwrap();
+    lifecycle(&server, ID, "suspend", 200);
+    fs::File::create(server.events.join("release-stop")).unwrap();
+    wait_for_file(&job(&server).join("pending-result"));
+    assert!(UnixStream::connect(socket).is_err());
+    assert!(!process_state(vmm).trim().is_empty());
+    assert!(!job(&server).join("result").exists());
+    server.request(TOKEN, None, 503);
+    lifecycle(&server, ID, "archive", 409);
+    let another = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&another), 503);
+    assert_eq!(unsafe { libc::kill(vmm, libc::SIGKILL) }, 0);
+    let exited = workspace_result(&server, ID);
+    assert_eq!(exited["status"], "exited");
+    assert_eq!(exited["workspace_ready"], true);
 }
 
 #[test]
@@ -1011,6 +1119,66 @@ fn lost_workspace_supervisor_reaps_create_group_and_failed_disk_on_restart() {
     let lease = server.sign(&workload(2, 1, 512));
     server.request(TOKEN, Some(&lease), 200);
     assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn lost_workspace_cli_guard_leaves_capacity_and_disk_reserved_when_cleanup_is_uncertain() {
+    let (_dir, vm) = fake_workspace();
+    let mut server = one_slot(vm);
+    fs::File::create(server.events.join("block-create")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 30))),
+        200,
+    );
+    let pids = wait_for_pids(&server.events.join("create-group"), 2);
+    let guard: Value =
+        serde_json::from_slice(&fs::read(job(&server).join("cli-guard")).unwrap()).unwrap();
+    let guard = guard["pid"].as_i64().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(guard, libc::SIGKILL) }, 0);
+    wait_for_process_stop(guard);
+    assert_eq!(unsafe { libc::kill(pids[0], libc::SIGKILL) }, 0);
+    wait_for_process_stop(pids[0]);
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, ID) as i32, libc::SIGKILL) },
+        0
+    );
+    server.restart();
+    wait_for_file(&job(&server).join("pending-result"));
+    assert_eq!(unsafe { libc::getpgid(pids[1]) }, pids[0]);
+    server.request(TOKEN, None, 503);
+    let another = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&another), 503);
+    assert_eq!(unsafe { libc::kill(pids[1], libc::SIGKILL) }, 0);
+    wait_for_process_stop(pids[1]);
+    server.request(TOKEN, Some(&another), 503);
+    assert!(!job(&server).join("result").exists());
+    assert!(workspace_disk(&server).is_dir());
+
+    let claim = job(&server).join("claim");
+    let mut prior: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    prior["boot"] = json!("00000000-0000-0000-0000-000000000000");
+    fs::write(claim, prior.to_string()).unwrap();
+    server.restart();
+    assert_eq!(workspace_result(&server, ID)["workspace_ready"], false);
+    assert!(!workspace_disk(&server).exists());
+    server.request(TOKEN, Some(&another), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+fn wait_for_process_stop(pid: i32) {
+    let start = Instant::now();
+    loop {
+        let state = process_state(pid);
+        if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "process {pid}: {state}"
+        );
+        sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
