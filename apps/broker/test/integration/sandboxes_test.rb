@@ -415,6 +415,10 @@ class SandboxesTest < PlacementsTest
     submit(workspace_launch(session, id))
     assert_response :ok
     failed = response.parsed_body.fetch("sandbox_id")
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(result.merge(sandbox_id: failed, workspace_ready: false, recover_from: "untrusted"))] }
+    get "/v1/sandboxes/#{failed}", headers: headers
+    assert_response :ok
+    assert_equal id, response.parsed_body.fetch("recover_from")
     travel 301.seconds
     submit(workspace_launch(session, failed))
     assert_error 409, "operation_conflict"
