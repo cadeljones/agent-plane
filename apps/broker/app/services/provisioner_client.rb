@@ -15,8 +15,13 @@ class ProvisionerClient
       @transport = {}
       @endpoint = uri.to_s
     end
+    @previews = @endpoint.delete_suffix("/sandboxes") + "/previews"
     @harnesses = @endpoint.delete_suffix("/sandboxes") + "/harnesses"
     @token = settings.provisioner_token
+  end
+
+  def connect_preview(preview, grant)
+    perform(:post, @previews, preview, 4096, json: {lease: grant})
   end
 
   def start_harness(lease)
@@ -70,6 +75,10 @@ class ProvisionerClient
     raise Unconfirmed unless reply.status == 200
 
     result = CompactJws.parse_json(reply.to_s)
+    if lease.is_a?(PreviewGrant)
+      raise Unconfirmed unless result == {"preview_id" => lease.preview_id, "status" => "connected"}
+      return result
+    end
     if lease.is_a?(HarnessLease)
       unless result.is_a?(Hash) && result.keys.sort == %w[harness_id status] &&
           result["harness_id"] == lease.harness_id && HarnessLease::TRANSITIONS.key?(result["status"])

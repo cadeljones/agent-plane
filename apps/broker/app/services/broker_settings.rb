@@ -10,7 +10,7 @@ class BrokerSettings
   LEASE_RANGE = 1..3600
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
-  attr_reader :host_key, :models, :gateway_token, :inference, :request_limit
+  attr_reader :preview_token, :host_key, :models, :gateway_token, :inference, :request_limit
   attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key
@@ -64,11 +64,21 @@ class BrokerSettings
       raise ArgumentError, "Missing inference route" if @inference.empty?
     end
     @inference.freeze
+    if env.key?("BROKER_PREVIEW_TOKEN")
+      @preview_token = service_token(env, "BROKER_PREVIEW_TOKEN")
+      unless /\A[0-9a-f]{64}\z/.match?(@preview_token) && ![@dispatcher_token, @provisioner_token, @gateway_token].include?(@preview_token)
+        raise ArgumentError, "Invalid or reused preview gateway token"
+      end
+    end
     @provisioner_uri = provisioner_uri_for(required(env, "BROKER_PROVISIONER_URL")).freeze
     @runtime_id = required(env, "BROKER_RUNTIME_ID")
     @operator_key = read_key(env, "BROKER_OPERATOR_PUBLIC_KEY_FILE", private_key: false)
     @lease_key = read_key(env, "BROKER_LEASE_PRIVATE_KEY_FILE", private_key: true)
     raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
+  end
+
+  def preview_identity
+    Digest::SHA256.hexdigest(operator_key.public_to_der + preview_token)
   end
 
   def handoff_key(session_id, harness_id)
