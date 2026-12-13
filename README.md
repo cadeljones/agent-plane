@@ -16,7 +16,7 @@ agent-plane was borne out of a vision that all of these agent usecases actually 
 
 * **A developer watching four Claude Code sessions on their laptop** wants agents to be inside a virtual machine, so they can control CPU/memory allocation and keep agents away from their plaintext secrets on their filesystem
 * **An automated reviewbot on a repository** needs access to MCP tools such as o11y providers in order to provide good feedback
-* **An issue triage bot** needs a place to stick it's compute sandbox when it's been triggered as the result of an incoming email message
+* **An issue triage bot** needs a place to stick its compute sandbox when it's been triggered as the result of an incoming email message
 * **A security vulnerability reproduction bot** needs substantial resources but also substantial controls, like network allowlisting
 
 And almost all of these _types_ of sessions need various features and controls, all of which are usually implemented ad-hoc, if at all:
@@ -31,7 +31,7 @@ agent-plane aims to be the agent backend for your entire organization, for every
 
 ## Deploy an agent with one file
 
-In agent-plane, an agent is defined by it's **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:
+In agent-plane, an agent is defined by its **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:
 
 ```yaml
 name: web-app-dev
@@ -51,20 +51,19 @@ repositories:
 
 grants:
   sandbox:
-    given: {cpu: 2, memory: 4GiB, surfaces: [owned]}
+    granted: {cpu: 2, memory: 4GiB, surfaces: [owned]}
     requestable: {cpu: 8, memory: 16GiB, surfaces: [owned]}
   github:
-    given: {repositories: [acme/web-app], actions: [read, push_branch, open_pr, comment]}
-  sentry:
-    given: {project: web-app, actions: [read]}
-  linear:
-    given: {team: WEB, actions: [read, comment]}
-  git:
     sandbox: true
-    given: {remote: github.com/acme/web-app, actions: [fetch, push_branch]}
+    env: GH_TOKEN
+    repositories: [acme/web-app]
+    permissions: {contents: write, pull_requests: write}
+  mcp:
+    granted: [sentry.list_issues, linear.list_issues, linear.create_comment]
+    requestable: [github.merge_pull_request]
 ```
 
-This session starts with all its `given` compute in one sandbox. It may ask an operator for up to 8 CPUs and 16 GiB total on owned hardware, but cannot ask for an elastic surface. See [grant policies](spec/6_capabilities.md#grant-policies).
+This session starts with all its `granted` compute in one sandbox. It may ask an operator for up to 8 CPUs and 16 GiB total on owned hardware, but cannot ask for an elastic surface. See [grant policies](spec/6_capabilities.md#grant-policies).
 
 Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a webhook) can launch a session using this template.
 
@@ -72,9 +71,9 @@ Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a w
 
 agent-plane brings a strong security model:
 
-* **Agents never see secrets**. Agents only get one secret: their own session identity. They present that identity to agent-planes LLM gateway, MCP proxy, or access broker in order to obtain additional privileges. Even then, the secret won't enter the LLM's sandbox or context: it's injected outside.
+* **Agents never see secrets**. Agents only get one secret: their own session identity. They present that identity to agent-plane's LLM gateway, MCP proxy, or access broker in order to obtain additional privileges. Even then, the secret won't enter the LLM's sandbox or context: it's injected outside.
 * **No more babysitting permission prompts**. You know exactly what tools are available to the agent at any time, so agents can act freely within boundaries.
-* **Agents can't touch their own logs**. The harness rounds outside the sandbox, so agents can't modify their own logss
+* **Agents can't touch their own logs**. The harness runs outside the sandbox, so agents can't modify their own logs.
 
 ## BYOC, anywhere
 
@@ -86,7 +85,7 @@ From the homelab, to infinitely scalable cloud sandboxes like Modal, anywhere yo
 
 agent-plane doesn't want to own the "client" layer of your agents. All of the following can be used with agent-plane backing the actual compute:
 
-1. Claude Code, Codex, OpenCode or Pi running on your local laptop (as a "head", with all tool calls running inside an agent-plane worker's "hands")
+1. Claude Code, Codex, OpenCode or Pi running on your local laptop (as a "head", with all tool calls running inside an agent-plane sandbox's "hands")
 2. ADEs like T3Code, bb, Orca, Herdr Paseo and Conductor
 3. Software factories like Fabro
 4. Messaging channels like Slack, Telegram, and Whatsapp.
