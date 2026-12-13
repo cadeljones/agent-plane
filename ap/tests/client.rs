@@ -546,6 +546,7 @@ fn workspace_clears_definitive_rejection_but_keeps_ambiguous_response() {
         );
         assert_eq!(pending.exists(), !cleared);
     }
+    let before = fs::read(&pending).unwrap();
     let recover = lab.workspace(&["recover"]);
     let (request, _) = lab.request("POST /v1/sandboxes");
     respond(
@@ -558,7 +559,7 @@ fn workspace_clears_definitive_rejection_but_keeps_ambiguous_response() {
         lab.finish_without_another_request(recover),
         "Dispatcher workspace start returned HTTP 409",
     );
-    assert!(!pending.exists());
+    assert_eq!(fs::read(&pending).unwrap(), before);
 }
 
 #[test]

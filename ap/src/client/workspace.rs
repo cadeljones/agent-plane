@@ -251,26 +251,25 @@ fn list_workspaces(dispatcher: &Dispatcher) -> Result<ExitCode> {
     }
 }
 
-fn definitive_rejection(response: reqwest::blocking::Response, replay: bool) -> bool {
+fn definitive_rejection(response: reqwest::blocking::Response) -> bool {
     #[derive(Deserialize)]
     struct Rejection {
         error: String,
     }
 
     let status = response.status().as_u16();
-    if (replay && status != 409) || !matches!(status, 400 | 401 | 403 | 409) {
+    if !matches!(status, 400 | 401 | 403 | 409) {
         return false;
     }
     let Ok(rejection) = read_json::<Rejection>(response, 1024) else {
         return false;
     };
     matches!(
-        (replay, status, rejection.error.as_str()),
-        (_, 409, "capacity_exhausted")
-            | (false, 400, "invalid_request")
-            | (false, 401, "unauthorized")
-            | (false, 403, "launch_not_authorized")
-            | (false, 409, "operation_conflict")
+        (status, rejection.error.as_str()),
+        (409, "capacity_exhausted" | "operation_conflict")
+            | (400, "invalid_request")
+            | (401, "unauthorized")
+            | (403, "launch_not_authorized")
     )
 }
 
@@ -295,7 +294,7 @@ fn launch_workspace(
     let status = response.status();
     if !status.is_success() {
         let error = DispatcherError::Status(status).for_operation(operation);
-        if definitive_rejection(response, replay) {
+        if !replay && definitive_rejection(response) {
             PendingPost::clear(home)?;
             return Err(error);
         }
