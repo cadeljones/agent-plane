@@ -22,8 +22,10 @@ use std::{
 use uuid::Uuid;
 
 mod pane;
+mod preview;
 mod session;
 mod workspace;
+pub use preview::{Preview, preview};
 pub use session::{SessionCommand, session};
 pub use workspace::{Workspace, workspace};
 
@@ -40,6 +42,7 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 struct ClientConfig {
     dispatcher_url: String,
     models: Option<crate::hosted::Models>,
+    preview_origin: Option<String>,
     broker_id: String,
     project: String,
     compartment: String,

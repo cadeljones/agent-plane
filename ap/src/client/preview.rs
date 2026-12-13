@@ -1,0 +1,190 @@
+use super::{ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, valid_id};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::Signer;
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const PREVIEWS: &str = "/v1/previews";
+
+pub enum Preview<'a> {
+    Start(&'a str, &'a str, u16),
+    Revoke(&'a str, &'a str),
+    Login(&'a str, &'a str),
+}
+
+impl<'a> Preview<'a> {
+    pub fn parse(args: &'a [String]) -> Option<Self> {
+        match args {
+            [verb, session, sandbox, port]
+                if verb == "start" && valid_id(session) && valid_id(sandbox) =>
+            {
+                let port = port.parse::<u16>().ok()?;
+                (port >= 1024).then_some(Self::Start(session, sandbox, port))
+            }
+            [verb, session, id] if verb == "revoke" && valid_id(session) && valid_id(id) => {
+                Some(Self::Revoke(session, id))
+            }
+            [verb, id, nonce]
+                if verb == "login"
+                    && valid_id(id)
+                    && nonce.len() == 64
+                    && nonce
+                        .as_bytes()
+                        .iter()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+            {
+                Some(Self::Login(id, nonce))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connected {
+    preview_id: String,
+    sandbox_id: String,
+    port: u16,
+    audience: String,
+    expires_at: u64,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revoked {
+    preview_id: String,
+    status: String,
+}
+
+fn read_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Result<reqwest::blocking::Response>,
+) -> std::result::Result<T, DispatcherError> {
+    let response = response.map_err(DispatcherError::Request)?;
+    if response.status() != http::StatusCode::OK {
+        return Err(DispatcherError::Status(response.status()));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| DispatcherError::Body)?;
+    if bytes.len() > 4096 {
+        return Err(DispatcherError::OversizedBody);
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(DispatcherError::InvalidJson);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| DispatcherError::InvalidJson)
+}
+
+fn origin(config: &ClientConfig, id: &str) -> Result<String> {
+    let raw = config
+        .preview_origin
+        .as_deref()
+        .context("previews are not configured")?;
+    let url = reqwest::Url::parse(raw).context("invalid preview origin")?;
+    let domain = url.domain().context("preview origin requires a DNS name")?;
+    let local = url.scheme() == "http" && domain == "localhost" && url.port().is_some();
+    let remote = url.scheme() == "https" && domain.contains('.') && !domain.ends_with(".localhost");
+    ensure!(
+        (local || remote)
+            && url.port() != Some(0)
+            && raw == url.origin().ascii_serialization()
+            && domain.len() <= 220
+            && domain.split('.').all(|label| !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+        "invalid preview origin"
+    );
+    Ok(raw.replacen("://", &format!("://{id}."), 1))
+}
+
+pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode> {
+    let home = ClientHome::open(home, uid)?;
+    let config = home.config()?;
+    match operation {
+        Preview::Login(id, challenge) => {
+            let site = origin(&config, id)?;
+            let message = format!("ap-preview-view-v1\n{site}\n{challenge}");
+            let proof = home.signing_key()?.sign(message.as_bytes());
+            writeln!(
+                io::stderr().lock(),
+                "Enter this one-time response only at {site}"
+            )?;
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                URL_SAFE_NO_PAD.encode(proof.to_bytes())
+            )?;
+        }
+        Preview::Start(session, sandbox, port) => {
+            let id = Uuid::new_v4().simple().to_string();
+            let site = origin(&config, &id)?;
+            let dispatcher = Dispatcher::open(&home, &config)?;
+            let mut claims = config.bindings(60)?;
+            claims["jti"] = json!(id);
+            claims["sub"] = json!(sandbox);
+            claims["session_id"] = json!(session);
+            claims["port"] = json!(port);
+            claims["audience"] = json!("operator");
+            claims["lease_seconds"] = json!(LEASE_SECONDS);
+            let launch = home.sign(claims, "ap-preview-request+jwt")?;
+            writeln!(
+                io::stderr().lock(),
+                "Preview: {id}\nTo revoke: ap preview revoke {session} {id}"
+            )?;
+            let response = dispatcher.post(PREVIEWS, json!({ "launch": launch }).to_string());
+            let receipt: Connected =
+                read_response(response).map_err(|error| error.for_operation("preview"))?;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            ensure!(
+                receipt.preview_id == id
+                    && receipt.sandbox_id == sandbox
+                    && receipt.port == port
+                    && receipt.audience == "operator"
+                    && receipt.status == "connected"
+                    && (now + 1..=now + LEASE_SECONDS + 2).contains(&receipt.expires_at),
+                "invalid or expired preview receipt"
+            );
+            writeln!(
+                io::stderr().lock(),
+                "Expires in {} seconds",
+                receipt.expires_at - now
+            )?;
+            writeln!(io::stdout().lock(), "{site}/")?;
+        }
+        Preview::Revoke(session, id) => {
+            let dispatcher = Dispatcher::open(&home, &config)?;
+            let mut claims = config.bindings(60)?;
+            claims["sub"] = json!(id);
+            claims["session_id"] = json!(session);
+            let launch = home.sign(claims, "ap-preview-revoke+jwt")?;
+            let response = dispatcher.post(
+                &format!("{PREVIEWS}/{id}/revoke"),
+                json!({ "launch": launch }).to_string(),
+            );
+            let receipt: Revoked = read_response(response)
+                .map_err(|error| error.for_operation("preview revocation"))?;
+            ensure!(
+                receipt.preview_id == id && receipt.status == "revoked",
+                "invalid preview revocation receipt"
+            );
+            writeln!(io::stdout().lock(), "{id} revoked")?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
