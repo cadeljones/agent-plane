@@ -1,7 +1,14 @@
 mod container;
 
 use anyhow::{Context, Result, bail, ensure};
-use std::{env, io, net::UdpSocket, os::fd::AsRawFd, process::ExitCode, ptr, time::Duration};
+use std::{
+    env, io,
+    net::UdpSocket,
+    os::fd::AsRawFd,
+    process::ExitCode,
+    ptr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
@@ -85,6 +92,7 @@ async fn serve(mut command: Command, wait_for_editor: bool) -> Result<ExitCode> 
         .context("starting hosted harness")?;
     if let Some(editor) = editor {
         tokio::select! {
+            _ = control.read_u8() => bail!("guest stopped during startup"),
             status = harness.wait() => bail!("Pi exited before editor readiness: {}", status?),
             _ = terminate.recv() => bail!("guest terminated during startup"),
             result = timeout(Duration::from_secs(60), editor.accept()) => {
@@ -121,13 +129,27 @@ async fn serve(mut command: Command, wait_for_editor: bool) -> Result<ExitCode> 
     }
 }
 
+async fn expiry(deadline: Option<SystemTime>) {
+    let Some(deadline) = deadline else {
+        return std::future::pending().await;
+    };
+    while let Ok(left) = deadline.duration_since(SystemTime::now()) {
+        tokio::time::sleep(left.min(Duration::from_millis(250))).await;
+    }
+}
+
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (in_container, harness, interface) = match args.as_slice() {
-        ["container", harness, interface] => (true, *harness, *interface),
-        ["vm", harness, interface] | [harness, interface] => (false, *harness, *interface),
-        _ => bail!("expected [vm|container] harness interface"),
+    let (deadline, harness, interface) = match args.as_slice() {
+        ["container", harness, interface, expires] => {
+            let deadline = UNIX_EPOCH
+                .checked_add(Duration::from_secs(expires.parse()?))
+                .context("invalid lease expiry")?;
+            (Some(deadline), *harness, *interface)
+        }
+        ["vm", harness, interface] | [harness, interface] => (None, *harness, *interface),
+        _ => bail!("expected [vm] harness interface or container harness interface expiry"),
     };
     let (vm_uid, binary, argv): (_, _, &[&str]) = match (harness, interface) {
         ("pi", "tui" | "rpc") => (1000, "/usr/local/bin/node", &["/app/launch.mjs"]),
@@ -139,7 +161,7 @@ fn main() -> Result<ExitCode> {
         _ => bail!("unsupported hosted harness interface"),
     };
     let mut command = Command::new(binary);
-    if in_container {
+    if deadline.is_some() {
         container::check().context("validating hosted harness container")?;
         unsafe { libc::umask(0o077) };
         command.current_dir("/");
@@ -150,5 +172,11 @@ fn main() -> Result<ExitCode> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve(command, harness == "pi" && interface == "tui"))
+        .block_on(async {
+            tokio::select! {
+                biased;
+                _ = expiry(deadline) => bail!("harness lease expired"),
+                result = serve(command, harness == "pi" && interface == "tui") => result,
+            }
+        })
 }

@@ -104,6 +104,14 @@ fn mounts(mountinfo: &str) -> Result<()> {
 pub fn check() -> Result<()> {
     let (uid, gid) = unprivileged(&fs::read_to_string("/proc/self/status")?)?;
     loopback_only(&fs::read_to_string("/proc/net/dev")?)?;
+    let cpu = fs::read_to_string("/sys/fs/cgroup/cpu.max")?;
+    let (quota, period) = cpu.trim().split_once(' ').context("missing CPU limits")?;
+    ensure!(
+        quota.parse::<u64>()? == period.parse::<u64>()?
+            && fs::read_to_string("/sys/fs/cgroup/memory.max")?.trim() == "1610612736"
+            && fs::read_to_string("/sys/fs/cgroup/pids.max")?.trim() == "128",
+        "unexpected harness resource limits"
+    );
     mounts(&fs::read_to_string("/proc/self/mountinfo")?)?;
     for path in ["/data", "/tmp"] {
         let directory = fs::symlink_metadata(path)?;
