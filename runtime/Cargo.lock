@@ -52,6 +52,8 @@ dependencies = [
  "axum",
  "base64",
  "ed25519-dalek",
+ "http-body",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "libc",

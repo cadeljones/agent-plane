@@ -251,6 +251,18 @@ pub fn vm_live(job: &Path) -> Result<bool> {
     Ok(ProcessIdentity::live(job, VMM)?.is_some())
 }
 
+pub fn stop_harness_vmm(job: &Path) -> Result<()> {
+    if let Some(vmm) = ProcessIdentity::live(job, VMM)?
+        && unsafe { libc::kill(vmm.pid, libc::SIGKILL) } != 0
+    {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error).context("terminating harness VMM");
+        }
+    }
+    Ok(())
+}
+
 pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
     if workspace {
         return workspace_cli_clean(job);
@@ -455,6 +467,12 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
         gate.try_lock()?;
     }
     ensure!(!ending(job)?, "sandbox already terminated");
+    ensure!(
+        !job.join("harness").try_exists()?
+            || !job.join("suspend").try_exists()?
+            || job.join("ready").try_exists()?,
+        "harness boot canceled"
+    );
     claim.engine.open(&State::path(job))?;
     ensure!(
         boot || is_workspace == workspace_cli,

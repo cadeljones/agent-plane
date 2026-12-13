@@ -9,7 +9,9 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 ed25519-dalek = { version = "2.2", features = ["pem"] }
-hyper = { version = "1", features = ["client", "http1"] }
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

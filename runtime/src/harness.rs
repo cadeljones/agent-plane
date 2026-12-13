@@ -25,6 +25,7 @@ use std::{
     env,
     fs::{self, File},
     io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -231,7 +232,13 @@ pub async fn suspend(
     .map_err(|_| StatusCode::FORBIDDEN)?;
     let job = job_for(&id)?;
     if !ending(&job).map_err(internal)? {
-        durable(&File::create(job.join("suspend")).map_err(internal)?).map_err(internal)?;
+        let marker = File::options()
+            .create(true)
+            .append(true)
+            .open(job.join("suspend"))
+            .map_err(internal)?;
+        durable(&marker).map_err(internal)?;
+        durable(&File::open(&job).map_err(internal)?).map_err(internal)?;
     }
     status(State(runtime), RoutePath(id)).await
 }
@@ -254,15 +261,21 @@ struct Transcript {
     data: engine::State,
 }
 
-fn acquire(job: &Path, grant: &Grant, generation: u64) -> Result<PathBuf> {
+async fn acquire(job: &Path, grant: &Grant, generation: u64) -> Result<PathBuf> {
+    let sessions = env::current_dir()?.join("sessions");
+    let root = engine::open_directory(&sessions)?;
+    loop {
+        match root.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => sleep(Duration::from_millis(10)).await,
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
     let _gate = engine::try_gate(job)?.context("placement finalizing")?;
     ensure!(
         !ending(job)? && lease::now()? < grant.exp,
         "placement ended"
     );
-    let sessions = env::current_dir()?.join("sessions");
-    let root = engine::open_directory(&sessions)?;
-    root.try_lock()?;
     let dir = sessions.join(&grant.session_id);
     let owner = Owner {
         session_id: grant.session_id.clone(),
@@ -336,6 +349,13 @@ pub async fn supervise(
     }
 }
 
+async fn wait_for_suspend(job: &Path) -> Result<()> {
+    while !job.join("suspend").try_exists()? {
+        sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 async fn run(
     job: &Path,
     config: &Config,
@@ -356,7 +376,14 @@ async fn run(
         "invalid harness mount path"
     );
     let home = engine::State::path(job);
-    let data = acquire(job, grant, identity.generation)?;
+    let data = tokio::select! {
+        biased;
+        result = wait_for_suspend(job) => {
+            result?;
+            return Ok(Completion::suspended());
+        }
+        data = acquire(job, grant, identity.generation) => data?,
+    };
     let settings = home.join("config");
     fs::create_dir(&settings)?;
     let model_url = if grant.harness == "pi" {
@@ -367,6 +394,7 @@ async fn run(
     let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":grant.sandbox_id.is_some(),"model_id":grant.model_id,"model_url":model_url});
     fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
     let mut vm = machine::command(job, &config.smolvm);
+    vm.kill_on_drop(false);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
     ensure!(seconds > 0, "lease too short");
     vm.args(["machine", "run", "--image"])
@@ -397,9 +425,12 @@ async fn run(
     if grant.interface == "tui" {
         vm.arg("-t");
     }
+    let permissions = fs::Permissions::from_mode(0o700);
     let sockets = tempfile::Builder::new()
         .prefix("ap-harness-")
+        .permissions(permissions.clone())
         .tempdir_in("/tmp")?;
+    fs::set_permissions(sockets.path(), permissions)?;
     let control = UnixListener::bind(sockets.path().join("control"))?;
     vm.args([
         "--mount-socket",
@@ -429,6 +460,9 @@ async fn run(
         (None, None, None) => None,
         _ => bail!("invalid sandbox binding"),
     };
+    if job.join("suspend").try_exists()? {
+        return Ok(Completion::suspended());
+    }
     let mut child = vm
         .args([
             "--",
@@ -450,11 +484,19 @@ async fn run(
         Ok::<_, anyhow::Error>(guest)
     };
     let mut guest = tokio::select! {
+        biased;
+        result = wait_for_suspend(job) => {
+            result?;
+            return Ok(Completion::suspended());
+        }
         status = child.wait() => bail!("harness boot failed: {}",status?),
         result = handshake => result?,
     };
     {
         let _gate = engine::try_gate(job)?.context("placement finalizing")?;
+        if job.join("suspend").try_exists()? {
+            return Ok(Completion::suspended());
+        }
         ensure!(
             engine::vm_live(job)? && !ending(job)? && SystemTime::now() < deadline,
             "guest stopped"
@@ -462,9 +504,7 @@ async fn run(
         durable(&File::create_new(job.join("ready"))?)?;
     }
     let suspend = async {
-        while !job.join("suspend").try_exists()? {
-            sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_suspend(job).await?;
         guest.write_u8(0).await?;
         Ok::<_, anyhow::Error>(())
     };

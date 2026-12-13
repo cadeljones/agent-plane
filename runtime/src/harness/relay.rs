@@ -1,31 +1,69 @@
 use super::Grant;
 use anyhow::Result;
 use axum::{
-    Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, State},
     http::{
-        HeaderMap, Request, StatusCode,
+        HeaderMap, Method, Request, StatusCode,
         header::{AUTHORIZATION, CONTENT_TYPE},
     },
-    response::Response,
-    routing::post,
+    response::{IntoResponse, Response},
 };
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use hyper::{body::Incoming, client::conn::http1, server, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
+    convert::Infallible,
+    future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{UnixListener, UnixStream},
     process::Command,
-    sync::Semaphore,
-    task::JoinHandle,
-    time::timeout,
+    sync::{Semaphore, SemaphorePermit},
+    task::{JoinHandle, JoinSet},
+    time::{Timeout, timeout},
 };
+
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+
+type UpstreamConnection = http1::Connection<TokioIo<UnixStream>, Body>;
+
+struct UpstreamBody {
+    body: Incoming,
+    connection: Option<Pin<Box<Timeout<UpstreamConnection>>>>,
+}
+
+impl HttpBody for UpstreamBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Some(connection) = &mut self.connection
+            && connection.as_mut().poll(cx).is_ready()
+        {
+            self.connection = None;
+        }
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+}
 
 pub struct Listener(JoinHandle<std::io::Result<()>>);
 
@@ -71,15 +109,23 @@ pub async fn send(
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        tokio::spawn(async move {
-            if !matches!(timeout(Duration::from_secs(300), conn).await, Ok(Ok(()))) {
-                eprintln!("harness upstream disconnected");
+        let mut connection = Box::pin(timeout(CONNECTION_TIMEOUT, conn));
+        let mut connection_active = true;
+        let response = {
+            let send = sender.send_request(request);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                response = &mut send => response,
+                closed = &mut connection => {
+                    closed.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                    connection_active = false;
+                    send.await
+                }
             }
-        });
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+        };
         let mut result = Response::builder()
             .status(response.status())
             .header("Cache-Control", "no-store");
@@ -90,7 +136,10 @@ pub async fn send(
             result = result.header("content-length", length);
         }
         result
-            .body(Body::new(response.into_body()))
+            .body(Body::new(UpstreamBody {
+                body: response.into_body(),
+                connection: connection_active.then_some(connection),
+            }))
             .map_err(|_| StatusCode::BAD_GATEWAY)
     };
     timeout(Duration::from_secs(130), exchange)
@@ -98,23 +147,97 @@ pub async fn send(
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
 }
 
-async fn forward(
-    State(route): State<Arc<Route>>,
-    headers: HeaderMap,
-    body: Bytes,
+async fn forward<'a>(
+    route: &'a Route,
+    admitted: &OnceLock<SemaphorePermit<'a>>,
+    request: Request<Incoming>,
+    path: &str,
+    limit: usize,
 ) -> Result<Response, StatusCode> {
+    if request.uri().path() != path {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if request.method() != Method::POST {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
     if route
         .incoming
         .as_ref()
-        .is_some_and(|token| !authorized(&headers, token))
+        .is_some_and(|token| !authorized(request.headers(), token))
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let _permit = route
+    let permit = route
         .permits
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    admitted
+        .set(permit)
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let body = request.into_body();
+    if body.size_hint().lower() > limit as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let body = timeout(UPLOAD_TIMEOUT, Limited::new(body, limit).collect())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| {
+            if error.is::<LengthLimitError>() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })?
+        .to_bytes();
     send(&route.socket, &route.path, &route.token, body).await
+}
+
+async fn serve(
+    listener: UnixListener,
+    route: Route,
+    path: String,
+    limit: usize,
+) -> std::io::Result<()> {
+    let connection_limit = 2 * route.permits.available_permits();
+    let route = Arc::new(route);
+    let path: Arc<str> = path.into();
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if connections.len() < connection_limit => {
+                let (stream, _) = accepted?;
+                let route = route.clone();
+                let path = path.clone();
+                connections.spawn(async move {
+                    let admitted = OnceLock::new();
+                    let route = &*route;
+                    let admitted = &admitted;
+                    let path = &*path;
+                    let service = service_fn(move |request| async move {
+                        Ok::<_, Infallible>(
+                            forward(route, admitted, request, path, limit).await.into_response()
+                        )
+                    });
+                    let result = timeout(
+                        CONNECTION_TIMEOUT,
+                        server::conn::http1::Builder::new()
+                            .keep_alive(false)
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(10))
+                            .serve_connection(TokioIo::new(stream), service),
+                    ).await;
+                    if !matches!(result, Ok(Ok(()))) && admitted.get().is_some() {
+                        eprintln!("harness relay connection: {result:?}");
+                    }
+                });
+            }
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result {
+                    eprintln!("harness relay task: {error}");
+                }
+            }
+        }
+    }
 }
 
 fn mount(
@@ -131,13 +254,12 @@ fn mount(
         "--mount-socket",
         &format!("{}:/run/agent-plane/{name}.sock", socket.display()),
     ]);
-    let app = Router::new()
-        .route(path, post(forward))
-        .layer(DefaultBodyLimit::max(limit))
-        .with_state(Arc::new(route));
-    Ok(Listener(tokio::spawn(async move {
-        axum::serve(listener, app).await
-    })))
+    Ok(Listener(tokio::spawn(serve(
+        listener,
+        route,
+        path.to_owned(),
+        limit,
+    ))))
 }
 
 pub fn model(vm: &mut Command, home: &Path, grant: &Grant, token: String) -> Result<Listener> {
@@ -178,4 +300,133 @@ pub fn tools(
         permits: Semaphore::new(1),
     };
     mount(vm, home, "sandbox", "/v1/tools", route, 512 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    fn relay() -> (TempDir, Listener, UnixListener) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let upstream = dir.path().join("upstream");
+        let target = UnixListener::bind(&upstream).unwrap();
+        let listener = UnixListener::bind(dir.path().join("relay")).unwrap();
+        let route = Route {
+            socket: upstream,
+            path: "/target".into(),
+            token: "upstream-token".into(),
+            incoming: Some("local-token".into()),
+            permits: Semaphore::new(1),
+        };
+        let running = Listener(tokio::spawn(serve(listener, route, "/relay".into(), 16)));
+        (dir, running, target)
+    }
+
+    async fn request(dir: &Path, headers: &str, body: &str) -> BufReader<UnixStream> {
+        let mut client = UnixStream::connect(dir.join("relay")).await.unwrap();
+        client.write_all(format!("POST /relay HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer local-token\r\n{headers}\r\n{body}").as_bytes()).await.unwrap();
+        BufReader::new(client)
+    }
+
+    async fn headers(stream: &mut BufReader<UnixStream>) -> String {
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                return head;
+            }
+            head.push_str(&line);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_admits_before_buffering_and_times_out_stalled_upload() {
+        let (dir, _relay, _upstream) = relay();
+        let mut incomplete = request(
+            dir.path(),
+            "Content-Length: 5\r\nExpect: 100-continue\r\n",
+            "",
+        )
+        .await;
+        let interim = timeout(Duration::from_secs(2), headers(&mut incomplete))
+            .await
+            .unwrap();
+        assert!(interim.starts_with("HTTP/1.1 100 "), "{interim}");
+        incomplete.get_mut().write_all(b"ab").await.unwrap();
+        let mut other = request(dir.path(), "Content-Length: 4\r\n", "test").await;
+        let rejected = timeout(Duration::from_secs(2), headers(&mut other))
+            .await
+            .unwrap();
+        assert!(rejected.starts_with("HTTP/1.1 429 "), "{rejected}");
+        let expired = timeout(
+            UPLOAD_TIMEOUT + Duration::from_secs(2),
+            headers(&mut incomplete),
+        )
+        .await
+        .unwrap();
+        assert!(expired.starts_with("HTTP/1.1 408 "), "{expired}");
+        let mut too_big = request(
+            dir.path(),
+            "Transfer-Encoding: chunked\r\n",
+            "11\r\n12345678901234567\r\n0\r\n\r\n",
+        )
+        .await;
+        let rejected = timeout(Duration::from_secs(2), headers(&mut too_big))
+            .await
+            .unwrap();
+        assert!(rejected.starts_with("HTTP/1.1 413 "), "{rejected}");
+    }
+
+    #[tokio::test]
+    async fn relay_holds_admission_through_stream_completion_and_disconnect() {
+        let (dir, _relay, upstream) = relay();
+        timeout(Duration::from_secs(5), async {
+            for cancel in [false, true] {
+                let mut client = request(dir.path(), "Content-Length: 4\r\n", "test").await;
+                let (target, _) = upstream.accept().await.unwrap();
+                let mut target = BufReader::new(target);
+                let head = headers(&mut target).await;
+                assert!(head.starts_with("POST /target HTTP/1.1\r\n"));
+                assert!(head.contains("authorization: Bearer upstream-token\r\n"));
+                let mut upload = [0; 4];
+                target.read_exact(&mut upload).await.unwrap();
+                assert_eq!(&upload, b"test");
+                target
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
+                    .await
+                    .unwrap();
+                assert!(headers(&mut client).await.starts_with("HTTP/1.1 200 "));
+                let mut response = [0; 3];
+                client.read_exact(&mut response).await.unwrap();
+                assert_eq!(&response, b"abc");
+                let mut other = request(dir.path(), "Content-Length: 0\r\n", "").await;
+                assert!(headers(&mut other).await.starts_with("HTTP/1.1 429 "));
+                if cancel {
+                    drop(client);
+                    assert_eq!(target.read(&mut response).await.unwrap(), 0);
+                } else {
+                    target.get_mut().write_all(b"def").await.unwrap();
+                    client.read_exact(&mut response).await.unwrap();
+                    assert_eq!(&response, b"def");
+                    assert_eq!(client.read(&mut response).await.unwrap(), 0);
+                }
+            }
+            let mut client = request(dir.path(), "Content-Length: 0\r\n", "").await;
+            let (target, _) = upstream.accept().await.unwrap();
+            let mut target = BufReader::new(target);
+            headers(&mut target).await;
+            target
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(headers(&mut client).await.starts_with("HTTP/1.1 204 "));
+        })
+        .await
+        .unwrap();
+    }
 }

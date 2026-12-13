@@ -14,6 +14,7 @@ use std::{
     io,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -21,6 +22,7 @@ pub const MAX_CPUS: u32 = 8;
 pub const MAX_MEMORY_MIB: u32 = 16 * 1024;
 const PENDING_RESULT: &str = "pending-result";
 const RESULT: &str = "result";
+const SMOLVM_OWNER_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -157,6 +159,17 @@ fn stage_result(job: &Path, result: &Completion) -> Result<()> {
     Ok(())
 }
 
+fn stage_completion(job: &Path, claim: &Claim, result: &Completion) -> Result<()> {
+    if result.suspended && lease::now()? >= claim.exp {
+        stage_result(
+            job,
+            &Completion::exited(Output::failure("compute lease expired")),
+        )
+    } else {
+        stage_result(job, result)
+    }
+}
+
 pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -> Result<bool> {
     let Some(_gate) = engine::try_gate(job)? else {
         return Ok(false);
@@ -165,21 +178,41 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
         return Ok(true);
     }
     let workspace = job.join("workspace").try_exists()?;
-    if !workspace && same_boot && engine::vm_live(job)? {
-        return Ok(false);
-    }
+    let harness = job.join("harness").try_exists()?;
+    let boot_suspended =
+        harness && job.join("suspend").try_exists()? && !job.join("ready").try_exists()?;
     let pending = job.join(PENDING_RESULT);
-    if !pending.try_exists()? {
-        if result.suspended && lease::now()? >= claim.exp {
-            stage_result(
-                job,
-                &Completion::exited(Output::failure("compute lease expired")),
-            )?;
-        } else {
-            stage_result(job, result)?;
+    if boot_suspended && !pending.try_exists()? {
+        stage_completion(job, claim, &Completion::suspended())?;
+    }
+    if same_boot && harness {
+        if !engine::stop_cli(job, false)? {
+            return Ok(false);
+        }
+        if engine::vm_live(job)? {
+            if boot_suspended
+                && pending
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .unwrap_or_default()
+                    >= SMOLVM_OWNER_SHUTDOWN_GRACE
+            {
+                engine::stop_harness_vmm(job)?;
+            }
+            return Ok(false);
         }
     }
-    if same_boot && (!engine::stop_cli(job, workspace)? || (workspace && engine::vm_live(job)?)) {
+    if same_boot && !workspace && !harness && engine::vm_live(job)? {
+        return Ok(false);
+    }
+    if !pending.try_exists()? {
+        stage_completion(job, claim, result)?;
+    }
+    if same_boot
+        && !harness
+        && (!engine::stop_cli(job, workspace)? || (workspace && engine::vm_live(job)?))
+    {
         return Ok(false);
     }
     if workspace && !workspace::cleanup(job)? {

@@ -51,6 +51,27 @@ struct History {
     closed: bool,
 }
 
+impl History {
+    fn start(&self) -> u64 {
+        self.end - self.bytes.len() as u64
+    }
+
+    fn frame(&self, offset: u64) -> Result<Frame, StatusCode> {
+        let start = self.start();
+        if offset < start || offset > self.end {
+            return Err(StatusCode::CONFLICT);
+        }
+        let index = (offset - start) as usize;
+        let data: Vec<_> = self.bytes.iter().skip(index).take(32768).copied().collect();
+        let offset = offset + data.len() as u64;
+        Ok(Frame {
+            offset,
+            data: URL_SAFE_NO_PAD.encode(data),
+            closed: self.closed && offset == self.end,
+        })
+    }
+}
+
 struct Channel {
     token: String,
     input: Mutex<Option<ChildStdin>>,
@@ -140,47 +161,32 @@ async fn exchange(
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let changed = channel.changed.notified();
     let mut history = channel.history.lock().await;
-    let start = history.end - history.bytes.len() as u64;
-    let offset = request.offset.unwrap_or(start);
-    if offset < start || offset > history.end {
-        return Err(StatusCode::CONFLICT);
-    }
-    if !input.is_empty() || request.eof {
-        drop(history);
+    let offset = request.offset.unwrap_or_else(|| history.start());
+    let frame = if !input.is_empty() || request.eof {
         let mut guard = channel.input.try_lock().map_err(|_| StatusCode::CONFLICT)?;
-        let stream = guard.as_mut().ok_or(StatusCode::GONE)?;
+        let frame = history.frame(offset)?;
+        drop(history);
+        let mut stream = guard.take().ok_or(StatusCode::GONE)?;
         timeout(Duration::from_secs(3), stream.write_all(&input))
             .await
             .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
             .map_err(|_| StatusCode::GONE)?;
-        if request.eof {
-            guard.take();
+        if !request.eof {
+            *guard = Some(stream);
         }
-        history = channel.history.lock().await;
-    } else if offset == history.end && !history.closed {
-        drop(history);
-        let _ = timeout(Duration::from_secs(2), changed).await;
-        history = channel.history.lock().await;
-    }
-    let start = history.end - history.bytes.len() as u64;
-    let index = offset.checked_sub(start).ok_or(StatusCode::CONFLICT)? as usize;
-    let data: Vec<_> = history
-        .bytes
-        .iter()
-        .skip(index)
-        .take(32768)
-        .copied()
-        .collect();
-    let offset = offset + data.len() as u64;
-    let closed = history.closed && offset == history.end;
-    if closed {
+        frame
+    } else {
+        if offset == history.end && !history.closed {
+            drop(history);
+            let _ = timeout(Duration::from_secs(2), changed).await;
+            history = channel.history.lock().await;
+        }
+        history.frame(offset)?
+    };
+    if frame.closed {
         channel.drained.notify_one();
     }
-    Ok(Json(Frame {
-        offset,
-        data: URL_SAFE_NO_PAD.encode(data),
-        closed,
-    }))
+    Ok(Json(frame))
 }
 
 pub async fn forward(
@@ -217,4 +223,131 @@ pub async fn forward(
         body,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::{process::Command, task::yield_now};
+
+    fn open_pane() -> (Arc<Channel>, Child) {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let channel = Arc::new(Channel {
+            token: "pane-token".into(),
+            input: Mutex::new(child.stdin.take()),
+            history: Mutex::new(History {
+                bytes: VecDeque::from(b"before".to_vec()),
+                end: 6,
+                closed: false,
+            }),
+            changed: Notify::new(),
+            drained: Notify::new(),
+        });
+        (channel, child)
+    }
+
+    async fn write_input(channel: Arc<Channel>, input: &[u8]) -> Result<Json<Frame>, StatusCode> {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer pane-token".parse().unwrap());
+        exchange(
+            State(channel),
+            headers,
+            Json(Exchange {
+                offset: Some(0),
+                input: URL_SAFE_NO_PAD.encode(input),
+                eof: false,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn exchange_returns_pre_write_frame_when_history_rolls_over() {
+        let (channel, mut child) = open_pane();
+        let mut stdout = child.stdout.take().unwrap();
+        let input = vec![b'x'; 2 * HISTORY];
+        let write = tokio::spawn({
+            let channel = channel.clone();
+            let input = input.clone();
+            async move { write_input(channel, &input).await }
+        });
+        timeout(Duration::from_secs(2), async {
+            while channel.input.try_lock().is_ok() {
+                yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let mut history = channel.history.lock().await;
+            history.bytes = VecDeque::from(vec![b'y'; HISTORY]);
+            history.end += HISTORY as u64;
+        }
+        let mut delivered = vec![0; input.len()];
+        timeout(Duration::from_secs(2), stdout.read_exact(&mut delivered))
+            .await
+            .unwrap()
+            .unwrap();
+        let Json(frame) = write.await.unwrap().unwrap();
+        assert_eq!(frame.offset, 6);
+        assert_eq!(URL_SAFE_NO_PAD.decode(frame.data).unwrap(), b"before");
+        assert_eq!(delivered, input);
+        assert!(matches!(
+            write_input(channel, b"retry").await,
+            Err(StatusCode::CONFLICT)
+        ));
+    }
+
+    async fn assert_stalled_input_is_fenced(cancel: bool) {
+        let (channel, mut child) = open_pane();
+        let mut stdout = child.stdout.take().unwrap();
+        let write = tokio::spawn({
+            let channel = channel.clone();
+            async move { write_input(channel, &vec![b'x'; 2 * HISTORY]).await }
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), stdout.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            b'x'
+        );
+        if cancel {
+            write.abort();
+            assert!(matches!(write.await, Err(error) if error.is_cancelled()));
+        } else {
+            assert!(matches!(
+                write.await.unwrap(),
+                Err(StatusCode::GATEWAY_TIMEOUT)
+            ));
+        }
+        assert!(matches!(
+            write_input(channel, b"retry").await,
+            Err(StatusCode::GONE)
+        ));
+        let mut delivered = Vec::new();
+        timeout(Duration::from_secs(2), stdout.read_to_end(&mut delivered))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivered.len() + 1 < 2 * HISTORY);
+        assert!(delivered.iter().all(|byte| *byte == b'x'));
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn exchange_fences_stdin_after_timed_out_partial_input() {
+        assert_stalled_input_is_fenced(false).await;
+    }
+
+    #[tokio::test]
+    async fn exchange_fences_stdin_when_partial_input_is_canceled() {
+        assert_stalled_input_is_fenced(true).await;
+    }
 }
