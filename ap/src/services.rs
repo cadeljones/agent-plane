@@ -428,6 +428,12 @@ impl Services {
         }
     }
 
+    fn write_job(&self, role: &str, node: Uuid) -> Result<PathBuf> {
+        let spec = self.dir.join(format!("{role}.nomad.json"));
+        write(&spec, self.job(role, node))?;
+        Ok(spec)
+    }
+
     fn job(&self, role: &str, node: Uuid) -> Value {
         let dir = &self.dir;
         let id = format!("ap-{role}");
@@ -684,8 +690,7 @@ impl Services {
         }
         for role in self.roles() {
             if !appliance.registered(&format!("ap-{role}"))? {
-                let spec = self.dir.join(format!("{role}.json"));
-                write(&spec, self.job(role, node))?;
+                let spec = self.write_job(role, node)?;
                 appliance.job(&[
                     "run",
                     "-detach",

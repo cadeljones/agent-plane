@@ -129,6 +129,11 @@ fn preview_is_an_isolated_optional_service_and_upgrade_preserves_identities() {
             ]
         );
         assert_eq!(client["preview_origin"], "http://localhost:19451");
+        for role in services.roles() {
+            services.write_job(role, Uuid::nil()).unwrap();
+        }
+        let reloaded = Services::load(&root).unwrap().unwrap();
+        assert_eq!(reloaded.preview.unwrap().origin(), client["preview_origin"]);
         let preview = settings(dir, "preview");
         let pulse = preview["token"].as_str().unwrap();
         assert_eq!(pulse.len(), 64);
