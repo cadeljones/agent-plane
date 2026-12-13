@@ -1,19 +1,20 @@
 use super::{
-    ClientConfig, ClientHome, Dispatcher, DispatcherError, LaunchReceipt, REQUEST_LIMIT, SANDBOXES,
-    SandboxStatus, WAIT_LIMIT, WorkspaceExpectation, read_json, read_response, report, valid_id,
-    valid_repository, write_output,
+    ClientConfig, ClientHome, Dispatcher, DispatcherError, LaunchBindings, LaunchReceipt,
+    REQUEST_LIMIT, SANDBOXES, SandboxStatus, WAIT_LIMIT, WorkspaceExpectation, read_json,
+    read_response, report, valid_id, valid_repository, write_output,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -52,6 +53,8 @@ struct PendingPost {
 
 #[derive(Deserialize)]
 struct SignedWorkspace {
+    #[serde(flatten)]
+    bindings: LaunchBindings,
     jti: String,
     exp: u64,
     lease_seconds: u64,
@@ -467,6 +470,7 @@ pub(super) fn hosted_workspace(
             config.dispatcher_url == pending.dispatcher_url,
             "client.json Dispatcher URL has changed"
         );
+        signed.bindings.require_configured(config)?;
         return launch_workspace(home, dispatcher, pending, signed, true);
     }
     if new {
@@ -475,22 +479,47 @@ pub(super) fn hosted_workspace(
     let mut latest = None;
     visit_workspaces(dispatcher, |entry| {
         if entry.placement.session_id == session {
-            latest = Some(entry.sandbox_id);
+            latest = Some(entry);
         }
         Ok(())
     })?;
-    let Some(id) = latest.or_else(|| prior.map(str::to_owned)) else {
-        return post_workspace(home, config, dispatcher, session, None);
+    let (mut id, mut expected) = match &latest {
+        Some(entry) => (
+            entry.sandbox_id.clone(),
+            WorkspaceExpectation::Placement(session, entry.placement.resume_from.as_deref()),
+        ),
+        None => match prior {
+            Some(prior) => (prior.to_owned(), WorkspaceExpectation::Session(session)),
+            None => return post_workspace(home, config, dispatcher, session, None),
+        },
     };
-    let expected = Some(WorkspaceExpectation::Session(session));
-    match dispatcher.wait(&id, WAIT_LIMIT, false, expected)? {
-        SandboxStatus::Running => {
-            writeln!(io::stderr().lock(), "Sandbox: {id}")?;
-            Ok(id)
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let mut visited = HashSet::new();
+    loop {
+        ensure!(
+            visited.insert(id.clone()),
+            "invalid workspace recovery cycle"
+        );
+        let sandbox = dispatcher.wait_sandbox(
+            &id,
+            deadline.saturating_duration_since(Instant::now()),
+            false,
+            Some(expected),
+        )?;
+        if let Some(predecessor) = sandbox.recover_from {
+            id = predecessor;
+            expected = WorkspaceExpectation::Session(session);
+            continue;
         }
-        SandboxStatus::Suspended | SandboxStatus::Exited { .. } | SandboxStatus::Expired => {
-            post_workspace(home, config, dispatcher, session, Some(&id))
-        }
-        status => bail!("workspace {id} is {}; cannot wake it", status.name()),
+        return match sandbox.status {
+            SandboxStatus::Running => {
+                writeln!(io::stderr().lock(), "Sandbox: {id}")?;
+                Ok(id)
+            }
+            SandboxStatus::Suspended | SandboxStatus::Exited { .. } | SandboxStatus::Expired => {
+                post_workspace(home, config, dispatcher, session, Some(&id))
+            }
+            status => bail!("workspace {id} is {}; cannot wake it", status.name()),
+        };
     }
 }

@@ -1,12 +1,16 @@
 use super::{
-    ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, MAX_POLL_RETRIES,
-    POLL_INTERVAL, REQUEST_LIMIT, WAIT_LIMIT, pane, read_response, valid_id, valid_repository,
+    ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, LaunchBindings,
+    MAX_POLL_RETRIES, POLL_INTERVAL, REQUEST_LIMIT, WAIT_LIMIT, pane, read_json, read_response,
+    valid_id, valid_repository,
     workspace::{
         clear_pending, definitive_rejection, hosted_workspace, load_pending, lock_pending,
         required_option, save_pending,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::Signature;
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -14,7 +18,7 @@ use std::{
     path::Path,
     process::ExitCode,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -198,6 +202,7 @@ pub enum SessionCommand<'a> {
     },
     List,
     Resume(&'a str),
+    Abandon(&'a str),
     Suspend(&'a str),
 }
 
@@ -206,6 +211,9 @@ impl<'a> SessionCommand<'a> {
         match args {
             [verb] if verb == "sessions" => Some(Self::List),
             [verb, id] if verb == "resume" && valid_id(id) => Some(Self::Resume(id)),
+            [verb, id, flag] if verb == "resume" && valid_id(id) && flag == "--abandon" => {
+                Some(Self::Abandon(id))
+            }
             [verb, id] if verb == "suspend" && valid_id(id) => Some(Self::Suspend(id)),
             [verb, rest @ ..] if verb == "new" => {
                 let (options, []) = rest.as_chunks::<2>() else {
@@ -242,8 +250,83 @@ struct PendingSession {
 
 #[derive(Deserialize, Serialize)]
 enum Stage {
-    Workspace(Selection),
-    Launch { placement: Placement, body: String },
+    Workspace {
+        bindings: LaunchBindings,
+        selection: Selection,
+    },
+    Launch {
+        placement: Placement,
+        body: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct SignedSession {
+    #[serde(flatten)]
+    placement: Placement,
+    #[serde(flatten)]
+    bindings: LaunchBindings,
+    jti: String,
+    iat: u64,
+    exp: u64,
+    lease_seconds: u64,
+}
+
+impl SignedSession {
+    fn read(body: &str, verify_with: Option<&ClientHome>) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct LaunchBody<'a> {
+            launch: &'a str,
+        }
+
+        let invalid = || anyhow::anyhow!("invalid signed pending harness launch");
+        let body: LaunchBody<'_> = serde_json::from_str(body).map_err(|_| invalid())?;
+        let mut segments = body.launch.rsplitn(2, '.');
+        let signature = segments.next().ok_or_else(invalid)?;
+        let signed = segments.next().ok_or_else(invalid)?;
+        let (header, payload) = signed.split_once('.').ok_or_else(invalid)?;
+        let header = URL_SAFE_NO_PAD.decode(header).map_err(|_| invalid())?;
+        let header: serde_json::Value = serde_json::from_slice(&header).map_err(|_| invalid())?;
+        ensure!(
+            header == json!({"alg":"EdDSA","typ":"ap-host+jwt"}),
+            "invalid signed pending harness launch header"
+        );
+        let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| invalid())?;
+        let signature = Signature::from_slice(&signature).map_err(|_| invalid())?;
+        if let Some(home) = verify_with {
+            home.signing_key()?
+                .verifying_key()
+                .verify_strict(signed.as_bytes(), &signature)
+                .map_err(|_| invalid())?;
+        }
+        let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| invalid())?;
+        let claims: Self = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+        ensure!(
+            valid_id(&claims.jti)
+                && claims
+                    .exp
+                    .checked_sub(claims.iat)
+                    .is_some_and(|seconds| (1..=300).contains(&seconds))
+                && (1..=3600).contains(&claims.lease_seconds),
+            "invalid pending harness launch window or operation ID"
+        );
+        Ok(claims)
+    }
+
+    fn require_placement(
+        &self,
+        placement: &Placement,
+        id: &str,
+        config: &ClientConfig,
+    ) -> Result<()> {
+        placement.validate(id)?;
+        ensure!(
+            self.placement == *placement,
+            "pending harness launch does not match its signed placement"
+        );
+        self.bindings.require_configured(config)?;
+        placement.selection.require_configured(config)
+    }
 }
 
 fn pending_name(id: &str) -> String {
@@ -256,6 +339,76 @@ fn get_session(
     timeout: Duration,
 ) -> std::result::Result<HostedSession, DispatcherError> {
     read_response(dispatcher.get(&format!("{SESSIONS}/{id}"), timeout))
+}
+
+fn lookup_pending_session(
+    dispatcher: &Dispatcher,
+    placement: &Placement,
+) -> Result<Option<HostedSession>> {
+    let id = &placement.session_id;
+    let response = dispatcher
+        .get(&format!("{SESSIONS}/{id}"), REQUEST_LIMIT)
+        .map_err(|error| DispatcherError::Request(error).for_operation("pending session lookup"))?;
+    if response.status() == StatusCode::NOT_FOUND {
+        #[derive(Deserialize)]
+        struct Rejection {
+            error: String,
+        }
+        let rejection: Rejection = read_json(response, 1024)
+            .map_err(|error| error.for_operation("pending session lookup"))?;
+        ensure!(
+            rejection.error == "unknown_session",
+            "pending session lookup did not confirm session absence"
+        );
+        return Ok(None);
+    }
+    let current: HostedSession = read_response(Ok(response))
+        .map_err(|error| error.for_operation("pending session lookup"))?;
+    current.validate(id)?;
+    ensure!(
+        current.placement.selection == placement.selection
+            && current.placement.sandbox_id.is_some() == placement.sandbox_id.is_some(),
+        "scoped current session does not match the pending harness selection or workspace type"
+    );
+    Ok(Some(current))
+}
+
+fn abandon(
+    home: &ClientHome,
+    config: &ClientConfig,
+    dispatcher: &Dispatcher,
+    id: &str,
+) -> Result<()> {
+    let file = pending_name(id);
+    let pending: PendingSession =
+        load_pending(home, &file)?.context("no pending harness launch")?;
+    ensure!(
+        pending.dispatcher_url == config.dispatcher_url,
+        "client.json Dispatcher URL has changed"
+    );
+    let Stage::Launch { placement, body } = pending.stage else {
+        bail!("no pending harness launch");
+    };
+    let claims = SignedSession::read(&body, Some(home))?;
+    claims.require_placement(&placement, id, config)?;
+    let until = claims
+        .exp
+        .checked_add(claims.lease_seconds)
+        .context("invalid pending harness launch expiration")?;
+    ensure!(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() >= until,
+        "cannot abandon pending harness launch before Unix time {until}"
+    );
+    let current = lookup_pending_session(dispatcher, &placement)?;
+    if let Some(current) = current {
+        current.report()?;
+    }
+    clear_pending(home, &file)?;
+    writeln!(
+        io::stderr().lock(),
+        "Forgot the expired local harness submission; this does not end a remote session"
+    )?;
+    Ok(())
 }
 
 fn wait_harness(
@@ -334,6 +487,7 @@ fn list(dispatcher: &Dispatcher) -> Result<()> {
 
 fn submit_pending(
     home: &ClientHome,
+    config: &ClientConfig,
     dispatcher: &Dispatcher,
     pending: PendingSession,
     replay: bool,
@@ -353,6 +507,34 @@ fn submit_pending(
     if !status.is_success() {
         let rejection = definitive_rejection(response);
         let error = DispatcherError::Status(status).for_operation("harness launch");
+        if replay
+            && matches!(
+                rejection,
+                Some("operation_conflict" | "launch_not_authorized")
+            )
+        {
+            let abandon = || {
+                format!(
+                    "run ap resume {id} --abandon after the signed launch window and lease have expired to forget the local submission"
+                )
+            };
+            let current = lookup_pending_session(dispatcher, &placement).with_context(abandon)?;
+            if let Some(current) = current
+                && Some(current.harness_id.as_str()) != placement.resume_from.as_deref()
+            {
+                if current.placement == placement {
+                    clear_pending(home, &file)?;
+                } else {
+                    writeln!(
+                        io::stderr().lock(),
+                        "Using the current scoped harness; the pending submission was retained; {}",
+                        abandon()
+                    )?;
+                }
+                return Ok(current);
+            }
+            return Err(error).with_context(abandon);
+        }
         if !replay && rejection.is_some() {
             if placement.resume_from.is_none() {
                 save_pending(
@@ -360,7 +542,10 @@ fn submit_pending(
                     &file,
                     &PendingSession {
                         dispatcher_url: pending.dispatcher_url,
-                        stage: Stage::Workspace(placement.selection),
+                        stage: Stage::Workspace {
+                            bindings: config.launch_bindings(),
+                            selection: placement.selection,
+                        },
                     },
                     true,
                 )?;
@@ -423,7 +608,7 @@ fn launch(
         },
     };
     save_pending(home, &file, &pending, replace)?;
-    submit_pending(home, dispatcher, pending, false)
+    submit_pending(home, config, dispatcher, pending, false)
 }
 
 fn suspend(
@@ -508,28 +693,43 @@ fn initial_placement(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attachment {
+    Fresh,
+    Recovered,
+    Live,
+}
+
 fn resume(
     home: &ClientHome,
     config: &ClientConfig,
     dispatcher: &Dispatcher,
     id: &str,
-) -> Result<(HostedSession, bool)> {
+) -> Result<(HostedSession, Attachment)> {
     if let Some(pending) = load_pending::<PendingSession>(home, &pending_name(id))? {
         ensure!(
             pending.dispatcher_url == config.dispatcher_url,
             "client.json Dispatcher URL has changed"
         );
-        let receipt = match pending.stage {
-            Stage::Workspace(selection) => {
-                initial_placement(home, config, dispatcher, id, selection, false)?
+        return match pending.stage {
+            Stage::Workspace {
+                bindings,
+                selection,
+            } => {
+                bindings.require_configured(config)?;
+                let receipt = initial_placement(home, config, dispatcher, id, selection, false)?;
+                Ok((receipt, Attachment::Fresh))
             }
-            Stage::Launch { ref placement, .. } => {
-                placement.validate(id)?;
+            Stage::Launch {
+                ref placement,
+                ref body,
+            } => {
+                SignedSession::read(body, None)?.require_placement(placement, id, config)?;
                 placement.selection.terminal()?;
-                submit_pending(home, dispatcher, pending, true)?
+                let receipt = submit_pending(home, config, dispatcher, pending, true)?;
+                Ok((receipt, Attachment::Recovered))
             }
         };
-        return Ok((receipt, true));
     }
     let mut current = get_session(dispatcher, id, REQUEST_LIMIT)
         .map_err(|error| error.for_operation("session lookup"))?;
@@ -544,7 +744,7 @@ fn resume(
         )?;
     }
     if current.status == Status::Running {
-        return Ok((current, false));
+        return Ok((current, Attachment::Live));
     }
     let selection = current.placement.selection;
     selection.require_configured(config)?;
@@ -570,20 +770,21 @@ fn resume(
             resume_from: Some(current.harness_id),
         },
     )?;
-    Ok((receipt, true))
+    Ok((receipt, Attachment::Fresh))
 }
 
 pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<ExitCode> {
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
     let dispatcher = Dispatcher::open(&home, &config)?;
-    let (id, selection, suspending) = match command {
+    let (id, selection) = match command {
         SessionCommand::List => {
             list(&dispatcher)?;
             return Ok(ExitCode::SUCCESS);
         }
-        SessionCommand::Resume(id) => (id.to_owned(), None, false),
-        SessionCommand::Suspend(id) => (id.to_owned(), None, true),
+        SessionCommand::Resume(id) | SessionCommand::Abandon(id) | SessionCommand::Suspend(id) => {
+            (id.to_owned(), None)
+        }
         SessionCommand::New {
             repository,
             harness,
@@ -611,7 +812,7 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             };
             selection.validate()?;
             selection.terminal()?;
-            (Uuid::new_v4().simple().to_string(), Some(selection), false)
+            (Uuid::new_v4().simple().to_string(), Some(selection))
         }
     };
     writeln!(io::stderr().lock(), "Session: {id}")?;
@@ -620,7 +821,11 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         &format!("session-{id}.lock"),
         "hosted session operation",
     )?;
-    if suspending {
+    if matches!(command, SessionCommand::Abandon(_)) {
+        abandon(&home, &config, &dispatcher, &id)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(command, SessionCommand::Suspend(_)) {
         let current = get_session(&dispatcher, &id, REQUEST_LIMIT)
             .map_err(|error| error.for_operation("session lookup"))?;
         current.validate(&id)?;
@@ -628,25 +833,28 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         suspend(&home, &config, &dispatcher, current)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let (mut receipt, launched) = if let Some(selection) = selection {
+    let (mut receipt, attachment) = if let Some(selection) = selection {
         save_pending(
             &home,
             &pending_name(&id),
             &PendingSession {
                 dispatcher_url: config.dispatcher_url.clone(),
-                stage: Stage::Workspace(selection.clone()),
+                stage: Stage::Workspace {
+                    bindings: config.launch_bindings(),
+                    selection: selection.clone(),
+                },
             },
             false,
         )?;
         (
             initial_placement(&home, &config, &dispatcher, &id, selection, true)?,
-            true,
+            Attachment::Fresh,
         )
     } else {
         resume(&home, &config, &dispatcher, &id)?
     };
     receipt.report()?;
-    if launched {
+    if attachment != Attachment::Live {
         receipt = wait_harness(
             &dispatcher,
             receipt,
@@ -660,13 +868,18 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         receipt.harness_id,
         receipt.status.name()
     );
+    if attachment != Attachment::Fresh
+        && let Some(prior) = receipt.placement.sandbox_id.as_deref()
+    {
+        hosted_workspace(&home, &config, &dispatcher, &id, Some(prior), false)?;
+    }
     drop(lock);
     pane::attach(
         dispatcher,
         format!("{SESSIONS}/{id}/pane"),
         receipt.harness_id,
         receipt.placement.selection.interface == Interface::Tui,
-        launched,
+        attachment == Attachment::Fresh,
     )?;
     Ok(ExitCode::SUCCESS)
 }

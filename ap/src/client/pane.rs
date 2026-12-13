@@ -1,8 +1,9 @@
 use super::{Dispatcher, DispatcherError, MAX_POLL_RETRIES, read_json};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use http::StatusCode;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Write},
     mem::MaybeUninit,
@@ -18,6 +19,7 @@ use std::{
 const INPUT_BYTES: usize = 8192;
 const FRAME_BYTES: u64 = 64 * 1024;
 const OUTPUT_BYTES: usize = 32768;
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 const DETACH: u8 = 0x1d;
 const STDIN: libc::c_int = libc::STDIN_FILENO;
@@ -175,19 +177,61 @@ impl Pane {
     }
 }
 
-fn render(out: &mut impl Write, offset: &mut Option<u64>, frame: Frame) -> Result<bool> {
-    let seen = offset.unwrap_or(frame.start);
-    if frame.end < seen {
-        return Ok(false);
+struct Output {
+    offset: Option<u64>,
+    record: Option<Vec<u8>>,
+}
+
+impl Output {
+    fn new(tui: bool) -> Self {
+        Self {
+            offset: None,
+            record: (!tui).then(Vec::new),
+        }
     }
-    ensure!(
-        seen >= frame.start,
-        "pane output history was lost; reconnect with ap resume"
-    );
-    out.write_all(&frame.data[(seen - frame.start) as usize..])?;
-    out.flush()?;
-    *offset = Some(frame.end);
-    Ok(frame.closed)
+
+    fn render(&mut self, out: &mut impl Write, frame: Frame) -> Result<bool> {
+        let seen = self.offset.unwrap_or(if self.record.is_some() {
+            0
+        } else {
+            frame.start
+        });
+        if frame.end < seen {
+            return Ok(false);
+        }
+        ensure!(
+            seen >= frame.start,
+            "pane output history was lost (expected offset {seen}, first available {})",
+            frame.start
+        );
+        let data = &frame.data[(seen - frame.start) as usize..];
+        if let Some(record) = &mut self.record {
+            for part in data.split_inclusive(|&byte| byte == b'\n') {
+                ensure!(
+                    record.len() + part.len() <= MAX_RECORD_BYTES,
+                    "structured pane output record exceeds {MAX_RECORD_BYTES} bytes"
+                );
+                record.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    ensure!(
+                        serde_json::from_slice::<Value>(record).is_ok(),
+                        "invalid JSON record in structured pane output"
+                    );
+                    out.write_all(record)?;
+                    record.clear();
+                }
+            }
+            ensure!(
+                !frame.closed || record.is_empty(),
+                "structured pane output closed with an incomplete JSON record"
+            );
+        } else {
+            out.write_all(data)?;
+        }
+        out.flush()?;
+        self.offset = Some(frame.end);
+        Ok(frame.closed)
+    }
 }
 
 pub(super) fn attach(
@@ -195,7 +239,7 @@ pub(super) fn attach(
     path: String,
     harness: String,
     tui: bool,
-    launched: bool,
+    allow_empty_eof: bool,
 ) -> Result<()> {
     let _terminal = if tui {
         Some(RawTerminal::open()?)
@@ -219,27 +263,32 @@ pub(super) fn attach(
                 }
             }
         })?;
-    let mut offset = None;
+    let mut output = Output::new(tui);
     let mut retries = 0;
     let mut buffer = [0; INPUT_BYTES];
     let mut stdin_open = true;
     let mut sent_input = false;
     let mut stdout = io::stdout().lock();
-    requests.send(offset).context("starting pane poll")?;
+    requests.send(output.offset).context("starting pane poll")?;
     loop {
         let signal = INTERRUPTED.load(Ordering::Relaxed);
         ensure!(signal == 0, "pane detached after signal {signal}");
         match frames.try_recv() {
             Ok(Ok(frame)) => {
-                if render(&mut stdout, &mut offset, frame)? {
+                if output.render(&mut stdout, frame)? {
                     return Ok(());
                 }
                 retries = 0;
-                requests.send(offset).context("starting pane poll")?;
+                requests.send(output.offset).context("starting pane poll")?;
             }
             Ok(Err(error)) if error.is_retryable() && retries < MAX_POLL_RETRIES => {
                 retries += 1;
-                requests.send(offset).context("retrying pane poll")?;
+                requests.send(output.offset).context("retrying pane poll")?;
+            }
+            Ok(Err(error @ DispatcherError::Status(StatusCode::CONFLICT)))
+                if !tui && output.offset.is_some() =>
+            {
+                return Err(error.for_operation("pane poll")).context("structured pane output continuity could not be confirmed: history may have been lost or the harness changed");
             }
             Ok(Err(error)) => return Err(error.for_operation("pane poll")),
             Err(mpsc::TryRecvError::Empty) => (),
@@ -253,15 +302,15 @@ pub(super) fn attach(
             .then(|| buffer[..count].iter().position(|&byte| byte == DETACH))
             .flatten();
         let input = &buffer[..detach.unwrap_or(count)];
-        let eof = count == 0 && !tui && (launched || sent_input);
+        let eof = count == 0 && !tui && (allow_empty_eof || sent_input);
         if count == 0 && tui {
             return Ok(());
         }
         if !input.is_empty() || eof {
             sent_input |= !input.is_empty();
-            let frame = pane.exchange(offset, input, eof).map_err(|error| error.for_operation("pane input"))
+            let frame = pane.exchange(output.offset, input, eof).map_err(|error| error.for_operation("pane input"))
                 .context("pane input could not be confirmed and was not retried; reconnect with ap resume")?;
-            if render(&mut stdout, &mut offset, frame)? {
+            if output.render(&mut stdout, frame)? {
                 return Ok(());
             }
         }
@@ -276,21 +325,60 @@ pub(super) fn attach(
 mod tests {
     use super::*;
 
-    #[test]
-    fn render_does_not_repeat_bytes_from_an_overlapping_poll() {
-        let frame = |start, data: &[u8], closed| Frame {
+    fn frame(start: u64, data: &[u8], closed: bool) -> Frame {
+        Frame {
             start,
             end: start + data.len() as u64,
             data: data.to_vec(),
             closed,
-        };
+        }
+    }
+
+    #[test]
+    fn render_does_not_repeat_bytes_from_an_overlapping_poll() {
         let mut output = Vec::new();
-        let mut offset = None;
-        assert!(!render(&mut output, &mut offset, frame(10, b"abc", false)).unwrap());
-        assert!(!render(&mut output, &mut offset, frame(10, b"ab", false)).unwrap());
-        assert!(render(&mut output, &mut offset, frame(11, b"bcde", true)).unwrap());
+        let mut pane = Output::new(true);
+        assert!(!pane.render(&mut output, frame(10, b"abc", false)).unwrap());
+        assert!(!pane.render(&mut output, frame(10, b"ab", false)).unwrap());
+        assert!(pane.render(&mut output, frame(11, b"bcde", true)).unwrap());
         assert_eq!(output, b"abcde");
-        assert_eq!(offset, Some(15));
-        assert!(render(&mut output, &mut offset, frame(16, b"x", true)).is_err());
+        assert_eq!(pane.offset, Some(15));
+        assert!(pane.render(&mut output, frame(16, b"x", true)).is_err());
+    }
+
+    #[test]
+    fn render_structured_output_holds_partial_records_and_deduplicates_overlaps() {
+        let mut pane = Output::new(false);
+        let mut output = Vec::new();
+        assert!(
+            !pane
+                .render(&mut output, frame(0, b"{\"value\":", false))
+                .unwrap()
+        );
+        assert!(output.is_empty());
+        assert!(
+            pane.render(&mut output, frame(1, b"\"value\":1}\n{}\n", true))
+                .unwrap()
+        );
+        assert_eq!(output, b"{\"value\":1}\n{}\n");
+    }
+
+    #[test]
+    fn render_structured_output_caps_unfinished_records_across_frames() {
+        let mut pane = Output::new(false);
+        let mut output = Vec::new();
+        let chunk = [b'x'; OUTPUT_BYTES];
+        for offset in (0..MAX_RECORD_BYTES).step_by(OUTPUT_BYTES) {
+            assert!(
+                !pane
+                    .render(&mut output, frame(offset as u64, &chunk, false))
+                    .unwrap()
+            );
+        }
+        let error = pane
+            .render(&mut output, frame(MAX_RECORD_BYTES as u64, b"x", false))
+            .unwrap_err();
+        assert!(error.to_string().contains("record exceeds"));
+        assert!(output.is_empty());
     }
 }

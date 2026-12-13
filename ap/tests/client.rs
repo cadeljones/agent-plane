@@ -101,6 +101,18 @@ impl Lab {
             .unwrap()
     }
 
+    fn resume(&self, session: &str, abandon: bool) -> Child {
+        let mut ap = self.ap(&["resume", session]);
+        if abandon {
+            ap.arg("--abandon");
+        }
+        ap.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
     fn signing_key(&self) -> SigningKey {
         let key = SigningKey::from_bytes(&[42; 32]);
         write_private(
@@ -1071,6 +1083,42 @@ fn hosted(session: &str, status: &str, harness: &str, interface: &str) -> Value 
         "sandbox_id":ID, "resume_from":null})
 }
 
+fn workspace_entry(session: &str, id: &str, prior: Option<&str>, status: &str) -> Value {
+    json!({"session_id":session, "sandbox_id":id, "resume_from":prior, "status":status})
+}
+
+fn workspace_list(lab: &Lab, entries: &[Value]) {
+    let (request, _) = lab.request("GET /v1/workspaces?after=0");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"workspaces":entries,"next_after":null}),
+    );
+}
+
+fn workspace_status(lab: &Lab, id: &str, entry: Value) {
+    let (request, _) = lab.request(&format!("GET /v1/sandboxes/{id}"));
+    respond(request, "200 OK", "", entry);
+}
+
+fn ready_workspace(lab: &Lab, session: &str) {
+    let entry = workspace_entry(session, ID, None, "running");
+    workspace_list(lab, std::slice::from_ref(&entry));
+    workspace_status(lab, ID, entry);
+}
+
+fn session_status(lab: &Lab, session: &str, status: &str, entry: Value) {
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{session}"));
+    respond(request, status, "", entry);
+}
+
+fn standalone_pi(status: &str) -> Value {
+    let mut current = hosted(SESSION, status, "pi", "rpc");
+    current["sandbox_id"] = Value::Null;
+    current
+}
+
 fn pane_frame(start: u64, data: &[u8], closed: bool) -> Value {
     json!({"offset": start + data.len() as u64, "data": URL_SAFE_NO_PAD.encode(data), "closed":closed})
 }
@@ -1165,6 +1213,7 @@ fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claud
         hosted(session, "running", "claude", "stream-json"),
     );
     assert!(!pending.exists());
+    ready_workspace(&lab, session);
     let path = format!("POST /v1/sessions/{session}/pane");
     let (poll, body) = lab.request(&path);
     assert_eq!(
@@ -1205,6 +1254,289 @@ fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claud
 }
 
 #[test]
+fn resume_refuses_changed_bindings_before_restarting_a_pending_workspace() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let child = lab
+        .ap(&[
+            "new",
+            "--github",
+            REPO,
+            "--harness",
+            "pi",
+            "--interface",
+            "rpc",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, body) = lab.request("POST /v1/sandboxes");
+    let claims = workspace_claims(&body, &key);
+    let session = claims["workspace"]["session_id"].as_str().unwrap();
+    respond(
+        request,
+        "409 Conflict",
+        "",
+        json!({"error":"capacity_exhausted"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "workspace start returned HTTP 409",
+    );
+    let config_path = lab.home.path().join("client.json");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let pending = lab
+        .home
+        .path()
+        .join(format!("session-{session}-pending.json"));
+    let original = fs::read(&pending).unwrap();
+    for (field, replacement, message) in [
+        (
+            "dispatcher_url",
+            json!("http://127.0.0.1:1"),
+            "Dispatcher URL has changed",
+        ),
+        (
+            "broker_id",
+            json!("other-broker"),
+            "launch bindings have changed",
+        ),
+        (
+            "project",
+            json!("other-project"),
+            "launch bindings have changed",
+        ),
+        (
+            "compartment",
+            json!("other-compartment"),
+            "launch bindings have changed",
+        ),
+        (
+            "policy_revision",
+            json!("other-policy"),
+            "launch bindings have changed",
+        ),
+        (
+            "repository",
+            json!("another/repo"),
+            "launch bindings have changed",
+        ),
+        (
+            "models",
+            json!({"pi":"test/other"}),
+            "does not match the session model",
+        ),
+    ] {
+        let mut changed = config.clone();
+        changed[field] = replacement;
+        fs::write(&config_path, changed.to_string()).unwrap();
+        failure(
+            lab.finish_without_another_request(lab.resume(session, false)),
+            message,
+        );
+        assert_eq!(fs::read(&pending).unwrap(), original);
+    }
+    fs::write(&config_path, config.to_string()).unwrap();
+    let child = lab.resume(session, false);
+    workspace_list(&lab, &[]);
+    let (request, new_body) = lab.request("POST /v1/sandboxes");
+    let new_claims = workspace_claims(&new_body, &key);
+    assert_eq!(new_claims["workspace"], claims["workspace"]);
+    assert_eq!(new_claims["repository"], REPO);
+    respond(
+        request,
+        "409 Conflict",
+        "",
+        json!({"error":"capacity_exhausted"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "workspace start returned HTTP 409",
+    );
+}
+
+fn ambiguous_replacement(lab: &Lab) -> String {
+    let child = lab.resume(SESSION, false);
+    session_status(lab, SESSION, "200 OK", standalone_pi("suspended"));
+    let (request, exact) = lab.request("POST /v1/sessions");
+    drop(request);
+    failure(
+        lab.finish_without_another_request(child),
+        "to retry the exact request",
+    );
+    exact
+}
+
+#[test]
+fn resume_replays_or_reconciles_a_live_launch_without_eof_on_empty_stdin() {
+    for reconcile in [false, true] {
+        let lab = Lab::new();
+        lab.signing_key();
+        let exact = ambiguous_replacement(&lab);
+        let pending = lab
+            .home
+            .path()
+            .join(format!("session-{SESSION}-pending.json"));
+        let original = fs::read(&pending).unwrap();
+        if reconcile {
+            for (status, code, lookup) in [
+                ("502 Bad Gateway", "broker_unconfirmed", None),
+                (
+                    "409 Conflict",
+                    "operation_conflict",
+                    Some(("200 OK", standalone_pi("suspended"))),
+                ),
+                (
+                    "403 Forbidden",
+                    "launch_not_authorized",
+                    Some(("404 Not Found", json!({"error":"unknown_session"}))),
+                ),
+            ] {
+                let child = lab.resume(SESSION, false);
+                let (request, body) = lab.request("POST /v1/sessions");
+                assert_eq!(body, exact);
+                respond(request, status, "", json!({"error":code}));
+                let expected = if let Some((status, entry)) = lookup {
+                    session_status(&lab, SESSION, status, entry);
+                    "--abandon"
+                } else {
+                    "to retry the exact request"
+                };
+                failure(lab.finish_without_another_request(child), expected);
+                assert_eq!(fs::read(&pending).unwrap(), original);
+            }
+        }
+
+        let child = lab.resume(SESSION, false);
+        let (request, body) = lab.request("POST /v1/sessions");
+        assert_eq!(body, exact);
+        let mut new = standalone_pi("running");
+        new["harness_id"] = json!(NEXT_HARNESS);
+        new["resume_from"] = json!(HARNESS);
+        if reconcile {
+            respond(
+                request,
+                "403 Forbidden",
+                "",
+                json!({"error":"launch_not_authorized"}),
+            );
+            session_status(&lab, SESSION, "200 OK", new.clone());
+        } else {
+            respond(request, "200 OK", "", new.clone());
+        }
+        session_status(&lab, SESSION, "200 OK", new);
+        assert!(!pending.exists());
+        let (request, body) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            pane_input(NEXT_HARNESS, None, b"", false)
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            lab.dispatcher.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        respond(request, "200 OK", "", pane_frame(0, b"{}\n", true));
+        let output = lab.finish_without_another_request(child);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"{}\n");
+    }
+}
+
+#[test]
+fn resume_abandon_checks_the_signed_lease_and_scoped_current_session_without_posting() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let body = ambiguous_replacement(&lab);
+    let pending = lab
+        .home
+        .path()
+        .join(format!("session-{SESSION}-pending.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    let mut claims = signed_claims(&body, &key, "ap-host+jwt");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (exp, expired) in [(now - 60, false), (now - 360, true)] {
+        claims["iat"] = json!(exp - 120);
+        claims["exp"] = json!(exp);
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"ap-host+jwt"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        let signed = format!("{header}.{payload}");
+        let signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+        record["stage"]["Launch"]["body"] =
+            json!(json!({"launch":format!("{signed}.{signature}")}).to_string());
+        fs::write(&pending, record.to_string()).unwrap();
+        if !expired {
+            failure(
+                lab.finish_without_another_request(lab.resume(SESSION, true)),
+                &format!("before Unix time {}", exp + 300),
+            );
+            assert!(pending.exists());
+        }
+    }
+    let original = fs::read(&pending).unwrap();
+    let config_path = lab.home.path().join("client.json");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let mut changed = config.clone();
+    changed["repository"] = json!("another/repo");
+    fs::write(&config_path, changed.to_string()).unwrap();
+    for abandon in [false, true] {
+        failure(
+            lab.finish_without_another_request(lab.resume(SESSION, abandon)),
+            "launch bindings have changed",
+        );
+        assert_eq!(fs::read(&pending).unwrap(), original);
+    }
+    fs::write(&config_path, config.to_string()).unwrap();
+    let mut wrong_session = standalone_pi("suspended");
+    wrong_session["session_id"] = json!(PRIOR);
+    let mut wrong_selection = standalone_pi("suspended");
+    wrong_selection["model_id"] = json!("test/other");
+    for (status, entry, message) in [
+        (
+            "404 Not Found",
+            json!({"error":"unknown_sandbox"}),
+            "did not confirm session absence",
+        ),
+        (
+            "502 Bad Gateway",
+            json!({}),
+            "pending session lookup returned HTTP 502",
+        ),
+        ("200 OK", wrong_session, "invalid hosted session lineage"),
+        (
+            "200 OK",
+            wrong_selection,
+            "does not match the pending harness selection",
+        ),
+    ] {
+        let child = lab.resume(SESSION, true);
+        session_status(&lab, SESSION, status, entry);
+        failure(lab.finish_without_another_request(child), message);
+        assert_eq!(fs::read(&pending).unwrap(), original);
+    }
+    let child = lab.resume(SESSION, true);
+    session_status(&lab, SESSION, "200 OK", standalone_pi("suspended"));
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not end a remote session"));
+    assert!(!pending.exists());
+}
+
+#[test]
 fn resume_live_pi_rpc_does_not_retry_ambiguous_input() {
     let lab = Lab::new();
     let mut child = lab
@@ -1221,6 +1553,7 @@ fn resume_live_pi_rpc_does_not_retry_ambiguous_input() {
         "",
         hosted(SESSION, "running", "pi", "rpc"),
     );
+    ready_workspace(&lab, SESSION);
     let path = format!("POST /v1/sessions/{SESSION}/pane");
     let (poll, _) = lab.request(&path);
     let input = b"{\"type\":\"get_state\"}\n";
@@ -1287,6 +1620,7 @@ fn native_tui_detaches_without_eof_and_restores_terminal() {
         "",
         hosted(SESSION, "running", "pi", "tui"),
     );
+    ready_workspace(&lab, SESSION);
     let path = format!("POST /v1/sessions/{SESSION}/pane");
     let (poll, _) = lab.request(&path);
     assert_eq!(termios().c_lflag & (libc::ICANON | libc::ECHO), 0);
@@ -1516,6 +1850,138 @@ fn resume_wakes_a_suspended_workspace_before_replacing_its_harness() {
 }
 
 #[test]
+fn resume_live_harness_uses_confirmed_workspace_predecessor_and_replays_ambiguous_wake() {
+    const WOKEN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let current = hosted(SESSION, "running", "pi", "rpc");
+    let prior = workspace_entry(SESSION, ID, None, "suspended");
+    let failed = workspace_entry(SESSION, PRIOR, Some(ID), "expired");
+    let mut recovery = failed.clone();
+    recovery["recover_from"] = json!(ID);
+
+    let child = lab.resume(SESSION, false);
+    session_status(&lab, SESSION, "200 OK", current.clone());
+    workspace_list(&lab, &[prior.clone(), failed.clone()]);
+    workspace_status(&lab, PRIOR, recovery);
+    workspace_status(&lab, ID, prior);
+    let (request, exact) = lab.request("POST /v1/sandboxes");
+    assert_eq!(
+        workspace_claims(&exact, &key)["workspace"],
+        json!({"session_id":SESSION,"resume_from":ID})
+    );
+    respond(
+        request,
+        "502 Bad Gateway",
+        "",
+        json!({"error":"broker_unconfirmed"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "ap workspace recover",
+    );
+    assert!(lab.home.path().join(PENDING).exists());
+
+    let child = lab.resume(SESSION, false);
+    session_status(&lab, SESSION, "200 OK", current);
+    let (request, replay) = lab.request("POST /v1/sandboxes");
+    assert_eq!(replay, exact);
+    respond(request, "200 OK", "", json!({"sandbox_id":WOKEN}));
+    workspace_status(
+        &lab,
+        WOKEN,
+        workspace_entry(SESSION, WOKEN, Some(ID), "running"),
+    );
+    let (request, body) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, b"", false)
+    );
+    respond(request, "200 OK", "", pane_frame(0, b"{}\n", true));
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"{}\n");
+    assert!(!lab.home.path().join(PENDING).exists());
+}
+
+#[test]
+fn resume_rejects_workspace_recovery_without_exact_predecessor_and_session() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let failed = workspace_entry(SESSION, PRIOR, Some(ID), "expired");
+    for (status, recorded, recover, error) in [
+        (
+            "expired",
+            Some(ID),
+            NEXT_HARNESS,
+            "invalid workspace recover_from",
+        ),
+        (
+            "expired",
+            Some(NEXT_HARNESS),
+            NEXT_HARNESS,
+            "mismatched workspace resume_from",
+        ),
+        ("suspended", Some(ID), ID, "invalid workspace recover_from"),
+        ("expired", Some(ID), ID, "mismatched workspace session ID"),
+    ] {
+        let child = lab.resume(SESSION, false);
+        session_status(
+            &lab,
+            SESSION,
+            "200 OK",
+            hosted(SESSION, "suspended", "pi", "rpc"),
+        );
+        workspace_list(&lab, std::slice::from_ref(&failed));
+        let mut snapshot = workspace_entry(SESSION, PRIOR, recorded, status);
+        snapshot["recover_from"] = json!(recover);
+        workspace_status(&lab, PRIOR, snapshot);
+        if error == "mismatched workspace session ID" {
+            workspace_status(&lab, ID, workspace_entry(PRIOR, ID, None, "suspended"));
+        }
+        failure(lab.finish_without_another_request(child), error);
+        assert!(!lab.home.path().join(PENDING).exists());
+    }
+}
+
+#[test]
+fn resume_structured_output_rejects_lost_history_and_malformed_or_incomplete_records() {
+    let lab = Lab::new();
+    for (interface, harness, frame, error) in [
+        (
+            "rpc",
+            "pi",
+            pane_frame(61, b"ponse\"}\n", true),
+            "pane output history was lost",
+        ),
+        (
+            "stream-json",
+            "claude",
+            pane_frame(0, b"{\"type\":", true),
+            "closed with an incomplete JSON record",
+        ),
+        (
+            "rpc",
+            "pi",
+            pane_frame(0, b"not JSON\n", true),
+            "invalid JSON record",
+        ),
+    ] {
+        let child = lab.resume(SESSION, false);
+        let mut current = hosted(SESSION, "running", harness, interface);
+        current["sandbox_id"] = Value::Null;
+        session_status(&lab, SESSION, "200 OK", current);
+        let (request, _) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
+        respond(request, "200 OK", "", frame);
+        failure(lab.finish_without_another_request(child), error);
+    }
+}
+
+#[test]
 fn resume_live_stream_with_empty_redirect_does_not_send_eof_again() {
     let lab = Lab::new();
     let child = lab
@@ -1532,6 +1998,7 @@ fn resume_live_stream_with_empty_redirect_does_not_send_eof_again() {
         "",
         hosted(SESSION, "running", "claude", "stream-json"),
     );
+    ready_workspace(&lab, SESSION);
     let path = format!("POST /v1/sessions/{SESSION}/pane");
     let (request, body) = lab.request(&path);
     assert_eq!(
@@ -1542,7 +2009,7 @@ fn resume_live_stream_with_empty_redirect_does_not_send_eof_again() {
         request,
         "200 OK",
         "",
-        pane_frame(100, b"{\"type\":\"result\"}\n", true),
+        pane_frame(0, b"{\"type\":\"result\"}\n", true),
     );
     let output = lab.finish_without_another_request(child);
     assert!(output.status.success());
