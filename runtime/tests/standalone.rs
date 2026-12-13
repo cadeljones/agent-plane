@@ -5,7 +5,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -57,6 +57,10 @@ impl Server {
 
     fn with_config(config: Value) -> Self {
         let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        Self::with_dir(config, dir)
+    }
+
+    fn with_dir(config: Value, dir: TempDir) -> Self {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let signer = SigningKey::from_bytes(&[12; 32]);
         let pem = signer
@@ -732,6 +736,35 @@ fn lifecycle(server: &Server, id: &str, operation: &str, expected: u16) -> Value
     )
 }
 
+#[test]
+fn suspend_and_archive_wait_for_a_nearby_issue_time_and_reject_invalid_windows() {
+    let (_dir, vm) = engine("exit 1");
+    let server = Server::new(vm);
+    for operation in ["suspend", "archive"] {
+        let request = |iat, exp, status| {
+            let grant = server.sign_as(
+                &format!("ap-{operation}+jwt"),
+                &json!({"sub":ID,"aud":"lab","iat":iat,"exp":exp}),
+            );
+            server.http(
+                "runtime.sock",
+                TOKEN,
+                "POST",
+                &format!("/v1/sandboxes/{ID}/{operation}"),
+                &json!({"lease":grant}).to_string(),
+                status,
+            );
+        };
+        let now = claims()["iat"].as_u64().unwrap();
+        request(now + 30, now + 60, 403);
+        request(now - 30, now, 403);
+        request(now, now + 61, 403);
+        let iat = claims()["iat"].as_u64().unwrap() + 2;
+        request(iat, iat + 30, 404);
+        assert!(claims()["iat"].as_u64().unwrap() >= iat);
+    }
+}
+
 fn suspend(server: &Server, id: &str) {
     lifecycle(server, id, "suspend", 200);
     wait_status(server, id, "suspended");
@@ -858,6 +891,27 @@ fn wait_for_file(path: &Path) {
 fn workspace_result(server: &Server, id: &str) -> Value {
     wait_for_file(&server.dir.path().join("jobs").join(id).join("result"));
     server.request_for(TOKEN, id, None, 200)
+}
+
+#[test]
+fn workspace_tool_socket_binds_and_cleans_up_in_a_long_runtime_directory() {
+    let (_dir, vm) = fake_workspace();
+    let dir = tempfile::Builder::new()
+        .prefix("runtime-directory-long-enough-to-exceed-unix-socket-path-limit-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let endpoint = dir.path().join("tools").join(ID);
+    assert!(endpoint.as_os_str().len() >= 108);
+    let server = Server::with_dir(json!({"host_id":"lab","smolvm":vm}), dir);
+    start_workspace(&server, ID, None);
+    assert!(
+        fs::symlink_metadata(&endpoint)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    suspend(&server, ID);
+    assert!(!endpoint.try_exists().unwrap());
 }
 
 #[test]

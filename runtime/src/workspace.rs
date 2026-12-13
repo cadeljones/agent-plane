@@ -117,6 +117,7 @@ pub async fn suspend(
         &id,
         "ap-suspend+jwt",
     )
+    .await
     .map_err(|_| StatusCode::FORBIDDEN)?;
     let job = Path::new("jobs").join(&id);
     if !job.join("workspace").is_file() {
@@ -156,6 +157,7 @@ pub async fn archive(
         &id,
         "ap-archive+jwt",
     )
+    .await
     .map_err(|_| StatusCode::FORBIDDEN)?;
     let job = Path::new("jobs").join(&id);
     if !job.join("workspace").is_file() {
@@ -401,9 +403,7 @@ pub fn endpoint(id: &str, session: &str, project: &str, compartment: &str) -> Re
 }
 
 fn tool_socket(job: &Path) -> Result<PathBuf> {
-    Ok(runtime_dir(job)?
-        .join("tools")
-        .join(job.file_name().context("missing placement ID")?))
+    Ok(Path::new("tools").join(job.file_name().context("missing placement ID")?))
 }
 
 pub fn open_vm(job: &Path) -> Result<PathBuf> {
@@ -490,7 +490,7 @@ fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<PathBuf> {
 }
 
 pub fn cleanup(job: &Path) -> Result<bool> {
-    let endpoint = tool_socket(job)?;
+    let endpoint = runtime_dir(job)?.join(tool_socket(job)?);
     match fs::symlink_metadata(&endpoint) {
         Ok(meta) => {
             ensure!(

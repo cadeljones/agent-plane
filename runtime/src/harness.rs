@@ -227,6 +227,7 @@ pub async fn suspend(
         &id,
         "ap-harness-suspend+jwt",
     )
+    .await
     .map_err(|_| StatusCode::FORBIDDEN)?;
     let job = job_for(&id)?;
     if !ending(&job).map_err(internal)? {

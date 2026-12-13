@@ -68,16 +68,22 @@ pub struct LifecycleGrant {
 }
 
 impl LifecycleGrant {
-    pub fn verify(token: &str, key: &VerifyingKey, host: &str, id: &str, typ: &str) -> Result<()> {
+    pub async fn verify(
+        token: &str,
+        key: &VerifyingKey,
+        host: &str,
+        id: &str,
+        typ: &str,
+    ) -> Result<()> {
         let grant: Self = signed(token, key, typ)?;
+        ensure!(
+            grant.aud == host && grant.sub == id && valid_id(id),
+            "invalid lifecycle grant"
+        );
+        wait_for_issue(grant.iat).await?;
         let time = now()?;
         ensure!(
-            grant.aud == host
-                && grant.sub == id
-                && valid_id(id)
-                && grant.iat <= time
-                && time < grant.exp
-                && grant.exp - grant.iat <= 60,
+            grant.iat <= time && time < grant.exp && grant.exp - grant.iat <= 60,
             "invalid lifecycle grant"
         );
         Ok(())
