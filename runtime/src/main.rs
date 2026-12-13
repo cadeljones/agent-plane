@@ -2,6 +2,7 @@ mod engine;
 mod harness;
 mod lease;
 mod machine;
+mod preview;
 mod reservations;
 mod workspace;
 
@@ -52,6 +53,7 @@ struct Runtime {
     boot: String,
     executable: PathBuf,
     reservations: Mutex<Reservations>,
+    previews: preview::Registry,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +304,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         boot,
         executable,
         reservations,
+        previews: preview::Registry::default(),
     });
     let reaper = runtime.clone();
     tokio::spawn(async move {
@@ -324,6 +327,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         .route("/v1/sandboxes/{id}", get(status))
         .route("/v1/sandboxes/{id}/suspend", post(workspace::suspend))
         .route("/v1/sandboxes/{id}/archive", post(workspace::archive))
+        .route("/v1/previews", post(preview::register))
         .layer(middleware::from_fn_with_state(
             runtime.clone(),
             authenticate,

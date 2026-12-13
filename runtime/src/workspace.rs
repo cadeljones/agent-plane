@@ -15,9 +15,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    env,
     fs::{self, File},
     io,
-    os::unix::fs::FileTypeExt,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::FileTypeExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -25,7 +29,13 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tempfile::{NamedTempFile, TempDir};
-use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command, sync::Mutex, time::sleep};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UnixListener,
+    process::{Child, Command},
+    sync::Mutex,
+    time::sleep,
+};
 
 const REPO: &str = "/workspace/repo";
 const SCRIPT: &str = include_str!("tool.py");
@@ -219,20 +229,33 @@ fn remove_disk(dir: &Path, lock: &File, state: &engine::State, intent: &Path) ->
     Ok(())
 }
 
+fn guest_command(
+    job: &Path,
+    state: &Path,
+    smolvm: &Path,
+    operation: &str,
+    preview: bool,
+) -> Command {
+    let mut cmd = Command::new(job.join(engine::ENTRY));
+    if preview {
+        cmd.arg(engine::PREVIEW_CLI);
+    }
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", state)
+        .env("SMOLVM_IMAGE_SEEDS", "0")
+        .env("SMOLVM_BOOT_BINARY", job.join(engine::ENTRY))
+        .env("AP_RUNTIME_SMOLVM", smolvm)
+        .current_dir(state)
+        .args(["machine", operation, "--name", "box", "--state-dir"])
+        .arg(state)
+        .process_group(0);
+    cmd
+}
+
 impl Guest {
     fn command(&self, operation: &str) -> Command {
-        let mut cmd = Command::new(self.job.join(engine::ENTRY));
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.state)
-            .env("SMOLVM_IMAGE_SEEDS", "0")
-            .env("SMOLVM_BOOT_BINARY", self.job.join(engine::ENTRY))
-            .env("AP_RUNTIME_SMOLVM", &self.smolvm)
-            .current_dir(&self.state)
-            .args(["machine", operation, "--name", "box", "--state-dir"])
-            .arg(&self.state)
-            .process_group(0);
-        cmd
+        guest_command(&self.job, &self.state, &self.smolvm, operation, false)
     }
 
     async fn manage(&self, op: &str, args: &[&str]) -> Result<()> {
@@ -429,6 +452,78 @@ pub fn bind(id: &str, session: &str, project: &str, compartment: &str) -> Result
         "workspace changed during binding"
     );
     Ok(binding)
+}
+
+pub struct PreviewTarget {
+    binding: Binding,
+    job: PathBuf,
+}
+
+impl PreviewTarget {
+    pub fn bind(id: &str, session: &str, project: &str, compartment: &str) -> Result<Self> {
+        let binding = bind(id, session, project, compartment)?;
+        let job = env::current_dir()?.join("jobs").join(id);
+        Ok(Self { binding, job })
+    }
+
+    pub fn check(&self, boot: &str, exp: u64) -> Result<()> {
+        let placement = Placement::read(&self.binding.directory)?;
+        let claim = Claim::read(&self.job)?;
+        ensure!(
+            placement.id == self.binding.original.id
+                && placement.owner == self.binding.original.owner
+                && workspace_dir(&self.job)? == env::current_dir()?.join(&self.binding.directory)
+                && self.job.join("ready").is_file()
+                && !self.job.join("suspend").try_exists()?
+                && crate::lease::now()? < exp
+                && exp <= claim.exp
+                && available(&self.job, &claim, boot)?
+                && engine::vm_live(&self.job)?,
+            "workspace unavailable for preview"
+        );
+        self.binding
+            .original
+            .disk
+            .open(&self.binding.directory.join("vm"))?;
+        Ok(())
+    }
+
+    pub fn exec(&self, runtime: &Runtime, exp: u64, port: u16) -> Result<(Child, UnixStream)> {
+        self.check(&runtime.boot, exp)?;
+        let left = exp
+            .checked_sub(crate::lease::now()?)
+            .filter(|&left| left > 0)
+            .context("preview expired")?;
+        let state = env::current_dir()?.join(self.binding.directory.join("vm"));
+        let (cancel, guard) = UnixStream::pair()?;
+        let mut cmd = guest_command(&self.job, &state, &runtime.config.smolvm, "exec", true);
+        cmd.args([
+            "-i",
+            "--timeout",
+            &format!("{left}s"),
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-u",
+            "-c",
+            include_str!("preview_relay.py"),
+            &port.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                let fd = engine::PREVIEW_CANCEL_FD;
+                if libc::dup2(guard.as_raw_fd(), fd) < 0 || libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok((cmd.spawn()?, cancel))
+    }
 }
 
 fn tool_socket(job: &Path) -> Result<PathBuf> {
