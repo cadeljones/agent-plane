@@ -1,5 +1,6 @@
 use crate::{
     client,
+    hosted::{Hosted, RUNTIME_HOST_KEY},
     nomad::Appliance,
     worker::{Enrollment, Worker},
 };
@@ -19,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 const ROLES: [&str; 4] = ["runtime", "provisioner", "broker", "dispatcher"];
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -72,21 +76,28 @@ fn stage_artifact(bundle: &Path, dest: &Path, role: &str) -> Result<()> {
     } else {
         format!("{role}.tar")
     };
-    let src = bundle.join(&name);
+    let staged = tempfile::tempdir_in(dest)?;
+    let path = staged.path().join(&name);
+    copy_bundle_file(
+        bundle,
+        &name,
+        &path,
+        if role == "runtime" { 0o700 } else { 0o600 },
+    )?;
+    fs::rename(path, dest.join(name))?;
+    Ok(())
+}
+
+pub fn copy_bundle_file(bundle: &Path, name: &str, dest: &Path, mode: u32) -> Result<()> {
+    let src = bundle.join(name);
     let meta = fs::symlink_metadata(&src).with_context(|| format!("missing bundle file {name}"))?;
     ensure!(
         meta.is_file() && meta.len() > 0,
         "invalid bundle file {name}"
     );
-    let staged = tempfile::tempdir_in(dest)?;
-    let path = staged.path().join(&name);
-    fs::copy(src, &path)?;
-    fs::set_permissions(
-        &path,
-        fs::Permissions::from_mode(if role == "runtime" { 0o700 } else { 0o600 }),
-    )?;
-    File::open(&path)?.sync_all()?;
-    fs::rename(path, dest.join(name))?;
+    fs::copy(src, dest)?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
+    File::open(dest)?.sync_all()?;
     Ok(())
 }
 
@@ -124,7 +135,7 @@ impl Services {
     pub fn verify_worker(&self, enrollment: &Enrollment) -> Result<()> {
         ensure!(
             matches!(self.placement, Placement::Worker)
-                && Enrollment::load(&self.dir)? == *enrollment,
+                && Enrollment::load(&self.dir, RUNTIME_HOST_KEY)? == *enrollment,
             "refusing to change existing enrollment"
         );
         Ok(())
@@ -143,6 +154,10 @@ impl Services {
         )?;
         fs::write(runtime.join("broker.pem"), enrollment.broker)?;
         fs::write(runtime.join("provisioner.token"), enrollment.token)?;
+        if let Some(hosted) = enrollment.hosted {
+            hosted.install_runtime(bundle, stage)?;
+            hosted.save_models(stage)?;
+        }
         let placement = Placement::Worker;
         write(&stage.join("placement.json"), json!(placement))?;
         fs::rename(stage, &dir)?;
@@ -168,10 +183,19 @@ impl Services {
         let stage = tmp.path();
         fs::create_dir(stage.join("runtime"))?;
         fs::create_dir(stage.join("machines"))?;
+        let hosted = Hosted::generate(bundle)?;
         let placement = match worker {
-            Some(worker) => Placement::Remote(worker),
+            Some(worker) => {
+                if let Some(hosted) = &hosted {
+                    hosted.save_models(stage)?;
+                }
+                Placement::Remote(worker)
+            }
             None => {
                 stage_artifact(bundle, stage, "runtime")?;
+                if let Some(hosted) = &hosted {
+                    hosted.install_runtime(bundle, stage)?;
+                }
                 Placement::Local
             }
         };
@@ -222,17 +246,18 @@ impl Services {
                 "PROVISIONER_LEASE_PUBLIC_KEY_FILE":"/config/broker.pem","PROVISIONER_RUNTIME_SOCKET":"/tmp/runtime.sock"
             }),
         )?;
-        write(
-            &broker.join("settings.json"),
-            json!({
-                "SECRET_KEY_BASE":token(),"BROKER_DB_PATH":"/data/broker.sqlite3","BROKER_ID":audience,
-                "BROKER_PROJECT":repo,"BROKER_COMPARTMENT":"personal","BROKER_REPOSITORY":repo,"BROKER_POLICY_REVISION":revision,
-                "BROKER_OPERATOR_PUBLIC_KEY_FILE":"/config/operator.pem","BROKER_LEASE_PRIVATE_KEY_FILE":"/config/signing.pem",
-                "BROKER_DISPATCHER_TOKEN":dispatcher_token,"BROKER_PROVISIONER_TOKEN":broker_token,
-                "BROKER_RUNTIME_ID":host,"BROKER_PROVISIONER_URL":"unix:///tmp/provisioner.sock",
-                "BROKER_MAX_CPUS":"4","BROKER_MAX_MEMORY_MIB":"4096","BROKER_MAX_LEASE_SECONDS":"300"
-            }),
-        )?;
+        let mut broker_settings = json!({
+            "SECRET_KEY_BASE":token(),"BROKER_DB_PATH":"/data/broker.sqlite3","BROKER_ID":audience,
+            "BROKER_PROJECT":repo,"BROKER_COMPARTMENT":"personal","BROKER_REPOSITORY":repo,"BROKER_POLICY_REVISION":revision,
+            "BROKER_OPERATOR_PUBLIC_KEY_FILE":"/config/operator.pem","BROKER_LEASE_PRIVATE_KEY_FILE":"/config/signing.pem",
+            "BROKER_DISPATCHER_TOKEN":dispatcher_token,"BROKER_PROVISIONER_TOKEN":broker_token,
+            "BROKER_RUNTIME_ID":host,"BROKER_PROVISIONER_URL":"unix:///tmp/provisioner.sock",
+            "BROKER_MAX_CPUS":"4","BROKER_MAX_MEMORY_MIB":"4096","BROKER_MAX_LEASE_SECONDS":"300"
+        });
+        if let Some(hosted) = &hosted {
+            hosted.configure_broker(stage, &mut broker_settings)?;
+        }
+        write(&broker.join("settings.json"), broker_settings)?;
         write(
             &dispatcher.join("settings.json"),
             json!({

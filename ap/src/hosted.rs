@@ -1,0 +1,171 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+pub const BROKER_HOST_KEY: &str = "broker/config/host.key";
+pub const RUNTIME_HOST_KEY: &str = "runtime/harnesses/host.key";
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Models {
+    #[serde(
+        default,
+        deserialize_with = "model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pi: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    claude: Option<String>,
+}
+
+fn model<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let model = String::deserialize(deserializer)?;
+    let mut bytes = model.bytes();
+    if model.len() > 200
+        || !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b))
+    {
+        return Err(serde::de::Error::custom("invalid model ID"));
+    }
+    Ok(Some(model))
+}
+
+impl Models {
+    fn configured(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("pi", self.pi.as_deref()),
+            ("claude", self.claude.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(harness, model)| model.map(|model| (harness, model)))
+    }
+
+    fn load(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("hosted.json");
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("opening hosted.json"),
+        };
+        ensure!(meta.is_file(), "invalid hosted.json file");
+        let bytes = fs::read(path)?;
+        ensure!(
+            bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{'),
+            "hosted.json must be a JSON object"
+        );
+        let models: Self = serde_json::from_slice(&bytes).context("invalid hosted.json")?;
+        models.validate()?;
+        Ok(Some(models))
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.configured().next().is_some(),
+            "hosted.json must configure at least one model"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Hosted {
+    models: Models,
+    host_key: String,
+}
+
+impl Hosted {
+    pub fn generate(bundle: &Path) -> Result<Option<Self>> {
+        let Some(models) = Models::load(bundle)? else {
+            return Ok(None);
+        };
+        let mut bytes = [0u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let host_key = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Some(Self { models, host_key }))
+    }
+
+    pub fn load(dir: &Path, key_path: &str) -> Result<Option<Self>> {
+        let Some(models) = Models::load(dir)? else {
+            return Ok(None);
+        };
+        let host_key = fs::read_to_string(dir.join(key_path))?;
+        let hosted = Self { models, host_key };
+        hosted.validate()?;
+        Ok(Some(hosted))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.models.validate()?;
+        ensure!(
+            self.host_key.len() == 64
+                && self
+                    .host_key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid harness host key"
+        );
+        Ok(())
+    }
+
+    pub fn save_models(&self, dir: &Path) -> Result<()> {
+        fs::write(dir.join("hosted.json"), serde_json::to_vec(&self.models)?)?;
+        Ok(())
+    }
+
+    pub fn configure_broker(&self, dir: &Path, settings: &mut serde_json::Value) -> Result<()> {
+        self.write_key(&dir.join(BROKER_HOST_KEY))?;
+        settings["BROKER_HOST_KEY_FILE"] = "/config/host.key".into();
+        for (harness, model) in self.models.configured() {
+            settings[format!("BROKER_{}_MODEL", harness.to_ascii_uppercase())] = model.into();
+        }
+        Ok(())
+    }
+
+    pub fn install_runtime(&self, bundle: &Path, dir: &Path) -> Result<()> {
+        let source = bundle.join("harnesses");
+        for path in [&source, &source.join("boot")] {
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("opening bundle directory {}", path.display()))?;
+            ensure!(meta.is_dir(), "invalid bundle directory {}", path.display());
+        }
+        let dest = dir.join("runtime/harnesses");
+        fs::create_dir_all(dest.join("boot"))?;
+        let copy = |name: &str, mode| {
+            crate::services::copy_bundle_file(
+                bundle,
+                &format!("harnesses/{name}"),
+                &dest.join(name),
+                mode,
+            )
+        };
+        copy("boot/ap-harness-guest", 0o700)?;
+        for (harness, _) in self.models.configured() {
+            copy(&format!("{harness}.tar"), 0o600)?;
+        }
+        self.write_key(&dir.join(RUNTIME_HOST_KEY))
+    }
+
+    fn write_key(&self, path: &Path) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(self.host_key.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
