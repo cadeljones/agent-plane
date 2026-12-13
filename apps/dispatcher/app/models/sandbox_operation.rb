@@ -11,6 +11,23 @@ class SandboxOperation < ActiveRecord::Base
   scope :confirmed, -> { where.not(sandbox_id: nil) }
   scope :workspaces, -> { where.not(session_id: nil) }
 
+  def self.record_demand!(result, bindings)
+    identity = {broker_id: bindings.fetch("broker_id"), operation_id: result.fetch("operation_id")}
+    candidates = where(identity).limit(2).to_a
+    raise BrokerClient::Unconfirmed if candidates.size > 1
+
+    lineage = bindings.merge("resume_from" => result.fetch("resume_from"))
+    operation = candidates.first || create!(lineage.merge(identity, launch_digest: "workspace_demand"))
+    unless operation.slice(*lineage.keys) == lineage && !operation.snapshot_build?
+      raise BrokerClient::Unconfirmed
+    end
+
+    snapshot = operation.record_result!(result)
+    raise HostedPlacement::Conflict unless BrokerClient::DEMAND_STATUSES.include?(snapshot.fetch("status"))
+
+    snapshot.slice("sandbox_id", "status")
+  end
+
   def record_result!(result)
     with_lock do
       returned_id, returned_status = result.values_at("sandbox_id", "status")

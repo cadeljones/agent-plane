@@ -36,11 +36,22 @@ class HarnessLease < ActiveRecord::Base
   def sealed_tokens(settings)
     generation = HarnessLease.where(session_id: session_id).count + 1
     tokens = {generation: generation, pane_token: token(settings, "pane"), model_token: token(settings, "model")}
-    if sandbox_id
+    if sandbox_id || workspace_seconds
       tokens[:tool_token] = token(settings, "session-tools")
-      sandbox = SandboxLease.authorized(settings).find_by!(session_id: session_id, sandbox_id: sandbox_id)
-      tokens[:workspace_token] = settings.workspace_token(session_id, sandbox_id, sandbox.bound_harness_id)
       tokens[:handoff_key] = settings.handoff_key(session_id, harness_id)
+      workspaces = SandboxLease.authorized(settings).where(session_id: session_id)
+      if workspace_seconds
+        tokens[:demand_key] = token(settings, "demand")
+        sandbox = SandboxLease.current_workspace(session_id)
+        if sandbox && SandboxLease::ACTIVE.include?(sandbox.status) && sandbox.expires_at > Time.now.to_i
+          raise LaunchAuthorization::Invalid unless sandbox.placed_on?(settings) && workspaces.exists?(sandbox.id)
+          tokens[:current_sandbox] = sandbox.sandbox_id
+          tokens[:workspace_token] = settings.workspace_token(session_id, sandbox.sandbox_id, sandbox.bound_harness_id)
+        end
+      else
+        sandbox = workspaces.find_by!(sandbox_id: sandbox_id)
+        tokens[:workspace_token] = settings.workspace_token(session_id, sandbox_id, sandbox.bound_harness_id)
+      end
     end
     cipher = OpenSSL::Cipher.new("aes-256-gcm").encrypt
     cipher.key = settings.host_key

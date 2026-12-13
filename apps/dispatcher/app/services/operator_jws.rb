@@ -26,10 +26,12 @@ module OperatorJws
     raise Invalid
   end
 
-  def self.verify_session!(token, configuration, type, keys, window)
+  def self.verify_session!(token, configuration, type, keys, window, alternate_keys: nil)
     claims = verify(token, configuration.operator_public_key, type: type)
     bindings = configuration.launch_bindings
-    unless claims.keys.sort == keys && claims.slice(*bindings.keys) == bindings && id?(claims["session_id"]) &&
+    claim_keys = claims.keys.sort
+    unless (claim_keys == keys || claim_keys == alternate_keys) &&
+        claims.slice(*bindings.keys) == bindings && id?(claims["session_id"]) &&
         valid_window?(claims["iat"], claims["exp"], max_seconds: window)
       raise Invalid
     end

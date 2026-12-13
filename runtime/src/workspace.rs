@@ -47,7 +47,7 @@ const SCRIPT: &str = include_str!("tool.py");
     rename_all = "lowercase",
     deny_unknown_fields
 )]
-enum Tool {
+pub(crate) enum Tool {
     Bash {
         command: String,
     },

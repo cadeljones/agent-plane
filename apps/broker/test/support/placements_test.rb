@@ -48,6 +48,12 @@ class PlacementsTest < ActionDispatch::IntegrationTest
     payload(launch).except("command").merge("snapshot" => "build")
   end
 
+  def demand(lease, key, after: "new", issued: Time.now.to_i)
+    message = "ap-workspace-demand-v1\n#{lease.harness_id}\n#{after}\n#{issued}"
+    proof = "v1.#{issued}.#{after}.#{OpenSSL::HMAC.hexdigest("SHA256", key, message)}"
+    post "/v1/harnesses/#{lease.harness_id}/workspace", params: JSON.generate(launch: proof), headers: headers
+  end
+
   def workspace_launch(session, previous = nil)
     claims = payload(launch).except("command").merge("workspace" => {"session_id" => session, "resume_from" => previous})
     CompactJws.sign(claims, @operator)

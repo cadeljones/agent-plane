@@ -1718,6 +1718,13 @@ fn hosted(session: &str, status: &str, harness: &str, interface: &str) -> Value 
         "sandbox_id":ID, "resume_from":null})
 }
 
+fn lazy_hosted(session: &str, status: &str, harness: &str, interface: &str) -> Value {
+    let mut record = hosted(session, status, harness, interface);
+    record["sandbox_id"] = Value::Null;
+    record["workspace_seconds"] = json!(300);
+    record
+}
+
 fn workspace_entry(session: &str, id: &str, prior: Option<&str>, status: &str) -> Value {
     json!({"session_id":session, "sandbox_id":id, "resume_from":prior, "status":status})
 }
@@ -1951,24 +1958,10 @@ fn resume_deferred_session_fences_wrong_interface_and_replays_interrupted_posts(
     };
     deny_mismatch();
     let mut child = spawn(&["resume", &id, "--interface", "rpc"]);
-    let (request, workspace_body) = lab.request("POST /v1/sandboxes");
-    assert_eq!(
-        workspace_claims(&workspace_body, &key)["workspace"],
-        json!({"session_id":id,"resume_from":null})
-    );
-    deny_discard("not a never-started deferred intent");
-    child.kill().unwrap();
-    child.wait().unwrap();
-    drop(request);
-    deny_mismatch();
-
-    let mut child = lab.resume(&id, false);
-    let (request, replay) = lab.request("POST /v1/sandboxes");
-    assert_eq!(replay, workspace_body);
-    respond(request, "200 OK", "", json!({"sandbox_id":ID}));
-    workspace_status(&lab, ID, workspace_entry(&id, ID, None, "running"));
     let (request, launch_body) = lab.request("POST /v1/sessions");
     let claims = signed_claims(&launch_body, &key, "ap-host+jwt");
+    assert_eq!(claims["workspace_seconds"], 300);
+    assert!(claims["sandbox_id"].is_null());
     assert_eq!(claims["session_id"], id);
     assert_eq!(claims["interface"], "rpc");
     assert_eq!(claims["model_id"], "test/pi");
@@ -1981,9 +1974,19 @@ fn resume_deferred_session_fences_wrong_interface_and_replays_interrupted_posts(
     let child = spawn(&["resume", &id, "--interface", "rpc"]);
     let (request, replay) = lab.request("POST /v1/sessions");
     assert_eq!(replay, launch_body);
-    respond(request, "200 OK", "", hosted(&id, "running", "pi", "rpc"));
-    session_status(&lab, &id, "200 OK", hosted(&id, "running", "pi", "rpc"));
-    ready_workspace(&lab, &id);
+    respond(
+        request,
+        "200 OK",
+        "",
+        lazy_hosted(&id, "running", "pi", "rpc"),
+    );
+    session_status(
+        &lab,
+        &id,
+        "200 OK",
+        lazy_hosted(&id, "running", "pi", "rpc"),
+    );
+    assert!(!lab.home.path().join("workspace-pending.json").exists());
     let (request, body) = lab.request(&format!("POST /v1/sessions/{id}/pane"));
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
@@ -2025,7 +2028,7 @@ fn resume_expected_interface_fences_remote_wake_and_attach() {
 }
 
 #[test]
-fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claude_prompt() {
+fn new_starts_only_the_harness_and_resume_replays_exact_launch_then_streams_claude_prompt() {
     let lab = Lab::new();
     let key = lab.signing_key();
     let child = lab
@@ -2043,31 +2046,20 @@ fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claud
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (request, body) = lab.request("POST /v1/sandboxes");
-    let workspace = workspace_claims(&body, &key);
-    let session = workspace["workspace"]["session_id"].as_str().unwrap();
-    assert_eq!(workspace["workspace"]["resume_from"], Value::Null);
-    assert_eq!(session.len(), 32);
-    respond(request, "200 OK", "", json!({"sandbox_id":ID}));
-    let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
-    respond(
-        request,
-        "200 OK",
-        "",
-        json!({"sandbox_id":ID, "session_id":session, "resume_from":null,"status":"running"}),
-    );
     let (request, exact) = lab.request("POST /v1/sessions");
     let claims = signed_claims(&exact, &key, "ap-host+jwt");
-    assert_eq!(claims.as_object().unwrap().len(), 15);
-    assert_eq!(claims["session_id"], session);
-    assert_eq!(claims["sandbox_id"], ID);
+    let session = claims["session_id"].as_str().unwrap();
+    assert_eq!(session.len(), 32);
+    assert_eq!(claims.as_object().unwrap().len(), 16);
+    assert!(claims["sandbox_id"].is_null());
+    assert_eq!(claims["workspace_seconds"], 300);
     assert!(claims["resume_from"].is_null());
     assert_eq!(claims["repository"], REPO);
     assert_eq!(claims["harness"], "claude");
     assert_eq!(claims["interface"], "stream-json");
     assert_eq!(claims["model_id"], "test/claude");
     assert_eq!(claims["lease_seconds"], 300);
-    assert_ne!(claims["jti"], workspace["jti"]);
+    assert!(!lab.home.path().join("workspace-pending.json").exists());
     let pending = lab
         .home
         .path()
@@ -2100,17 +2092,17 @@ fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claud
         request,
         "200 OK",
         "",
-        hosted(session, "starting", "claude", "stream-json"),
+        lazy_hosted(session, "starting", "claude", "stream-json"),
     );
     let (request, _) = lab.request(&format!("GET /v1/sessions/{session}"));
     respond(
         request,
         "200 OK",
         "",
-        hosted(session, "running", "claude", "stream-json"),
+        lazy_hosted(session, "running", "claude", "stream-json"),
     );
     assert!(!pending.exists());
-    ready_workspace(&lab, session);
+
     let path = format!("POST /v1/sessions/{session}/pane");
     let (poll, body) = lab.request(&path);
     assert_eq!(
@@ -2151,7 +2143,7 @@ fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claud
 }
 
 #[test]
-fn resume_refuses_changed_bindings_before_restarting_a_pending_workspace() {
+fn resume_refuses_changed_bindings_before_retrying_a_rejected_initial_harness() {
     let lab = Lab::new();
     let key = lab.signing_key();
     let child = lab
@@ -2169,9 +2161,9 @@ fn resume_refuses_changed_bindings_before_restarting_a_pending_workspace() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (request, body) = lab.request("POST /v1/sandboxes");
-    let claims = workspace_claims(&body, &key);
-    let session = claims["workspace"]["session_id"].as_str().unwrap();
+    let (request, body) = lab.request("POST /v1/sessions");
+    let claims = signed_claims(&body, &key, "ap-host+jwt");
+    let session = claims["session_id"].as_str().unwrap();
     respond(
         request,
         "409 Conflict",
@@ -2180,7 +2172,7 @@ fn resume_refuses_changed_bindings_before_restarting_a_pending_workspace() {
     );
     failure(
         lab.finish_without_another_request(child),
-        "workspace start returned HTTP 409",
+        "Broker has no capacity for this harness",
     );
     let config_path = lab.home.path().join("client.json");
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
@@ -2237,10 +2229,10 @@ fn resume_refuses_changed_bindings_before_restarting_a_pending_workspace() {
     }
     fs::write(&config_path, config.to_string()).unwrap();
     let child = lab.resume(session, false);
-    workspace_list(&lab, &[]);
-    let (request, new_body) = lab.request("POST /v1/sandboxes");
-    let new_claims = workspace_claims(&new_body, &key);
-    assert_eq!(new_claims["workspace"], claims["workspace"]);
+    let (request, new_body) = lab.request("POST /v1/sessions");
+    let new_claims = signed_claims(&new_body, &key, "ap-host+jwt");
+    assert_eq!(new_claims["session_id"], session);
+    assert_eq!(new_claims["workspace_seconds"], 300);
     assert_eq!(new_claims["repository"], REPO);
     respond(
         request,
@@ -2250,7 +2242,7 @@ fn resume_refuses_changed_bindings_before_restarting_a_pending_workspace() {
     );
     failure(
         lab.finish_without_another_request(child),
-        "workspace start returned HTTP 409",
+        "Broker has no capacity for this harness",
     );
 }
 
