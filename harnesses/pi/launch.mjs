@@ -5,7 +5,8 @@ import { createInterface } from 'node:readline';
 const modes = new Set(['tui', 'rpc']);
 const blockedRpcCommands = new Set(['export_html', 'switch_session', 'new_session', 'fork', 'clone', 'set_model']);
 const [mode = 'tui', ...extra] = process.argv.slice(2);
-if (!modes.has(mode) || extra.length ||
+const notifyEditor = mode === 'tui' && extra.length === 1 && extra[0] === '--notify-editor';
+if (!modes.has(mode) || (extra.length && !notifyEditor) ||
     (mode === 'tui' && (!process.stdin.isTTY || !process.stdout.isTTY))) {
   console.error('Usage: hosted Pi [tui|rpc]; tui requires a terminal');
   process.exit(2);
@@ -32,6 +33,7 @@ const child = spawn('/usr/bin/flock', [
     TERM: 'xterm-256color',
     LANG: 'C.UTF-8',
     PI_CODING_AGENT_DIR: runtime,
+    ...(notifyEditor ? { AP_NOTIFY_EDITOR: '1' } : {}),
     PI_OFFLINE: '1',
     PI_SKIP_VERSION_CHECK: '1',
     PI_TELEMETRY: '0',

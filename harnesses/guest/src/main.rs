@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{env, io, net::UdpSocket, os::fd::AsRawFd, process::ExitCode, ptr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
-    net::{TcpListener, TcpStream, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     process::Command,
     signal::unix::{SignalKind, signal},
     task::JoinSet,
@@ -65,7 +65,13 @@ async fn proxy(mut local: TcpStream) -> Result<()> {
     Ok(())
 }
 
-async fn serve(mut command: Command) -> Result<ExitCode> {
+async fn serve(mut command: Command, wait_for_editor: bool) -> Result<ExitCode> {
+    let editor = if wait_for_editor {
+        command.arg("--notify-editor");
+        Some(UnixListener::bind("/tmp/ap-pi-editor.sock")?)
+    } else {
+        None
+    };
     let listener = TcpListener::bind("127.0.0.1:18267").await?;
     let mut connections = JoinSet::new();
     let mut control = UnixStream::connect("/run/agent-plane/control.sock").await?;
@@ -75,6 +81,15 @@ async fn serve(mut command: Command) -> Result<ExitCode> {
         .kill_on_drop(true)
         .spawn()
         .context("starting hosted harness")?;
+    if let Some(editor) = editor {
+        tokio::select! {
+            status = harness.wait() => bail!("Pi exited before editor readiness: {}", status?),
+            _ = terminate.recv() => bail!("guest terminated during startup"),
+            result = timeout(Duration::from_secs(60), editor.accept()) => {
+                result.context("waiting for Pi editor")??;
+            }
+        }
+    }
     control.write_u8(1).await?;
     loop {
         tokio::select! {
@@ -122,5 +137,5 @@ fn main() -> Result<ExitCode> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve(command))
+        .block_on(serve(command, args[0] == "pi" && args[1] == "tui"))
 }
