@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, SigningKey, pkcs8::EncodePrivateKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, pkcs8::EncodePrivateKey};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,6 +16,9 @@ use std::{
 };
 
 const ID: &str = "4547abb6cb6945be9ab06ddab9cb5775";
+const SESSION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PRIOR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PENDING: &str = "workspace-pending.json";
 const REPO: &str = "octocat/Hello-World";
 const DEVICE_TOKEN: &str = "lab-operator-token-for-loopback-tests";
 
@@ -83,6 +86,25 @@ impl Lab {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    fn workspace(&self, args: &[&str]) -> Child {
+        self.ap(&[])
+            .arg("workspace")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn signing_key(&self) -> SigningKey {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        write_private(
+            &self.home.path().join("operator-private.pem"),
+            &key.to_pkcs8_pem(Default::default()).unwrap(),
+        );
+        key
     }
 
     fn finish_without_another_request(&self, mut child: Child) -> Output {
@@ -389,6 +411,426 @@ fn run_does_not_retry_a_failed_launch() {
             "Dispatcher launch returned HTTP 503"
         };
         failure(lab.finish_without_another_request(child), message);
+    }
+}
+
+fn workspace_claims(body: &str, key: &SigningKey) -> Value {
+    let json: Value = serde_json::from_str(body).unwrap();
+    let segments: Vec<_> = json["launch"].as_str().unwrap().split('.').collect();
+    assert_eq!(segments.len(), 3);
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(segments[2]).unwrap()).unwrap();
+    key.verifying_key()
+        .verify_strict(
+            format!("{}.{}", segments[0], segments[1]).as_bytes(),
+            &signature,
+        )
+        .unwrap();
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments[1]).unwrap()).unwrap()
+}
+
+#[test]
+fn workspace_recovery_replays_the_exact_start_or_wake_after_restart() {
+    for (args, prior) in [
+        (["start", "--github", REPO], None),
+        (["wake", SESSION, PRIOR], Some(PRIOR)),
+    ] {
+        let lab = Lab::new();
+        let key = lab.signing_key();
+        let mut child = lab.workspace(&args);
+        let (request, body) = lab.request("POST /v1/sandboxes");
+        let claims = workspace_claims(&body, &key);
+        let session = claims["workspace"]["session_id"].as_str().unwrap();
+        let placement = json!({"session_id":session,"resume_from":prior});
+        assert_eq!(claims["workspace"], placement);
+        if prior.is_some() {
+            assert_eq!(session, SESSION);
+        }
+        let path = lab.home.path().join(PENDING);
+        let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record["body"], body);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains(DEVICE_TOKEN));
+        failure(
+            lab.finish_without_another_request(lab.workspace(&["recover"])),
+            "another ap process is handling a workspace POST",
+        );
+        if prior.is_some() {
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            drop(request);
+        } else {
+            drop(request);
+            let output = lab.finish_without_another_request(child);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(claims["jti"].as_str().unwrap()));
+            assert!(stderr.contains(session));
+            assert!(!stderr.contains(record["body"].as_str().unwrap()));
+            failure(output, "pending workspace POST in workspace-pending.json");
+        }
+        failure(
+            lab.finish_without_another_request(lab.workspace(&args)),
+            "ap workspace recover",
+        );
+        failure(
+            lab.finish_without_another_request(lab.workspace(&["abandon"])),
+            "cannot abandon before",
+        );
+
+        lab.configure("http://127.0.0.1:1");
+        failure(
+            lab.finish_without_another_request(lab.workspace(&["recover"])),
+            "Dispatcher URL has changed",
+        );
+        lab.configure(&format!("http://{}", lab.dispatcher.local_addr().unwrap()));
+        fs::remove_file(lab.home.path().join("operator-private.pem")).unwrap();
+        let rejected = lab.workspace(&["recover"]);
+        let (request, replay) = lab.request("POST /v1/sandboxes");
+        assert_eq!(replay, body);
+        respond(
+            request,
+            "403 Forbidden",
+            "",
+            json!({"error":"launch_not_authorized"}),
+        );
+        failure(
+            lab.finish_without_another_request(rejected),
+            "ap workspace recover",
+        );
+        assert!(path.exists());
+
+        let recovered = lab.workspace(&["recover"]);
+        let (request, replay) = lab.request("POST /v1/sandboxes");
+        assert_eq!(replay, body);
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"sandbox_id":ID,"status":"starting"}),
+        );
+        let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"sandbox_id":ID,"status":"running","session_id":session,"resume_from":prior}),
+        );
+        let output = lab.finish_without_another_request(recovered);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, format!("{ID} running\n").as_bytes());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn workspace_clears_definitive_rejection_but_keeps_ambiguous_response() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let pending = lab.home.path().join(PENDING);
+    for (response, cleared) in [
+        (json!({"error":"operation_conflict"}), true),
+        (json!({"error":"unrecognized"}), false),
+    ] {
+        let child = lab.workspace(&["start", "--github", REPO]);
+        let (request, _) = lab.request("POST /v1/sandboxes");
+        respond(request, "409 Conflict", "", response);
+        failure(
+            lab.finish_without_another_request(child),
+            "Dispatcher workspace start returned HTTP 409",
+        );
+        assert_eq!(pending.exists(), !cleared);
+    }
+    let recover = lab.workspace(&["recover"]);
+    let (request, _) = lab.request("POST /v1/sandboxes");
+    respond(
+        request,
+        "409 Conflict",
+        "",
+        json!({"error":"capacity_exhausted"}),
+    );
+    failure(
+        lab.finish_without_another_request(recover),
+        "Dispatcher workspace start returned HTTP 409",
+    );
+    assert!(!pending.exists());
+}
+
+#[test]
+fn workspace_abandon_removes_only_an_expired_private_record_and_never_calls_dispatcher() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let child = lab.workspace(&["wake", SESSION, PRIOR]);
+    let (request, body) = lab.request("POST /v1/sandboxes");
+    drop(request);
+    failure(
+        lab.finish_without_another_request(child),
+        "ap workspace recover",
+    );
+    let path = lab.home.path().join(PENDING);
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut claims = workspace_claims(&body, &key);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (exp, allowed) in [(now - 60, false), (now - 360, true)] {
+        claims["iat"] = json!(exp - 120);
+        claims["exp"] = json!(exp);
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        let signed = format!("{header}.{payload}");
+        let signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+        record["body"] = json!(json!({"launch":format!("{signed}.{signature}")}).to_string());
+        fs::write(&path, record.to_string()).unwrap();
+        if !allowed {
+            failure(
+                lab.finish_without_another_request(lab.workspace(&["abandon"])),
+                "cannot abandon before",
+            );
+            assert!(path.exists());
+        }
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    failure(
+        lab.finish_without_another_request(lab.workspace(&["recover"])),
+        "must not be accessible to group or others",
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let moved = path.with_extension("private");
+    fs::rename(&path, &moved).unwrap();
+    symlink(&moved, &path).unwrap();
+    failure(
+        lab.finish_without_another_request(lab.workspace(&["recover"])),
+        "opening workspace-pending.json",
+    );
+    fs::remove_file(&path).unwrap();
+    fs::rename(&moved, &path).unwrap();
+    fs::remove_file(lab.home.path().join("client.json")).unwrap();
+    let output = lab.finish_without_another_request(lab.workspace(&["abandon"]));
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not cancel a remote workspace"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn workspace_start_and_wake_reject_unrelated_inspections() {
+    for (args, extra, error) in [
+        (
+            ["start", "--github", REPO],
+            json!({}),
+            "mismatched workspace session ID",
+        ),
+        (
+            ["start", "--github", REPO],
+            json!({"resume_from": PRIOR}),
+            "mismatched workspace resume_from",
+        ),
+        (
+            ["start", "--github", REPO],
+            json!({"status":"running"}),
+            "mismatched workspace resume_from",
+        ),
+        (
+            ["start", "--github", REPO],
+            json!({"status": "archived", "resume_from": null}),
+            "workspace is archived",
+        ),
+        (
+            ["wake", SESSION, PRIOR],
+            json!({"session_id":PRIOR,"resume_from":PRIOR}),
+            "mismatched workspace session ID",
+        ),
+        (
+            ["wake", SESSION, PRIOR],
+            json!({"status":"running"}),
+            "mismatched workspace resume_from",
+        ),
+        (
+            ["wake", SESSION, PRIOR],
+            json!({"resume_from":null}),
+            "mismatched workspace resume_from",
+        ),
+    ] {
+        let lab = Lab::new();
+        let key = lab.signing_key();
+        let child = lab.workspace(&args);
+        let (request, body) = lab.request("POST /v1/sandboxes");
+        let claims = workspace_claims(&body, &key);
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"sandbox_id":ID,"status":"running"}),
+        );
+        let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+        let mut result = json!({"sandbox_id":ID,"status":"running"});
+        if !extra.as_object().unwrap().is_empty() {
+            result["session_id"] = claims["workspace"]["session_id"].clone();
+        }
+        result
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        respond(request, "200 OK", "", result);
+        failure(lab.finish_without_another_request(child), error);
+        assert_eq!(
+            lab.home.path().join(PENDING).exists(),
+            error != "workspace is archived"
+        );
+    }
+}
+
+#[test]
+fn workspace_lifecycle_checks_the_session_and_names_the_failed_operation() {
+    for (verb, status) in [("suspend", "suspended"), ("archive", "archived")] {
+        let lab = Lab::new();
+        let key = lab.signing_key();
+        for session in [None, Some(PRIOR), Some(SESSION)] {
+            let child = lab.workspace(&[verb, SESSION, ID]);
+            let (request, body) = lab.request(&format!("POST /v1/sandboxes/{ID}/{verb}"));
+            let claims = workspace_claims(&body, &key);
+            assert_eq!(claims["session_id"], SESSION);
+            assert_eq!(claims["sub"], ID);
+            if let Some(session) = session {
+                respond(request, "200 OK", "", json!({"sandbox_id":ID}));
+                let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+                respond(
+                    request,
+                    "200 OK",
+                    "",
+                    json!({"sandbox_id":ID,"session_id":session,"status":status}),
+                );
+                let output = lab.finish_without_another_request(child);
+                if session == SESSION {
+                    assert!(output.status.success());
+                    assert_eq!(output.stdout, format!("{ID} {status}\n").as_bytes());
+                } else {
+                    failure(output, "mismatched workspace session ID");
+                }
+            } else {
+                respond(
+                    request,
+                    "409 Conflict",
+                    "",
+                    json!({"error":"invalid_state"}),
+                );
+                failure(
+                    lab.finish_without_another_request(child),
+                    &format!("Dispatcher {verb} returned HTTP 409"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn workspace_list_uses_only_paginated_metadata() {
+    let lab = Lab::new();
+    let child = lab.workspace(&["list"]);
+    let (request, _) = lab.request("GET /v1/workspaces?after=0");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"workspaces":[{"session_id":SESSION,"sandbox_id":PRIOR,"resume_from":null,"status":"suspended"}], "next_after":7}),
+    );
+    let (request, _) = lab.request("GET /v1/workspaces?after=7");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"workspaces":[{"session_id":SESSION,"sandbox_id":ID,"resume_from":PRIOR,"status":"running"}], "next_after":null}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        format!("{SESSION} {PRIOR} suspended\n{SESSION} {ID} running\n").as_bytes()
+    );
+}
+
+#[test]
+fn workspace_list_rejects_invalid_cursors_and_does_not_print_unsafe_pages() {
+    let lab = Lab::new();
+    for cursor in [
+        json!(-1),
+        json!(0),
+        json!(1.5),
+        json!("1"),
+        json!(false),
+        serde_json::from_str("18446744073709551616").unwrap(),
+    ] {
+        let child = lab.workspace(&["list"]);
+        let (request, _) = lab.request("GET /v1/workspaces?after=0");
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"workspaces":[], "next_after":cursor}),
+        );
+        let error = if cursor == json!(0) {
+            "invalid workspace list cursor"
+        } else {
+            "valid JSON"
+        };
+        failure(lab.finish_without_another_request(child), error);
+    }
+    let child = lab.workspace(&["list"]);
+    let (request, _) = lab.request("GET /v1/workspaces?after=0");
+    respond(request, "200 OK", "", json!({"workspaces":[]}));
+    failure(lab.finish_without_another_request(child), "valid JSON");
+
+    let child = lab.workspace(&["list"]);
+    let (request, _) = lab.request("GET /v1/workspaces?after=0");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"workspaces":[], "next_after":5}),
+    );
+    let (request, _) = lab.request("GET /v1/workspaces?after=5");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"workspaces":[], "next_after":5}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "invalid workspace list cursor",
+    );
+    for (key, value) in [
+        ("session_id", "\x1b[2J"),
+        ("sandbox_id", "\x1b[2J"),
+        ("resume_from", "\x1b[2J"),
+        ("status", "\x1b[2J"),
+    ] {
+        let child = lab.workspace(&["list"]);
+        let (request, _) = lab.request("GET /v1/workspaces?after=0");
+        let entry =
+            json!({"session_id":SESSION,"sandbox_id":ID,"resume_from":PRIOR,"status":"running"});
+        let mut invalid = entry.clone();
+        invalid[key] = json!(value);
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"workspaces":[entry, invalid], "next_after":null}),
+        );
+        failure(
+            lab.finish_without_another_request(child),
+            "invalid workspace",
+        );
     }
 }
 
