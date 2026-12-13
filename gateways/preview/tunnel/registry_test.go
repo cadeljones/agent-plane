@@ -154,6 +154,51 @@ func (f *fixture) signedPulse(t *testing.T, lease string, duration time.Duration
 	})
 }
 
+func TestIssueTimeWaitsForRegistrationAndRenewal(t *testing.T) {
+	issued := make(chan int64, 4)
+	f := newFixture(t, time.Minute, func(f *fixture, _ context.Context, lease string) (string, error) {
+		iat := time.Now().Unix() + 1
+		issued <- iat
+		hash := sha256.Sum256([]byte(lease))
+		return signedJSON(t, f.key, "ap-preview-pulse+jwt", map[string]any{
+			"aud": testHost, "sub": testID, "lease_sha256": hex.EncodeToString(hash[:]), "iat": iat, "exp": iat + 12,
+		}), nil
+	})
+	start := time.Now().Unix() + 1
+	f.lease = signedJSON(t, f.key, "ap-preview+jwt", leaseFields(start, f.expires.Unix()))
+	delivered := make(chan int64, 1)
+	f.startRuntime(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/pulse" {
+			echo(w, r)
+			return
+		}
+		delivered <- time.Now().Unix()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	if issuedAt := <-issued; issuedAt <= start || time.Now().Unix() < issuedAt {
+		t.Fatal("authorized before issue time")
+	}
+	select {
+	case at := <-delivered:
+		if at < <-issued {
+			t.Fatal("renewed early")
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("nearby future pulse dropped")
+	}
+}
+
+func TestIssueTimeWaitRespectsCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	_, err := verifyCurrent(ctx, func(now time.Time) (int, error) {
+		return 0, lifetime(now, now.Unix()+2, now.Unix()+50, 3600)
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected deadline result: %v", err)
+	}
+}
+
 func (f *fixture) connect(t *testing.T, config *tls.Config) *tls.Conn {
 	t.Helper()
 	raw, err := net.DialTimeout("unix", f.listener.Addr().String(), time.Second)
