@@ -98,6 +98,9 @@ class RuntimeClient
   end
 
   def preview_success(body, preview_id)
+    unless [Encoding::BINARY, Encoding::UTF_8, Encoding::US_ASCII].include?(body.encoding) && body.ascii_only? && !body.match?(%r{[/\\]})
+      return failure(:invalid_runtime_response)
+    end
     expected = {"preview_id" => preview_id, "status" => "connected"}
     return failure(:invalid_runtime_response) unless JSON.parse(body, allow_duplicate_key: false) == expected
 

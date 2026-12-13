@@ -102,10 +102,11 @@ class PreviewsApiTest < ActionDispatch::IntegrationTest
     record_placement
     duplicate = %({"preview_id":"#{PREVIEW_ID}","status":"connected","status":"connected"})
     serve([200, CONNECTED.merge("echo" => @lease)], [200, CONNECTED.merge("preview_id" => SANDBOX_ID)],
-      [200, CONNECTED.merge("status" => "starting")], [200, duplicate], [201, CONNECTED], [302, CONNECTED],
+      [200, CONNECTED.merge("status" => "starting")], [200, duplicate],
+      [200, "/*comment*/#{JSON.generate(CONNECTED)}"], [200, "\xff".b], [201, CONNECTED], [302, CONNECTED],
       [403, {error: @lease}], [503, {error: @lease}])
 
-    6.times do
+    8.times do
       submit
       assert_response :bad_gateway
       assert_equal({"error" => "invalid_runtime_response"}, response.parsed_body)
