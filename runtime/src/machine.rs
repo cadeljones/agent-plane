@@ -93,17 +93,18 @@ pub fn command(job: &Path, smolvm: &Path) -> Command {
     command
 }
 
-pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
+pub async fn run(job: &Path, config: &crate::Config, lease: Lease) -> Result<Output> {
+    let image = config.sandbox_image()?;
     let command = lease.command.as_deref().context("missing command")?;
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
     ensure!(seconds > 0, "lease too short to start");
-    let mut child = self::command(job, smolvm)
+    let mut child = self::command(job, &config.smolvm)
         .args([
             "machine",
             "run",
             "--image",
-            IMAGE,
+            &image,
             "--block-private",
             "--allow-host",
             "github.com",

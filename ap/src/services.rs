@@ -14,6 +14,7 @@ use ed25519_dalek::{
 };
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::Read,
@@ -73,6 +74,30 @@ fn key(secret: &Path, public: &Path) -> Result<()> {
 fn write(path: &Path, value: Value) -> Result<()> {
     fs::write(path, serde_json::to_vec_pretty(&value)?)?;
     Ok(())
+}
+
+fn configure_runtime(
+    root: &Path,
+    runtime: &Path,
+    host_id: Uuid,
+    bundle: Option<&Path>,
+) -> Result<()> {
+    let mut config = json!({"host_id":host_id, "smolvm":root.join("runtime/smolvm")});
+    if let Some(bundle) = bundle {
+        let name = "sandbox.tar";
+        match fs::symlink_metadata(bundle.join(name)) {
+            Ok(_) => {
+                let dest = runtime.join(name);
+                copy_bundle_file(bundle, name, &dest, 0o400)?;
+                let mut hash = Sha256::new();
+                std::io::copy(&mut File::open(dest)?, &mut hash)?;
+                config["sandbox_sha256"] = format!("{:x}", hash.finalize()).into();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e).context("checking sandbox.tar"),
+        }
+    }
+    write(&runtime.join("runtime.json"), config)
 }
 
 fn stage_artifact(bundle: &Path, dest: &Path, role: &str) -> Result<()> {
@@ -214,10 +239,7 @@ impl Services {
         let runtime = stage.join("runtime");
         fs::create_dir(&runtime)?;
         stage_artifact(bundle, stage, "runtime")?;
-        write(
-            &runtime.join("runtime.json"),
-            json!({"host_id":enrollment.host_id,"smolvm":root.join("runtime/smolvm")}),
-        )?;
+        configure_runtime(root, &runtime, enrollment.host_id, Some(bundle))?;
         fs::write(runtime.join("broker.pem"), enrollment.broker)?;
         fs::write(runtime.join("provisioner.token"), enrollment.token)?;
         if let Some(hosted) = enrollment.hosted {
@@ -345,11 +367,11 @@ impl Services {
             client_settings["preview_origin"] = preview.origin().into();
         }
         write(&stage.join("client.json"), client_settings)?;
-        write(
-            &runtime.join("runtime.json"),
-            json!({
-                "host_id":host,"smolvm":root.join("runtime/smolvm")
-            }),
+        configure_runtime(
+            root,
+            &runtime,
+            host,
+            matches!(placement, Placement::Local).then_some(bundle),
         )?;
         write(
             &provisioner.join("settings.json"),
