@@ -15,6 +15,6 @@ module Broker
     config.action_controller.wrap_parameters_by_default = false
     config.active_record.dump_schema_after_migration = false
     config.active_record.maintain_test_schema = false
-    config.filter_parameters += %i[authorization launch signed_lease command]
+    config.filter_parameters += %i[authorization launch signed_lease command pane_token model_token sealed]
   end
 end

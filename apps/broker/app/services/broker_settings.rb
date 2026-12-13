@@ -10,14 +10,30 @@ class BrokerSettings
   LEASE_RANGE = 1..3600
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
+  attr_reader :host_key, :models
   attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key
 
   def initialize(env)
+    @models = %w[pi claude].filter_map do |harness|
+      name = "BROKER_#{harness.upcase}_MODEL"
+      next unless env.key?(name)
+      model = required(env, name)
+      raise ArgumentError, "Invalid model ID" unless /\A[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,199}\z/.match?(model)
+      [harness, model]
+    end.to_h.freeze
+    unless @models.empty?
+      key = File.binread(required(env, "BROKER_HOST_KEY_FILE"), 66).delete_suffix("\n")
+      raise ArgumentError, "Invalid harness host key" unless /\A[0-9a-f]{64}\z/.match?(key)
+      @host_key = [key].pack("H*").freeze
+    end
     @broker_id = required(env, "BROKER_ID")
     @project = required(env, "BROKER_PROJECT")
     @compartment = required(env, "BROKER_COMPARTMENT")
+    if !@models.empty? && [@project, @compartment].any? { |value| value.bytesize > 256 || !value.valid_encoding? || value.blank? }
+      raise ArgumentError, "Invalid hosted placement scope"
+    end
     @policy_revision = required(env, "BROKER_POLICY_REVISION")
     @repository = required(env, "BROKER_REPOSITORY")
     owner, repo = @repository.split("/", 2)
@@ -39,7 +55,15 @@ class BrokerSettings
     raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
   end
 
-  def workspace_token(session_id, placement)
+  def handoff_key(session_id, harness_id)
+    Base64.urlsafe_encode64(lease_key.sign(nil, "ap-rebind-v1:#{session_id}:#{harness_id}"), padding: false)
+  end
+
+  def workspace_token(session_id, placement, bound_harness_id = nil)
+    if bound_harness_id
+      mac = OpenSSL::HMAC.digest("SHA512", handoff_key(session_id, bound_harness_id), "ap-workspace-v1:#{placement}")
+      return Base64.urlsafe_encode64(mac, padding: false)
+    end
     Base64.urlsafe_encode64(lease_key.sign(nil, "ap-tools-v1:#{session_id}:#{placement}"), padding: false)
   end
 

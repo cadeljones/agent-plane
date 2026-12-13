@@ -15,7 +15,20 @@ class ProvisionerClient
       @transport = {}
       @endpoint = uri.to_s
     end
+    @harnesses = @endpoint.delete_suffix("/sandboxes") + "/harnesses"
     @token = settings.provisioner_token
+  end
+
+  def start_harness(lease)
+    perform(:post, @harnesses, lease, 4096, json: {lease: lease.signed_lease}).fetch("status")
+  end
+
+  def suspend_harness(lease, grant)
+    perform(:post, "#{@harnesses}/#{lease.harness_id}/suspend", lease, 4096, json: {lease: grant}).fetch("status")
+  end
+
+  def inspect_harness(lease)
+    perform(:get, "#{@harnesses}/#{lease.harness_id}", lease, 4096).fetch("status")
   end
 
   def start_sandbox(lease)
@@ -45,9 +58,10 @@ class ProvisionerClient
   private
 
   def perform(method, url, lease, limit, **options)
-    session = HTTPX.with(**@transport, debug_redact: true,
+    session = HTTPX.with(**@transport, debug_redact: true, http1_class: BoundedHttp1,
+      ssl: {alpn_protocols: ["http/1.1"]}, decompress_response_body: false,
       timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
-      headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Connection" => "close"})
+      headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
     reply = session.request(method, url, **options)
     raise Unconfirmed if reply.is_a?(HTTPX::ErrorResponse)
     if method == :get && reply.status == 404 && (reply.to_s.empty? || CompactJws.parse_json(reply.to_s) == {"error" => "unknown_sandbox"})
@@ -56,6 +70,13 @@ class ProvisionerClient
     raise Unconfirmed unless reply.status == 200
 
     result = CompactJws.parse_json(reply.to_s)
+    if lease.is_a?(HarnessLease)
+      unless result.is_a?(Hash) && result.keys.sort == %w[harness_id status] &&
+          result["harness_id"] == lease.harness_id && HarnessLease::TRANSITIONS.key?(result["status"])
+        raise Unconfirmed
+      end
+      return result
+    end
     allowed = lease.workspace_id ? %w[starting running suspended archived exited] : %w[running exited]
     unless result.is_a?(Hash) && result["sandbox_id"] == lease.sandbox_id && allowed.include?(result["status"])
       raise Unconfirmed

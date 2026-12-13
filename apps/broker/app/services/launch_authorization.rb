@@ -59,12 +59,12 @@ class LaunchAuthorization
     end
   end
 
-  def lease_claims(settings, sandbox_id, workspace_id, now)
+  def lease_claims(settings, sandbox_id, workspace_id, now, bound_harness_id)
     claims = @claims.slice("jti", "repository", "command", "cpus", "memory_mib").merge(
       "aud" => settings.runtime_id, "sub" => sandbox_id, "iat" => now, "exp" => now + lease_seconds
     )
     if workspace_id
-      token = settings.workspace_token(session_id, sandbox_id)
+      token = settings.workspace_token(session_id, sandbox_id, bound_harness_id)
       claims["workspace"] = @claims.fetch("workspace").merge("id" => workspace_id,
         "project" => settings.project, "compartment" => settings.compartment,
         "token_sha256" => Digest::SHA256.hexdigest(token))

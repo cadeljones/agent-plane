@@ -1,0 +1,119 @@
+class HarnessLaunch
+  INTERFACES = {"pi" => %w[tui rpc], "claude" => %w[tui stream-json]}.freeze
+  CLAIMS = %w[aud compartment exp harness iat interface jti lease_seconds model_id policy_revision project repository resume_from sandbox_id session_id].freeze
+  SUSPEND = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
+  CPU = 1
+  MEMORY = 1536
+
+  def initialize(settings)
+    @settings = settings
+    @client = ProvisionerClient.new(settings)
+  end
+
+  def call(token)
+    claims = verify(token, "ap-host+jwt", CLAIMS, 300)
+    harness, interface, model = claims.values_at("harness", "interface", "model_id")
+    seconds = claims["lease_seconds"]
+    unless INTERFACES[harness]&.include?(interface) && model && @settings.models[harness] == model &&
+        id?(claims["jti"]) && %w[resume_from sandbox_id].all? { |key| claims[key].nil? || id?(claims[key]) } &&
+        seconds.is_a?(Integer) && seconds.between?(1, @settings.max_lease_seconds)
+      raise LaunchAuthorization::Invalid
+    end
+
+    lease = reserve(claims, Digest::SHA256.hexdigest(token))
+    return lease unless lease.status == "reserved"
+
+    if lease.expires_at <= Time.now.to_i
+      HarnessLease.expire_due!
+      return lease.reload
+    end
+    lease.confirm!(@client.start_harness(lease))
+  end
+
+  def suspend(lease, token)
+    claims = verify(token, "ap-host-suspend+jwt", SUSPEND, 60)
+    now = Time.now.to_i
+    unless claims["sub"] == lease.harness_id && claims["session_id"] == lease.session_id &&
+        claims["iat"] <= now && now < claims["exp"]
+      raise LaunchAuthorization::Invalid
+    end
+    return lease if lease.status == "suspended"
+
+    count = HarnessLease.where(id: lease.id, status: %w[starting running stopping]).where("expires_at > ?", now)
+      .update_all(status: "stopping", updated_at: Time.now)
+    raise SandboxLaunch::OperationConflict unless count == 1
+
+    grant = CompactJws.sign({"aud" => lease.runtime_id, "sub" => lease.harness_id, "iat" => now, "exp" => claims["exp"]},
+      @settings.lease_key, type: "ap-harness-suspend+jwt")
+    lease.confirm!(@client.suspend_harness(lease, grant))
+  end
+
+  private
+
+  def id?(value)
+    value.is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(value)
+  end
+
+  def verify(token, type, keys, window)
+    claims = CompactJws.verify(token, @settings.operator_key, type: type)
+    unless claims.is_a?(Hash) && claims.keys.sort == keys && id?(claims["session_id"]) &&
+        claims.values_at("aud", "project", "compartment", "policy_revision", "repository") ==
+          [@settings.broker_id, @settings.project, @settings.compartment, @settings.policy_revision, @settings.repository] &&
+        claims["iat"].is_a?(Integer) && claims["exp"].is_a?(Integer) && (1..window).cover?(claims["exp"] - claims["iat"])
+      raise LaunchAuthorization::Invalid
+    end
+    claims
+  rescue CompactJws::Invalid
+    raise LaunchAuthorization::Invalid
+  end
+
+  def reserve(claims, digest)
+    HarnessLease.transaction do
+      now = Time.now.to_i
+      HarnessLease.expire_due!(now)
+      existing = HarnessLease.find_by(operation_id: claims.fetch("jti"))
+      if existing
+        raise SandboxLaunch::OperationConflict unless existing.launch_digest == digest
+        raise LaunchAuthorization::Invalid unless HarnessLease.authorized(@settings).exists?(id: existing.id)
+        next existing
+      end
+
+      raise LaunchAuthorization::Invalid unless claims["iat"] <= now && now < claims["exp"]
+      check_session!(claims, now)
+      ComputeCapacity.check!(@settings, now, CPU, MEMORY)
+      lease = HarnessLease.new(claims.slice("project", "compartment", "repository", "policy_revision", "harness",
+        "interface", "session_id", "model_id", "sandbox_id"))
+      lease.assign_attributes(operation_id: claims.fetch("jti"), harness_id: SecureRandom.hex(16),
+        launch_digest: digest, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
+        status: "reserved", cpus: CPU, memory_mib: MEMORY, expires_at: now + claims.fetch("lease_seconds"))
+      payload = lease.attributes.slice("session_id", "project", "compartment", "harness", "interface", "model_id",
+        "sandbox_id", "cpus", "memory_mib").merge("aud" => lease.runtime_id, "sub" => lease.harness_id,
+          "jti" => lease.operation_id, "iat" => now, "exp" => lease.expires_at, "sealed" => lease.sealed_tokens(@settings))
+      lease.signed_lease = CompactJws.sign(payload, @settings.lease_key, type: "ap-harness+jwt")
+      lease.save!
+      lease
+    end
+  end
+
+  def check_session!(claims, now)
+    session = claims.fetch("session_id")
+    previous = HarnessLease.where(session_id: session).order(:id).last
+    if previous
+      unless HarnessLease.authorized(@settings).exists?(id: previous.id) && previous.harness == claims["harness"] &&
+          previous.model_id == claims["model_id"] && previous.sandbox_id.nil? == claims["sandbox_id"].nil?
+        raise LaunchAuthorization::Invalid
+      end
+      unless previous.harness_id == claims["resume_from"] && previous.expires_at <= now &&
+          %w[suspended exited expired].include?(previous.status)
+        raise SandboxLaunch::OperationConflict
+      end
+    elsif claims["resume_from"]
+      raise LaunchAuthorization::Invalid
+    end
+    return unless claims["sandbox_id"]
+
+    sandbox = SandboxLease.authorized(@settings).find_by(session_id: session, sandbox_id: claims["sandbox_id"])
+    raise LaunchAuthorization::Invalid unless sandbox&.placed_on?(@settings)
+    raise SandboxLaunch::OperationConflict unless sandbox.status == "running" && sandbox.expires_at > now
+  end
+end

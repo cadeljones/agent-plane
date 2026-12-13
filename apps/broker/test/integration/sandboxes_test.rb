@@ -1,46 +1,6 @@
-require "test_helper"
-require "tempfile"
-require_relative "../support/loopback_provisioner"
+require_relative "../support/placements_test"
 
-class SandboxesTest < ActionDispatch::IntegrationTest
-  self.use_transactional_tests = false
-
-  setup do
-    SandboxLease.delete_all
-    @operator = OpenSSL::PKey.generate_key("ED25519")
-    @broker = OpenSSL::PKey.generate_key("ED25519")
-    @runtime_key = OpenSSL::PKey.read(@broker.public_to_pem)
-    @operator_pem = Tempfile.create("broker-operator")
-    @operator_pem.write(@operator.public_to_pem)
-    @operator_pem.flush
-    @broker_pem = Tempfile.create("broker-lease")
-    @broker_pem.write(@broker.private_to_pem)
-    @broker_pem.flush
-
-    @provider = LoopbackProvisioner.new do |request|
-      claims = payload(request.body.fetch("lease"))
-      ["200 OK", JSON.generate(sandbox_id: claims.fetch("sub"), status: "running")]
-    end
-    @env = {
-      "BROKER_ID" => "lab-broker", "BROKER_PROJECT" => "example", "BROKER_COMPARTMENT" => "lab",
-      "BROKER_POLICY_REVISION" => "revision-1", "BROKER_REPOSITORY" => "git/git",
-      "BROKER_MAX_CPUS" => "2", "BROKER_MAX_MEMORY_MIB" => "1024", "BROKER_MAX_LEASE_SECONDS" => "3600",
-      "BROKER_DISPATCHER_TOKEN" => SecureRandom.hex(32), "BROKER_PROVISIONER_TOKEN" => SecureRandom.hex(32),
-      "BROKER_PROVISIONER_URL" => @provider.origin, "BROKER_RUNTIME_ID" => "lab-runtime",
-      "BROKER_OPERATOR_PUBLIC_KEY_FILE" => @operator_pem.path, "BROKER_LEASE_PRIVATE_KEY_FILE" => @broker_pem.path
-    }
-    configure
-  end
-
-  teardown do
-    @provider&.stop
-    [@operator_pem, @broker_pem].compact.each do |file|
-      file.close
-      File.unlink(file.path)
-    end
-    Rails.application.config.x.broker.settings = nil
-  end
-
+class SandboxesTest < PlacementsTest
   test "authorizes independently and sends only the signed lease over HTTP after the reservation commits" do
     token = launch
     iat = Time.now.to_i
@@ -455,6 +415,10 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     submit(workspace_launch(session, id))
     assert_response :ok
     failed = response.parsed_body.fetch("sandbox_id")
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(result.merge(sandbox_id: failed, workspace_ready: false, recover_from: "untrusted"))] }
+    get "/v1/sandboxes/#{failed}", headers: headers
+    assert_response :ok
+    assert_equal id, response.parsed_body.fetch("recover_from")
     travel 301.seconds
     submit(workspace_launch(session, failed))
     assert_error 409, "operation_conflict"
@@ -555,57 +519,5 @@ class SandboxesTest < ActionDispatch::IntegrationTest
       assert_error 403, "launch_not_authorized"
     end
     assert @provider.requests.empty?
-  end
-
-  private
-
-  def workspace_launch(session, previous = nil)
-    claims = payload(launch).except("command").merge("workspace" => {"session_id" => session, "resume_from" => previous})
-    CompactJws.sign(claims, @operator)
-  end
-
-  def reply(id, state)
-    ["200 OK", JSON.generate(sandbox_id: id, status: state)]
-  end
-
-  def lifecycle(id, action, session, type: "ap-#{action}+jwt", overrides: {})
-    claims = payload(launch).slice("aud", "project", "compartment", "repository", "policy_revision", "iat")
-      .merge("exp" => Time.now.to_i + 30, "session_id" => session, "sub" => id).merge(overrides)
-    token = CompactJws.sign(claims, @operator, type: type)
-    post "/v1/sandboxes/#{id}/#{action}", params: JSON.generate(launch: token), headers: headers
-  end
-
-  def configure
-    Rails.application.config.x.broker.settings = BrokerSettings.new(@env)
-  end
-
-  def launch(overrides = {}, key: @operator)
-    now = Time.now.to_i
-    sign_payload(JSON.generate({
-      "aud" => "lab-broker", "jti" => SecureRandom.hex(16), "project" => "example", "compartment" => "lab",
-      "policy_revision" => "revision-1", "iat" => now, "exp" => now + 120,
-      "repository" => "git/git", "command" => "printf 'hello\\n'", "cpus" => 1, "memory_mib" => 512, "lease_seconds" => 300
-    }.merge(overrides)), key: key)
-  end
-
-  def sign_payload(payload, key: @operator)
-    content = ['{"alg":"EdDSA","typ":"JWT"}', payload].map { |value| Base64.urlsafe_encode64(value, padding: false) }.join(".")
-    "#{content}.#{Base64.urlsafe_encode64(key.sign(nil, content), padding: false)}"
-  end
-
-  def submit(token, authorization: @env.fetch("BROKER_DISPATCHER_TOKEN"), extra: {})
-    post "/v1/sandboxes", params: JSON.generate({"launch" => token}.merge(extra)), headers: headers(authorization)
-  end
-
-  def headers(authorization = @env.fetch("BROKER_DISPATCHER_TOKEN"))
-    {"Authorization" => "Bearer #{authorization}", "Content-Type" => "application/json"}
-  end
-
-  def payload(token) = decode_json(token.split(".").fetch(1))
-  def decode_json(segment) = JSON.parse(Base64.urlsafe_decode64(segment))
-
-  def assert_error(status, error)
-    assert_response status
-    assert_equal({"error" => error}, response.parsed_body)
   end
 end
