@@ -4,7 +4,10 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signer;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::json;
 use std::{
     io::{self, Read, Write},
@@ -79,7 +82,7 @@ struct Revoked {
 struct Listing {
     session_id: String,
     sandbox_id: String,
-    previews: Vec<Box<serde_json::value::RawValue>>,
+    previews: Vec<Object<Grant>>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +91,28 @@ struct Grant {
     preview_id: String,
     port: u16,
     expires_at: u64,
+}
+
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a preview object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
 }
 
 fn read_response<T: serde::de::DeserializeOwned>(
@@ -105,10 +130,9 @@ fn read_response<T: serde::de::DeserializeOwned>(
     if bytes.len() > 4096 {
         return Err(DispatcherError::OversizedBody);
     }
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(DispatcherError::InvalidJson);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| DispatcherError::InvalidJson)
+    serde_json::from_slice::<Object<T>>(&bytes)
+        .map(|Object(value)| value)
+        .map_err(|_| DispatcherError::InvalidJson)
 }
 
 pub fn validate_preview_origin(raw: &str) -> Result<reqwest::Url> {
@@ -161,14 +185,12 @@ fn list(home: &ClientHome, config: &ClientConfig, session: &str, sandbox: &str) 
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut ids = std::collections::HashSet::new();
     let mut lines = Vec::new();
-    for raw in listing.previews {
-        ensure!(raw.get().starts_with('{'), "invalid preview record");
-        let Grant {
-            preview_id,
-            port,
-            expires_at,
-        } = serde_json::from_str(raw.get())
-            .map_err(|_| anyhow::anyhow!("invalid preview record"))?;
+    for Object(Grant {
+        preview_id,
+        port,
+        expires_at,
+    }) in listing.previews
+    {
         ensure!(
             valid_id(&preview_id)
                 && port >= 1024
