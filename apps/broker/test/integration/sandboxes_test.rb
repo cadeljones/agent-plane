@@ -444,6 +444,24 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     assert_equal "running", response.parsed_body.fetch("status")
   end
 
+  test "separate cleanup authority can archive a stopped workspace without another lease" do
+    session = SecureRandom.hex(16)
+    submit(workspace_launch(session))
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.replies << lambda do |_|
+      ["200 OK", JSON.generate(sandbox_id: id, status: "exited", workspace_ready: true,
+        exit_code: 125, stdout: "", stderr: "compute lease expired")]
+    end
+    get "/v1/sandboxes/#{id}", headers: headers
+    assert_response :ok
+    @provider.replies << ->(_) { reply(id, "archived") }
+    lifecycle(id, "archive", session)
+    assert_response :ok
+    assert_equal "archived", SandboxLease.sole.status
+    submit(workspace_launch(session, id))
+    assert_error 409, "operation_conflict"
+  end
+
   test "an expired wake that reached the runtime still owns its disk" do
     freeze_time do
       session = SecureRandom.hex(16)

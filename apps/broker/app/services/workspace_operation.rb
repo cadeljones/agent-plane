@@ -45,7 +45,9 @@ class WorkspaceOperation
 
   def reserve_archive!(lease)
     SandboxLease.transaction do
-      count = SandboxLease.where(operation_id: lease.operation_id, status: %w[suspended archiving])
+      target = SandboxLease.where(operation_id: lease.operation_id)
+      count = target.where(status: %w[suspended archiving])
+        .or(target.where(status: "exited", workspace_ready: true))
         .update_all(status: "archiving", updated_at: Time.now)
       raise SandboxLaunch::OperationConflict if count != 1 || lease.successor?
     end
