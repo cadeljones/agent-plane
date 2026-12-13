@@ -31,18 +31,21 @@ fn model<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     let model = String::deserialize(deserializer)?;
-    let mut bytes = model.bytes();
-    if model.len() > 200
-        || !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b))
-    {
+    if !valid_model_id(&model) {
         return Err(serde::de::Error::custom("invalid model ID"));
     }
     Ok(Some(model))
 }
 
+pub fn valid_model_id(model: &str) -> bool {
+    let mut bytes = model.bytes();
+    model.len() <= 200
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b))
+}
+
 impl Models {
-    fn configured(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    pub fn configured(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("pi", self.pi.as_deref()),
             ("claude", self.claude.as_deref()),
@@ -51,7 +54,7 @@ impl Models {
         .filter_map(|(harness, model)| model.map(|model| (harness, model)))
     }
 
-    fn load(dir: &Path) -> Result<Option<Self>> {
+    pub fn load(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join("hosted.json");
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,

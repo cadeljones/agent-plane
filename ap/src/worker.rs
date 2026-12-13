@@ -1,6 +1,7 @@
 use crate::{
     command,
     hosted::{BROKER_HOST_KEY, Hosted},
+    inference::GATEWAY_SOCKET,
 };
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
@@ -202,7 +203,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn tunnel(&self, local: &Path) -> Value {
+    pub fn tunnel(&self, local: &Path, gateway: Option<&Path>) -> Value {
         let mut args = self.options();
         args.extend([
             "-N".into(),
@@ -211,8 +212,18 @@ impl Worker {
             "-oStreamLocalBindMask=0177".into(),
             "-L".into(),
             format!("{}:{}", local.display(), self.remote_socket()),
-            self.host.clone(),
         ]);
+        if let Some(gateway) = gateway {
+            args.extend([
+                "-R".into(),
+                format!(
+                    "{}/cluster/services/{GATEWAY_SOCKET}:{}",
+                    self.home,
+                    gateway.display()
+                ),
+            ]);
+        }
+        args.push(self.host.clone());
         json!({"command":SSH,"args":args})
     }
 }
