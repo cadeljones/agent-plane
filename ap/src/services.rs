@@ -78,13 +78,14 @@ fn write(path: &Path, value: Value) -> Result<()> {
     Ok(())
 }
 
-fn configure_runtime(
+fn publish_services(
     root: &Path,
-    runtime: &Path,
+    stage: &Path,
     host_id: Uuid,
     nomad: bool,
     bundle: Option<&Path>,
 ) -> Result<()> {
+    let runtime = stage.join("runtime");
     let mut config = json!({"host_id":host_id, "smolvm":root.join("runtime/smolvm")});
     if nomad {
         config["nomad"] = json!(true);
@@ -104,18 +105,37 @@ fn configure_runtime(
             Err(e) => return Err(e).context("checking sandbox.tar"),
         }
     }
-    let prepare = config["sandbox_base"] == true;
+    let archive = config["sandbox_sha256"]
+        .as_str()
+        .map(|digest| runtime.join("public-images").join(digest));
     write(&runtime.join("runtime.json"), config)?;
-    if prepare {
-        let executable = runtime.with_file_name("ap-runtime");
-        crate::run(
-            crate::command(root, executable)
-                .arg(runtime)
-                .arg("prepare-sandbox-base"),
-        )
-        .context("preparing the bundled sandbox base")?;
+    let publish = || -> Result<()> {
+        if archive.is_some() {
+            crate::run(
+                crate::command(root, stage.join("ap-runtime"))
+                    .arg(&runtime)
+                    .arg("prepare-sandbox-base"),
+            )
+            .context("preparing the bundled sandbox base")?;
+        }
+        fs::rename(stage, root.join("services"))?;
+        Ok(())
+    };
+    let result = publish();
+    if result.is_err()
+        && let Some(path) = archive
+    {
+        match File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(dir) => dir.set_permissions(fs::Permissions::from_mode(0o700))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e).context("cleaning staged sandbox archive"),
+        }
     }
-    Ok(())
+    result
 }
 
 fn stage_artifact(bundle: &Path, dest: &Path, role: &str) -> Result<()> {
@@ -283,13 +303,6 @@ impl Services {
             !enrollment.nomad || root.join(crate::worker::RUNTIME_ONLY).is_file(),
             "Nomad compute requires a runtime-only worker"
         );
-        configure_runtime(
-            root,
-            &runtime,
-            enrollment.host_id,
-            enrollment.nomad,
-            Some(bundle),
-        )?;
         fs::write(runtime.join("broker.pem"), enrollment.broker)?;
         fs::write(runtime.join("provisioner.token"), enrollment.token)?;
         if let Some(hosted) = enrollment.hosted {
@@ -301,7 +314,13 @@ impl Services {
         }
         let placement = Placement::Worker;
         write(&stage.join("placement.json"), json!(placement))?;
-        fs::rename(stage, &dir)?;
+        publish_services(
+            root,
+            stage,
+            enrollment.host_id,
+            enrollment.nomad,
+            Some(bundle),
+        )?;
         Ok(Self {
             dir,
             placement,
@@ -433,13 +452,6 @@ impl Services {
             client_settings["preview_origin"] = preview.origin().into();
         }
         write(&stage.join("client.json"), client_settings)?;
-        configure_runtime(
-            root,
-            &runtime,
-            host,
-            dispatch.is_some(),
-            matches!(placement, Placement::Local).then_some(bundle),
-        )?;
         let mut provisioner_settings = json!({
             "SECRET_KEY_BASE":token(),"PROVISIONER_DATA_DIR":"/data","PROVISIONER_RUNTIME_ID":host,
             "PROVISIONER_BROKER_TOKEN":broker_token,"PROVISIONER_RUNTIME_TOKEN":provisioner_token,
@@ -508,7 +520,13 @@ impl Services {
         }
         write(&dispatcher.join("settings.json"), dispatcher_settings)?;
         let nomad_host = compute::installed_host(stage)?;
-        fs::rename(stage, &dir)?;
+        publish_services(
+            root,
+            stage,
+            host,
+            dispatch.is_some(),
+            matches!(placement, Placement::Local).then_some(bundle),
+        )?;
         Ok(Self {
             nomad_host,
             dir,

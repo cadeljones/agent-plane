@@ -83,6 +83,7 @@ case "$1:$2" in
     fi;;
   machine:exec)
     for last do :; done
+    if test "$last" = HEAD && test -f "$events/empty-repo"; then exit 128; fi
     if test "$last" = HEAD || test "$last" = https://github.com/octocat/Hello-World.git; then
       printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
     elif test -e "$events/fail-setup"; then
@@ -192,6 +193,55 @@ fn prepared_base_branches_privately_prefers_scoped_snapshot_and_wakes_its_own_di
     lifecycle(&server, WAKE, "archive", 200);
     assert!(!workspace_disk(&server).exists());
     fs::set_permissions(archive.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_clean_base_runs_commands_even_without_a_repository_commit() {
+    let (_dir, vm) = fixture();
+    let (server, archive) = prepared_server(vm);
+    fs::File::create(server.events.join("empty-repo")).unwrap();
+    server.request(TOKEN, Some(&server.sign(&workload(1, 1, 512))), 200);
+    let path = job(&server).with_file_name(format!("{:032x}", 1));
+    let result = finished(&path);
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(finished(&launch_build(&server, 2))["exit_code"], 125);
+    fs::set_permissions(archive.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn failed_base_stop_reaps_the_builder_before_discarding_state() {
+    use sha2::{Digest, Sha256};
+    let (events, vm) = engine(&format!(
+        r#"
+if test "$1:$2" = machine:start && test -z "$SMOLVM_BOOT_BINARY"; then
+    exit 42
+fi
+if test "$1:$2" = machine:stop; then
+    cp vm.pid "$events/builder"
+    exit 1
+fi
+{WORKSPACE_ENGINE}
+"#
+    ));
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"archive"));
+    let config = json!({"host_id":"lab","smolvm":vm,"sandbox_sha256":digest,"sandbox_base":true});
+    fs::write(dir.path().join("runtime.json"), config.to_string()).unwrap();
+    let tar = dir.path().join("sandbox.tar");
+    fs::write(&tar, "archive").unwrap();
+    fs::set_permissions(tar, fs::Permissions::from_mode(0o400)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ap-runtime"))
+        .arg(dir.path())
+        .arg("prepare-sandbox-base")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.path().join("sandbox-base").exists());
+    let share = dir.path().join("public-images").join(digest);
+    fs::set_permissions(share, fs::Permissions::from_mode(0o700)).unwrap();
+    let pid = fs::read_to_string(events.path().join("builder")).unwrap();
+    assert_process_stopped(pid.trim().parse().unwrap());
 }
 
 #[test]

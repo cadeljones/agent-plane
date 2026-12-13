@@ -375,7 +375,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         engine::check_version(&config.smolvm)?;
         let digest = config.prepared_image_digest()?;
         if action == "prepare-sandbox-base" {
-            base::prepare(&config, digest)?;
+            base::prepare(&config, digest).await?;
         }
         return base::seal(digest);
     }

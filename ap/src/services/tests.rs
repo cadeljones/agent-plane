@@ -118,9 +118,21 @@ fn compute_installs_and_pins_only_its_own_sandbox_archive() {
     assert!(!local.join("services").exists());
     fs::remove_file(&input).unwrap();
     put(&bundle, "sandbox.tar", "local");
-    put(&bundle, "ap-runtime", "#!/bin/sh\nexit 1\n");
+    put(
+        &bundle,
+        "ap-runtime",
+        r#"#!/bin/sh
+set -eu
+d="$1/public-images/25bf8e1a2393f1108d37029b3df5593236c755742ec93465bbafa9b290bddcf6"
+mkdir -p "$d"
+mv "$1/sandbox.tar" "$d/archive.tar"
+chmod 500 "$d"
+exit 1
+"#,
+    );
     assert!(Services::install(&local, &bundle, REPO, None, &[]).is_err());
     assert!(!local.join("services").exists());
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 0);
     put(
         &bundle,
         "ap-runtime",

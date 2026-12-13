@@ -1,4 +1,9 @@
-use crate::{engine, reservations::durable, snapshot};
+use crate::{
+    engine,
+    machine::Output,
+    reservations::{self, Completion, durable},
+    snapshot, workspace,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,7 +12,7 @@ use std::{
     io,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -126,7 +131,7 @@ impl Inputs {
     }
 }
 
-pub fn prepare(config: &crate::Config, digest: &str) -> Result<()> {
+pub async fn prepare(config: &crate::Config, digest: &str) -> Result<()> {
     config.sandbox_image()?;
     let archive = Path::new("sandbox.tar");
     Fingerprint::read(&File::open(archive)?)?;
@@ -137,63 +142,21 @@ pub fn prepare(config: &crate::Config, digest: &str) -> Result<()> {
     fs::set_permissions(&share, fs::Permissions::from_mode(0o500))?;
 
     let builder = tempfile::tempdir_in(std::env::current_dir()?)?;
-    let state = builder.path();
-    engine::link_image_cache(state)?;
-    let machine = |action: &str, args: &[&str]| -> Result<()> {
-        let output = Command::new(&config.smolvm)
-            .env_clear()
-            .env("HOME", state)
-            .env("PATH", engine::SYSTEM_PATH)
-            .env("SMOLVM_IMAGE_SEEDS", "0")
-            .current_dir(state)
-            .args(["machine", action, "--name", "box", "--state-dir"])
-            .arg(state)
-            .args(args)
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "base machine {action} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    };
-    machine(
-        "create",
-        &[
-            "--image",
-            &format!("local:{digest}"),
-            "--storage",
-            "2",
-            "--overlay",
-            "2",
-            "--cpus",
-            "1",
-            "--mem",
-            "512",
-            "--stop-on-exit",
-            "--",
-            "/bin/sleep",
-            "180",
-        ],
-    )?;
-    let prepared = machine("start", &[]).and_then(|()| {
-        machine(
-            "exec",
-            &[
-                "--timeout",
-                "30s",
-                "--",
-                "/bin/sh",
-                "-ec",
-                "test ! -e /workspace/repo; test ! -L /workspace/repo; git --version; sync",
-            ],
-        )
-    });
-    let stopped = machine("stop", &[]);
-    prepared?;
-    stopped?;
-
-    let source = snapshot::machine_dir(state)?;
+    let (job, _lock, claim) = reservations::base_builder(builder.path())?;
+    let result = workspace::build_base(&job, config, digest, claim.exp).await;
+    if let Err(error) = result {
+        let failed = Completion::exited(Output::failure("base preparation failed"));
+        while !reservations::finish(&job, &claim, true, &failed)? {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        return Err(error);
+    }
+    let _gate = engine::try_gate(&job)?.context("builder is still active")?;
+    ensure!(
+        engine::guarded_cli_clean(&job)? && !engine::vm_live(&job)?,
+        "base shutdown unconfirmed"
+    );
+    let source = snapshot::machine_dir(&engine::State::path(&job))?;
     let dest = Path::new(DIRECTORY);
     fs::create_dir(dest)?;
     for name in snapshot::DISKS {

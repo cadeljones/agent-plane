@@ -396,6 +396,30 @@ impl Reservations {
     }
 }
 
+pub fn base_builder(root: &Path) -> Result<(PathBuf, File, Claim)> {
+    let pending = TempDir::new_in(root)?;
+    let id = "00000000000000000000000000000000";
+    let job = root.join(id);
+    let claim = Claim {
+        nomad: false,
+        jti: id.to_owned(),
+        digest: [0; 32],
+        cpus: 1,
+        memory_mib: 512,
+        boot: engine::boot_id()?,
+        exp: lease::now()? + 180,
+        engine: engine::State::prepare(pending.path())?,
+    };
+    let lock = prepare(
+        pending.path(),
+        &job,
+        &claim,
+        &std::env::current_exe()?,
+        Kind::ManagedCommand,
+    )?;
+    Ok((job, lock, claim))
+}
+
 fn prepare(
     path: &Path,
     job: &Path,
