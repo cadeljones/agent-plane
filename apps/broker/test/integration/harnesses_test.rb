@@ -108,7 +108,7 @@ class HarnessesTest < PlacementsTest
     submit(workspace_launch(@session_id))
     id = response.parsed_body.fetch("sandbox_id")
     @provider.requests.pop(true)
-    provider_status("running")
+    provider_status("starting")
     place(hosted("sandbox_id" => id, "lease_seconds" => 60))
     first = payload(@provider.requests.pop(true).body.fetch("lease"))
     original = decrypt(first)
@@ -116,8 +116,15 @@ class HarnessesTest < PlacementsTest
     lifecycle(id, "suspend", @session_id)
     assert_response :ok
     @provider.requests.pop(true)
+    provider_status("starting")
+    submit(workspace_launch(@session_id, id))
+    assert_error 409, "operation_conflict"
+    assert_equal "GET", @provider.requests.pop(true).method
+    assert_equal 1, SandboxLease.count
+    provider_status("running")
     submit(workspace_launch(@session_id, id))
     assert_response :ok
+    assert_equal "GET", @provider.requests.pop(true).method
     wake = payload(@provider.requests.pop(true).body.fetch("lease"))
     mac = OpenSSL::HMAC.digest("SHA512", original.fetch("handoff_key"), "ap-workspace-v1:#{wake.fetch('sub')}")
     credential = Base64.urlsafe_encode64(mac, padding: false)
