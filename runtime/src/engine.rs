@@ -312,12 +312,19 @@ impl ProcessIdentity {
         if Self::get(identity.pid)?.is_none_or(|actual| actual.start != identity.start) {
             return Ok(None);
         }
-        if let Some(id) = identity.unique_id
-            && unique_process_id(identity.pid)? != Some(id)
-        {
-            return Ok(None);
+        if identity.unique_id.is_none() {
+            return Ok(Some(identity));
         }
-        Ok(Some(identity))
+        let current = unique_process_id(identity.pid)?;
+        Ok(identity.check_unique_id(current))
+    }
+
+    fn check_unique_id(mut self, current: Option<u64>) -> Option<Self> {
+        if current.is_some() && current != self.unique_id {
+            return None;
+        }
+        self.unique_id = current;
+        Some(self)
     }
 
     #[cfg(target_os = "linux")]
@@ -878,6 +885,20 @@ fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime, preview: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_process_identity_neither_confirms_exit_nor_permits_a_signal() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id().try_into().unwrap();
+        let mut recorded = ProcessIdentity::get(pid).unwrap().unwrap();
+        recorded.unique_id = Some(unique_process_id(pid).unwrap().unwrap_or(123));
+        let live = recorded.check_unique_id(None).unwrap();
+        assert!(live.unique_id.is_none());
+        live.kill_verified().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 
     #[test]
     fn ephemeral_signal_rejects_stale_process_identity() {
