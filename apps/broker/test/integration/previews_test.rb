@@ -45,6 +45,25 @@ class PreviewsTest < PlacementsTest
     assert @provider.requests.empty?
   end
 
+  test "only a previously reserved request retries past its short authorization window" do
+    request = preview_request
+    token = connect(request)
+    travel 65.seconds do
+      assert_equal token, connect(request)
+      create_preview(preview_request("jti" => SecureRandom.hex(16)))
+      assert_error 403, "launch_not_authorized"
+      assert @provider.requests.empty?
+    end
+  end
+
+  test "invalid encodings and non-JSON preview receipts never confirm" do
+    ["/*comment*/#{JSON.generate(preview_id: @id, status: "connected")}", "\xff".b].each do |body|
+      @provider.replies << ->(_) { ["200 OK", body] }
+      create_preview(preview_request)
+      assert_error 502, "provisioner_unconfirmed"
+    end
+  end
+
   test "no unsigned, mismatched, overbroad or cross-session binding reaches the Provisioner" do
     create_preview(preview_request, @env.fetch("BROKER_PREVIEW_TOKEN"))
     assert_error 401, "unauthorized"

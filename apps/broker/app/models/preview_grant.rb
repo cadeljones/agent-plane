@@ -5,7 +5,7 @@ class PreviewGrant < ActiveRecord::Base
     transaction do
       with_connection(&:materialize_transactions)
       now = Time.now.to_i
-      launch.authorize!(settings, now)
+      raise LaunchAuthorization::Invalid unless settings.preview_token
       sandbox = launch.workspace!(settings)
       existing = find_by(preview_id: launch.preview_id)
       if existing
@@ -13,6 +13,7 @@ class PreviewGrant < ActiveRecord::Base
         next existing
       end
 
+      launch.authorize!(settings, now)
       active = where(sandbox_id: sandbox.sandbox_id, revoked_at: nil).where("expires_at > ?", now)
       raise SandboxLaunch::CapacityExhausted if active.count >= MAX_PER_SANDBOX
       grant = new(preview_id: launch.preview_id, sandbox_id: sandbox.sandbox_id, launch_digest: launch.digest,
@@ -36,6 +37,12 @@ class PreviewGrant < ActiveRecord::Base
       Rails.logger.info("preview pulse session_id=#{sandbox.session_id} preview_id=#{grant.preview_id}")
       CompactJws.sign({aud: settings.runtime_id, sub: grant.preview_id, lease_sha256: grant.lease_digest,
         iat: now, exp: [now + 15, grant.expires_at].min}, settings.lease_key, type: "ap-preview-pulse+jwt")
+    rescue LaunchAuthorization::Invalid, SandboxLaunch::OperationConflict
+      if grant
+        session = SandboxLease.where(sandbox_id: grant.sandbox_id).pick(:session_id)
+        Rails.logger.warn("preview pulse refused session_id=#{session} preview_id=#{grant.preview_id}")
+      end
+      raise
     end
   end
 
