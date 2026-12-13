@@ -135,7 +135,7 @@ class InferenceStream
 
   def receive(data)
     headers = {"Accept" => "text/event-stream", "Accept-Encoding" => "identity", "Connection" => "close"}
-    headers["anthropic-version"] = "2023-06-01" if @call.route == "messages"
+    headers.merge!(@provider.headers)
     session = Transport.new(headers: headers, connection_class: Connection, http1_class: BoundedHttp1, debug: Logger.new(nil),
       ssl: {alpn_protocols: ["http/1.1"]}, timeout: {connect_timeout: CONNECT_TIMEOUT, total_request_timeout: 240},
       max_response_body_size: MAX_RESPONSE, decompress_response_body: false)
@@ -151,6 +151,7 @@ class InferenceStream
     stream.each do |chunk|
       @parser.feed(chunk) do |event|
         raise Revoked if Time.now.to_i >= @expires_at
+        raise Interrupted if @provider.disclosed_in?(event)
         raise Interrupted unless @events.push(event, timeout: 2)
       end
     end
