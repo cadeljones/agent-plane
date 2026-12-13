@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     mem::MaybeUninit,
     net::{TcpListener, TcpStream},
-    os::fd::FromRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt, symlink},
         net::UnixListener,
@@ -2119,9 +2119,7 @@ fn resume_structured_input_fences_lost_history_while_the_first_poll_is_in_flight
     drop((stdin, poll));
 }
 
-#[test]
-fn native_tui_detaches_without_eof_and_restores_terminal() {
-    let lab = Lab::new();
+fn open_terminal() -> (File, File) {
     let mut master = -1;
     let mut slave = -1;
     assert_eq!(
@@ -2136,10 +2134,243 @@ fn native_tui_detaches_without_eof_and_restores_terminal() {
         },
         0
     );
-    let mut master = unsafe { File::from_raw_fd(master) };
-    let slave = unsafe { File::from_raw_fd(slave) };
+    unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
+}
+
+fn terminal_output(master: &mut File, suffix: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut output = Vec::new();
+    let mut bytes = [0; 1024];
+    while !output.ends_with(suffix.as_bytes()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mut descriptor = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(
+            unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis() as libc::c_int) } > 0,
+            "waiting for {suffix:?}; got {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        let count = master.read(&mut bytes).unwrap();
+        assert!(count > 0 && !remaining.is_zero());
+        output.extend_from_slice(&bytes[..count]);
+    }
+    String::from_utf8(output).unwrap()
+}
+
+const RESUME_NOTICE: &str = "Last known status shown. Resuming may start a harness or sandbox.\r\n";
+const RESUME_PROMPT: &str = "Select a session by number (Enter to cancel): ";
+
+fn session_page(lab: &Lab, after: u64, entries: &[Value], next_after: Option<u64>) {
+    let (request, body) = lab.request(&format!("GET /v1/sessions?after={after}"));
+    assert!(body.is_empty());
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sessions":entries,"next_after":next_after}),
+    );
+}
+
+fn picker(lab: &Lab, slave: &File) -> Child {
+    lab.ap(&["resume"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn resume_picker_requires_terminal_stdin_and_stdout_without_discovery() {
+    let lab = Lab::new();
+    let (_master, slave) = open_terminal();
+    for terminal_input in [true, false] {
+        let child = lab
+            .ap(&["resume"])
+            .stdin(if terminal_input {
+                Stdio::from(slave.try_clone().unwrap())
+            } else {
+                Stdio::null()
+            })
+            .stdout(if terminal_input {
+                Stdio::piped()
+            } else {
+                Stdio::from(slave.try_clone().unwrap())
+            })
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        failure(
+            lab.finish_without_another_request(child),
+            "requires terminal stdin and stdout",
+        );
+    }
+}
+
+#[test]
+fn resume_picker_does_not_resume_the_only_choice_on_blank_eof_or_bad_input() {
+    let lab = Lab::new();
+    for (input, error) in [
+        (&b"\n"[..], None),
+        (&b"\x04"[..], None),
+        (
+            &b"1\x04"[..],
+            Some("incomplete or too long session selection"),
+        ),
+        (&b"2\n"[..], Some("select a session number between 1 and 1")),
+        (
+            &b"no\n"[..],
+            Some("select a session number between 1 and 1"),
+        ),
+        (
+            &[b'1'; 64][..],
+            Some("incomplete or too long session selection"),
+        ),
+    ] {
+        let (mut master, slave) = open_terminal();
+        let child = picker(&lab, &slave);
+        session_page(&lab, 0, &[hosted(SESSION, "suspended", "pi", "tui")], None);
+        assert_eq!(
+            terminal_output(&mut master, RESUME_PROMPT),
+            format!("{RESUME_NOTICE}1) {SESSION} suspended pi test/pi\r\n{RESUME_PROMPT}")
+        );
+        master.write_all(input).unwrap();
+        if input.len() == 64 {
+            master.write_all(b"\n").unwrap();
+        }
+        let output = lab.finish_without_another_request(child);
+        if let Some(error) = error {
+            failure(output, error);
+        } else {
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn resume_picker_refuses_no_tui_choices_invalid_records_and_too_many_choices() {
+    let lab = Lab::new();
+    let (mut master, slave) = open_terminal();
+    let child = picker(&lab, &slave);
+    session_page(
+        &lab,
+        0,
+        &[
+            hosted(SESSION, "running", "pi", "rpc"),
+            hosted(PRIOR, "running", "claude", "stream-json"),
+        ],
+        None,
+    );
+    assert!(lab.finish_without_another_request(child).status.success());
+    let message = "No TUI sessions to resume.\r\n";
+    assert_eq!(terminal_output(&mut master, message), message);
+
+    let (master, slave) = open_terminal();
+    let mut invalid = hosted(SESSION, "running", "pi", "tui");
+    invalid["model_id"] = json!("test/pi\x1b[2J");
+    let child = picker(&lab, &slave);
+    session_page(&lab, 0, &[invalid], None);
+    failure(
+        lab.finish_without_another_request(child),
+        "invalid hosted model ID",
+    );
+    let mut descriptor = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 0) }, 0);
+
+    let child = picker(&lab, &slave);
+    let entries: Vec<_> = (0..101)
+        .map(|i| hosted(&format!("{i:032x}"), "running", "pi", "tui"))
+        .collect();
+    session_page(&lab, 0, &entries[..75], Some(75));
+    session_page(&lab, 75, &entries[75..], None);
+    failure(
+        lab.finish_without_another_request(child),
+        "too many TUI sessions to display",
+    );
+    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 0) }, 0);
+}
+
+#[test]
+fn resume_picker_revalidates_the_selected_session_before_workspace_wake_or_launch() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let listed = hosted(SESSION, "suspended", "pi", "tui");
+    for (field, replacement, error) in [
+        ("interface", "rpc", "expected tui"),
+        ("model_id", "test/other", "session changed since selection"),
+        (
+            "harness_id",
+            NEXT_HARNESS,
+            "session changed since selection",
+        ),
+        ("sandbox_id", PRIOR, "session changed since selection"),
+        ("session_id", PRIOR, "invalid hosted session lineage"),
+    ] {
+        let (mut master, slave) = open_terminal();
+        let child = picker(&lab, &slave);
+        session_page(&lab, 0, std::slice::from_ref(&listed), None);
+        terminal_output(&mut master, RESUME_PROMPT);
+        master.write_all(b"1\n").unwrap();
+        let mut current = listed.clone();
+        current[field] = json!(replacement);
+        session_status(&lab, SESSION, "200 OK", current);
+        failure(lab.finish_without_another_request(child), error);
+    }
+
+    let (mut master, slave) = open_terminal();
+    let child = picker(&lab, &slave);
+    session_page(&lab, 0, &[listed], None);
+    terminal_output(&mut master, RESUME_PROMPT);
+    master.write_all(b"1\n").unwrap();
+    session_status(
+        &lab,
+        SESSION,
+        "404 Not Found",
+        json!({"error":"unknown_session"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "session lookup returned HTTP 404",
+    );
+}
+
+#[test]
+fn resume_picker_leaves_a_pending_session_for_explicit_recovery() {
+    let lab = Lab::new();
+    let id = defer_session(&lab, "pi", "rpc");
+    let (mut master, slave) = open_terminal();
+    let child = picker(&lab, &slave);
+    session_page(&lab, 0, &[hosted(&id, "suspended", "pi", "tui")], None);
+    terminal_output(&mut master, RESUME_PROMPT);
+    master.write_all(b"1\n").unwrap();
+    failure(
+        lab.finish_without_another_request(child),
+        &format!("run ap resume {id} to recover it"),
+    );
+}
+
+#[test]
+fn native_tui_detaches_without_eof_and_restores_terminal() {
+    resume_and_detach_tui(false);
+}
+
+#[test]
+fn resume_picker_attaches_a_paginated_choice_and_restores_terminal() {
+    resume_and_detach_tui(true);
+}
+
+fn resume_and_detach_tui(use_picker: bool) {
+    let lab = Lab::new();
+    let (mut master, slave) = open_terminal();
     let termios = || {
-        use std::os::fd::AsRawFd;
         let mut mode = MaybeUninit::uninit();
         assert_eq!(
             unsafe { libc::tcgetattr(slave.as_raw_fd(), mode.as_mut_ptr()) },
@@ -2148,13 +2379,44 @@ fn native_tui_detaches_without_eof_and_restores_terminal() {
         unsafe { mode.assume_init() }
     };
     let original = termios();
-    let child = lab
-        .ap(&["resume", SESSION])
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = if use_picker {
+        let child = picker(&lab, &slave);
+        session_page(
+            &lab,
+            0,
+            &[
+                hosted(ID, "running", "pi", "rpc"),
+                hosted(PRIOR, "suspended", "claude", "tui"),
+            ],
+            Some(9),
+        );
+        session_page(
+            &lab,
+            9,
+            &[
+                hosted(NEXT_HARNESS, "running", "claude", "stream-json"),
+                hosted(SESSION, "running", "pi", "tui"),
+            ],
+            None,
+        );
+        assert_eq!(
+            terminal_output(&mut master, RESUME_PROMPT),
+            format!(
+                "{RESUME_NOTICE}1) {PRIOR} suspended claude test/claude\r\n2) {SESSION} running pi test/pi\r\n{RESUME_PROMPT}"
+            )
+        );
+        assert_eq!(termios().c_lflag, original.c_lflag);
+        master.write_all(b"2\n").unwrap();
+        assert_eq!(terminal_output(&mut master, "2\r\n"), "2\r\n");
+        child
+    } else {
+        lab.ap(&["resume", SESSION])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
     let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
     respond(
         request,

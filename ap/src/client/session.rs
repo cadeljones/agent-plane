@@ -14,7 +14,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Read, Write},
     path::Path,
     process::ExitCode,
     thread,
@@ -24,6 +24,8 @@ use uuid::Uuid;
 
 const SESSIONS: &str = "/v1/sessions";
 const DEFERRED_LOCK: &str = "session-deferred.lock";
+const MAX_RESUME_CHOICES: usize = 100;
+const MAX_RESUME_INPUT_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -229,6 +231,7 @@ pub enum SessionCommand<'a> {
         defer: bool,
     },
     List,
+    PickResume,
     Resume(&'a str, Option<&'a str>),
     ResumeRpcTail(&'a str),
     Abandon(&'a str),
@@ -240,6 +243,7 @@ impl<'a> SessionCommand<'a> {
     pub fn parse(args: &'a [String]) -> Option<Self> {
         match args {
             [verb] if verb == "sessions" => Some(Self::List),
+            [verb] if verb == "resume" => Some(Self::PickResume),
             [verb, id] if verb == "resume" && valid_id(id) => Some(Self::Resume(id, None)),
             [verb, id, flag, interface]
                 if verb == "resume" && valid_id(id) && flag == "--interface" =>
@@ -572,7 +576,10 @@ fn wait_harness(
     }
 }
 
-fn list(dispatcher: &Dispatcher) -> Result<()> {
+fn visit_sessions(
+    dispatcher: &Dispatcher,
+    mut visit: impl FnMut(HostedSession) -> Result<()>,
+) -> Result<()> {
     #[derive(Deserialize)]
     struct Page {
         sessions: Vec<HostedSession>,
@@ -581,7 +588,6 @@ fn list(dispatcher: &Dispatcher) -> Result<()> {
     }
 
     let mut after = 0;
-    let mut stdout = io::stdout().lock();
     loop {
         let page: Page =
             read_response(dispatcher.get(&format!("{SESSIONS}?after={after}"), REQUEST_LIMIT))
@@ -594,24 +600,89 @@ fn list(dispatcher: &Dispatcher) -> Result<()> {
             record.validate(&record.placement.session_id)?;
         }
         for record in page.sessions {
-            let choice = record.placement.selection;
-            writeln!(
-                stdout,
-                "{} {} {} {} {} {} {}",
-                record.placement.session_id,
-                record.harness_id,
-                record.status.name(),
-                choice.harness.name(),
-                choice.interface.name(),
-                choice.model_id,
-                record.placement.sandbox_id.as_deref().unwrap_or("-")
-            )?;
+            visit(record)?;
         }
         match page.next_after {
             Some(next) => after = next,
             None => return Ok(()),
         }
     }
+}
+
+fn list(dispatcher: &Dispatcher) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    visit_sessions(dispatcher, |record| {
+        let choice = record.placement.selection;
+        writeln!(
+            stdout,
+            "{} {} {} {} {} {} {}",
+            record.placement.session_id,
+            record.harness_id,
+            record.status.name(),
+            choice.harness.name(),
+            choice.interface.name(),
+            choice.model_id,
+            record.placement.sandbox_id.as_deref().unwrap_or("-")
+        )?;
+        Ok(())
+    })
+}
+
+fn pick_resume(dispatcher: &Dispatcher) -> Result<Option<HostedSession>> {
+    let mut choices = Vec::new();
+    visit_sessions(dispatcher, |record| {
+        if record.placement.selection.interface == Interface::Tui {
+            ensure!(
+                choices.len() < MAX_RESUME_CHOICES,
+                "too many TUI sessions to display; run ap sessions and pass a session ID to ap resume"
+            );
+            choices.push(record);
+        }
+        Ok(())
+    })?;
+    let mut stdout = io::stdout().lock();
+    if choices.is_empty() {
+        writeln!(stdout, "No TUI sessions to resume.")?;
+        return Ok(None);
+    }
+    writeln!(
+        stdout,
+        "Last known status shown. Resuming may start a harness or sandbox."
+    )?;
+    for (index, record) in choices.iter().enumerate() {
+        let choice = &record.placement.selection;
+        writeln!(
+            stdout,
+            "{}) {} {} {} {}",
+            index + 1,
+            record.placement.session_id,
+            record.status.name(),
+            choice.harness.name(),
+            choice.model_id
+        )?;
+    }
+    write!(stdout, "Select a session by number (Enter to cancel): ")?;
+    stdout.flush()?;
+
+    let mut input = [0; MAX_RESUME_INPUT_BYTES];
+    let count = io::stdin().lock().read(&mut input)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let input = input[..count]
+        .strip_suffix(b"\n")
+        .context("incomplete or too long session selection")?
+        .trim_ascii();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || anyhow::anyhow!("select a session number between 1 and {}", choices.len());
+    ensure!(input.iter().all(u8::is_ascii_digit), invalid());
+    let index = std::str::from_utf8(input)?
+        .parse::<usize>()
+        .map_err(|_| invalid())?;
+    ensure!((1..=choices.len()).contains(&index), invalid());
+    Ok(choices.into_iter().nth(index - 1))
 }
 
 fn submit_pending(
@@ -836,9 +907,14 @@ fn resume(
     dispatcher: &Dispatcher,
     id: &str,
     expected: Option<Interface>,
+    picked: Option<&HostedSession>,
 ) -> Result<(HostedSession, Attachment)> {
     let file = pending_name(id);
     if let Some(pending) = load_pending::<PendingSession>(home, &file)? {
+        ensure!(
+            picked.is_none(),
+            "session has a pending local operation; run ap resume {id} to recover it"
+        );
         ensure!(
             pending.dispatcher_url == config.dispatcher_url,
             "client.json Dispatcher URL has changed"
@@ -889,6 +965,11 @@ fn resume(
         .map_err(|error| error.for_operation("session lookup"))?;
     current.validate(id)?;
     current.placement.selection.require_interface(expected)?;
+    if let Some(picked) = picked {
+        current
+            .same_harness(picked)
+            .context("session changed since selection")?;
+    }
     current.placement.selection.terminal()?;
     if matches!(current.status, Status::Starting | Status::Stopping) {
         current = wait_harness(
@@ -929,8 +1010,15 @@ fn resume(
 }
 
 pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<ExitCode> {
+    if matches!(command, SessionCommand::PickResume) {
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "ap resume without a session ID requires terminal stdin and stdout; use ap resume SESSION_ID instead"
+        );
+    }
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
+    let mut picker = None;
     let (id, selection, expected) = match command {
         SessionCommand::List => {
             list(&Dispatcher::open(&home, &config)?)?;
@@ -939,6 +1027,15 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         SessionCommand::Discard(id) => {
             discard(&home, &config, id)?;
             return Ok(ExitCode::SUCCESS);
+        }
+        SessionCommand::PickResume => {
+            let dispatcher = Dispatcher::open(&home, &config)?;
+            let Some(picked) = pick_resume(&dispatcher)? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let id = picked.placement.session_id.clone();
+            picker = Some((dispatcher, picked));
+            (id, None, Some(Interface::Tui))
         }
         SessionCommand::Resume(id, expected) => (
             id.to_owned(),
@@ -983,7 +1080,10 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             (id, Some(selection), None)
         }
     };
-    let dispatcher = Dispatcher::open(&home, &config)?;
+    let (dispatcher, picked) = match picker {
+        Some((dispatcher, picked)) => (dispatcher, Some(picked)),
+        None => (Dispatcher::open(&home, &config)?, None),
+    };
     writeln!(io::stderr().lock(), "Session: {id}")?;
     let lock = lock_pending(
         &home,
@@ -1020,7 +1120,7 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             Attachment::Fresh,
         )
     } else {
-        resume(&home, &config, &dispatcher, &id, expected)?
+        resume(&home, &config, &dispatcher, &id, expected, picked.as_ref())?
     };
     receipt.placement.selection.require_interface(expected)?;
     receipt.report()?;
