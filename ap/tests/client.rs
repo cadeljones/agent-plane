@@ -2160,6 +2160,7 @@ fn terminal_output(master: &mut File, suffix: &str) -> String {
     String::from_utf8(output).unwrap()
 }
 
+const RESUME_NOTICE: &str = "Last known status shown. Resuming may start a harness or sandbox.\r\n";
 const RESUME_PROMPT: &str = "Select a session by number (Enter to cancel): ";
 
 fn session_page(lab: &Lab, after: u64, entries: &[Value], next_after: Option<u64>) {
@@ -2234,7 +2235,7 @@ fn resume_picker_does_not_resume_the_only_choice_on_blank_eof_or_bad_input() {
         session_page(&lab, 0, &[hosted(SESSION, "suspended", "pi", "tui")], None);
         assert_eq!(
             terminal_output(&mut master, RESUME_PROMPT),
-            format!("1) {SESSION} suspended pi test/pi\r\n{RESUME_PROMPT}")
+            format!("{RESUME_NOTICE}1) {SESSION} suspended pi test/pi\r\n{RESUME_PROMPT}")
         );
         master.write_all(input).unwrap();
         if input.len() == 64 {
@@ -2401,7 +2402,7 @@ fn resume_and_detach_tui(use_picker: bool) {
         assert_eq!(
             terminal_output(&mut master, RESUME_PROMPT),
             format!(
-                "1) {PRIOR} suspended claude test/claude\r\n2) {SESSION} running pi test/pi\r\n{RESUME_PROMPT}"
+                "{RESUME_NOTICE}1) {PRIOR} suspended claude test/claude\r\n2) {SESSION} running pi test/pi\r\n{RESUME_PROMPT}"
             )
         );
         assert_eq!(termios().c_lflag, original.c_lflag);

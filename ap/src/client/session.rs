@@ -645,6 +645,10 @@ fn pick_resume(dispatcher: &Dispatcher) -> Result<Option<HostedSession>> {
         writeln!(stdout, "No TUI sessions to resume.")?;
         return Ok(None);
     }
+    writeln!(
+        stdout,
+        "Last known status shown. Resuming may start a harness or sandbox."
+    )?;
     for (index, record) in choices.iter().enumerate() {
         let choice = &record.placement.selection;
         writeln!(
