@@ -17,6 +17,76 @@ class HarnessesTest < PlacementsTest
     File.unlink(@host.path)
   end
 
+  test "model grants require both identities and are bound to one call and the live session budget" do
+    lease = start_inference
+    request = proof(lease)
+    exchange(request, token: @env.fetch("BROKER_DISPATCHER_TOKEN"))
+    assert_error 401, "unauthorized"
+    [request.merge(model: "other"), request.merge(route: "messages"), request.merge(harness_id: SecureRandom.hex(16)),
+     proof(lease, issued: Time.now.to_i - 35), proof(lease, issued: Time.now.to_i + 5),
+     proof(lease, purpose: "pane"), request.merge(extra: "extra")].each do |forgery|
+      exchange(forgery)
+      assert_error 403, "inference_not_authorized"
+    end
+    assert_empty InferenceCall.all
+    exchange(request)
+    assert_response :ok
+    ticket = response.parsed_body.fetch("ticket")
+    assert_equal [@session_id, 1, 2], response.parsed_body.values_at("session_id", "request_number", "request_limit")
+    refute_includes InferenceCall.sole.attributes.to_s, ticket
+    exchange(request)
+    assert_error 403, "inference_not_authorized"
+    invoke(ticket, model: "other")
+    assert_error 403, "inference_not_authorized"
+    invoke(ticket, route: "messages")
+    assert_error 403, "inference_not_authorized"
+    assert_nil InferenceCall.sole.forwarded_at
+    call = InferenceCall.consume!(BrokerSettings.current, "chat/completions", ticket, "local/model")
+    assert_not_nil call.reload.forwarded_at
+    invoke(ticket)
+    assert_error 403, "inference_not_authorized"
+
+    exchange(proof(lease))
+    assert_response :ok
+    ticket = response.parsed_body.fetch("ticket")
+    exchange(proof(lease))
+    assert_error 429, "session_budget_exhausted"
+    travel 16.seconds
+    invoke(ticket)
+    assert_error 403, "inference_not_authorized"
+    travel 301.seconds
+    provider_status("running")
+    place(hosted("resume_from" => lease.harness_id))
+    assert_response :ok
+    exchange(proof(HarnessLease.order(:id).last))
+    assert_error 429, "session_budget_exhausted"
+    exchange(proof(lease))
+    assert_error 403, "inference_not_authorized"
+  end
+
+  test "a model ticket does not survive gateway rotation, provider substitution or suspension" do
+    lease = start_inference
+    exchange(proof(lease))
+    ticket = response.parsed_body.fetch("ticket")
+    ["BROKER_GATEWAY_TOKEN", "BROKER_PI_UPSTREAM_MODEL", "BROKER_PI_UPSTREAM_URL"].each do |key|
+      old = @env.fetch(key)
+      @env[key] = key.end_with?("URL") ? "https://elsewhere.invalid/v1/chat/completions" : SecureRandom.hex(32)
+      configure
+      invoke(ticket)
+      assert_error 403, "inference_not_authorized"
+      @env[key] = old
+    end
+    configure
+    provider_status("suspended")
+    stop(lease)
+    assert_response :ok
+    invoke(ticket)
+    assert_error 403, "inference_not_authorized"
+    exchange(proof(lease))
+    assert_error 403, "inference_not_authorized"
+    assert_nil InferenceCall.sole.forwarded_at
+  end
+
   test "separate encrypted identity, exact retry, confirmed suspension and fresh pane access" do
     token = hosted
     @provider.replies << ->(_) { [nil, nil] }
@@ -161,6 +231,34 @@ class HarnessesTest < PlacementsTest
   end
 
   private
+
+  def start_inference
+    @env.merge!("BROKER_GATEWAY_TOKEN" => SecureRandom.hex(32), "BROKER_SESSION_REQUEST_LIMIT" => "2",
+      "BROKER_PI_UPSTREAM_URL" => "https://model.invalid/v1/chat/completions", "BROKER_PI_UPSTREAM_MODEL" => "upstream-model")
+    configure
+    InferenceCall.delete_all
+    provider_status("running")
+    place(hosted)
+    assert_response :ok
+    HarnessLease.sole
+  end
+
+  def proof(lease, issued: Time.now.to_i, purpose: "model")
+    nonce = SecureRandom.hex(16)
+    msg = ["ap-model-request-v1", lease.harness_id, "chat/completions", "local/model", issued, nonce].join("\n")
+    key = lease.token(BrokerSettings.current, purpose)
+    signature = OpenSSL::HMAC.hexdigest("SHA256", key, msg)
+    {harness_id: lease.harness_id, route: "chat/completions", model: "local/model", proof: "v1.#{issued}.#{nonce}.#{signature}"}
+  end
+
+  def exchange(body, token: @env.fetch("BROKER_GATEWAY_TOKEN"))
+    post "/v1/inference/exchange", params: JSON.generate(body), headers: headers(token)
+  end
+
+  def invoke(ticket, route: "chat/completions", model: "local/model")
+    post "/v1/inference/#{route}", params: JSON.generate(model: model, stream: true, messages: []),
+      headers: headers(@env.fetch("BROKER_GATEWAY_TOKEN")).merge("X-Agent-Plane-Ticket" => ticket)
+  end
 
   def bindings
     payload(launch).slice("aud", "project", "compartment", "policy_revision", "repository", "iat", "exp")

@@ -10,7 +10,7 @@ class BrokerSettings
   LEASE_RANGE = 1..3600
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
-  attr_reader :host_key, :models
+  attr_reader :host_key, :models, :gateway_token, :inference, :request_limit
   attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key
@@ -48,6 +48,20 @@ class BrokerSettings
     @provisioner_token = service_token(env, "BROKER_PROVISIONER_TOKEN")
     raise ArgumentError, "Service tokens must differ" if @dispatcher_token == @provisioner_token
 
+    @inference = {}
+    if env.key?("BROKER_GATEWAY_TOKEN")
+      @gateway_token = service_token(env, "BROKER_GATEWAY_TOKEN")
+      raise ArgumentError, "Gateway token must differ" if [@dispatcher_token, @provisioner_token].include?(@gateway_token)
+      @request_limit = bound(env, "BROKER_SESSION_REQUEST_LIMIT", 1..1_000_000)
+      InferenceCall::ROUTES.each do |harness, route|
+        prefix = "BROKER_#{harness.upcase}_UPSTREAM"
+        next unless env.key?("#{prefix}_URL")
+        raise ArgumentError, "Missing hosted model" unless @models.key?(harness)
+        @inference[route] = InferenceRoute.new(route, required(env, "#{prefix}_URL"), required(env, "#{prefix}_MODEL"))
+      end
+      raise ArgumentError, "Missing inference route" if @inference.empty?
+    end
+    @inference.freeze
     @provisioner_uri = provisioner_uri_for(required(env, "BROKER_PROVISIONER_URL")).freeze
     @runtime_id = required(env, "BROKER_RUNTIME_ID")
     @operator_key = read_key(env, "BROKER_OPERATOR_PUBLIC_KEY_FILE", private_key: false)
