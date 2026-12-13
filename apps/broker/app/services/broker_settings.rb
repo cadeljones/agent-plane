@@ -10,11 +10,24 @@ class BrokerSettings
   LEASE_RANGE = 1..3600
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
+  attr_reader :host_key, :models
   attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key
 
   def initialize(env)
+    @models = %w[pi claude].filter_map do |harness|
+      name = "BROKER_#{harness.upcase}_MODEL"
+      next unless env.key?(name)
+      model = required(env, name)
+      raise ArgumentError, "Invalid model ID" unless /\A[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,199}\z/.match?(model)
+      [harness, model]
+    end.to_h.freeze
+    unless @models.empty?
+      key = File.binread(required(env, "BROKER_HOST_KEY_FILE"), 66).delete_suffix("\n")
+      raise ArgumentError, "Invalid harness host key" unless /\A[0-9a-f]{64}\z/.match?(key)
+      @host_key = [key].pack("H*").freeze
+    end
     @broker_id = required(env, "BROKER_ID")
     @project = required(env, "BROKER_PROJECT")
     @compartment = required(env, "BROKER_COMPARTMENT")

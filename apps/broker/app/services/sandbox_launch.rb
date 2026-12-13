@@ -61,11 +61,7 @@ class SandboxLaunch
       end
 
       launch.authorize!(@settings, now)
-      active = SandboxLease.active_at(now)
-      used_cpus, used_memory = active.pick(Arel.sql("COALESCE(SUM(cpus), 0)"), Arel.sql("COALESCE(SUM(memory_mib), 0)"))
-      if used_cpus + launch.cpus > @settings.max_cpus || used_memory + launch.memory_mib > @settings.max_memory_mib
-        raise CapacityExhausted
-      end
+      ComputeCapacity.check!(@settings, now, launch.cpus, launch.memory_mib)
 
       sandbox_id = SecureRandom.hex(16)
       workspace_id = workspace_for(launch, sandbox_id)

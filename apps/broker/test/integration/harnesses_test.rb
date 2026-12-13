@@ -1,0 +1,160 @@
+require_relative "../support/placements_test"
+
+class HarnessesTest < PlacementsTest
+  setup do
+    @host = Tempfile.create("host-key")
+    @host_key = SecureRandom.hex(32)
+    @host.write(@host_key)
+    @host.flush
+    @env.merge!("BROKER_HOST_KEY_FILE" => @host.path, "BROKER_PI_MODEL" => "local/model",
+      "BROKER_CLAUDE_MODEL" => "claude-test", "BROKER_MAX_MEMORY_MIB" => "2048")
+    @session_id = SecureRandom.hex(16)
+    configure
+  end
+
+  teardown do
+    @host.close
+    File.unlink(@host.path)
+  end
+
+  test "separate encrypted identity, exact retry, confirmed suspension and fresh pane access" do
+    token = hosted
+    @provider.replies << ->(_) { [nil, nil] }
+    place(token)
+    assert_error 502, "provisioner_unconfirmed"
+    original = @provider.requests.pop(true)
+    assert_equal "/v1/harnesses", original.path
+    lease = HarnessLease.sole
+    assert_equal "reserved", lease.status
+    assert_not_includes lease.signed_lease, lease.token(BrokerSettings.current, "model")
+    grant = CompactJws.verify(original.body.fetch("lease"), @runtime_key, type: "ap-harness+jwt")
+    assert_equal %w[aud compartment cpus exp harness iat interface jti memory_mib model_id project sandbox_id sealed session_id sub],
+      grant.keys.sort
+    assert_nil grant["sandbox_id"]
+    assert_equal ["lab-runtime", lease.harness_id, @session_id, "pi", "rpc", "local/model", 1, 1536],
+      grant.values_at("aud", "sub", "session_id", "harness", "interface", "model_id", "cpus", "memory_mib")
+    secrets = decrypt(grant)
+    assert_equal %w[model_token pane_token], secrets.keys.sort
+    assert_raises(OpenSSL::Cipher::CipherError) { decrypt(grant.merge("sub" => SecureRandom.hex(16))) }
+    provider_status("running")
+    place(token)
+    assert_response :ok
+    assert_equal original.body, @provider.requests.pop(true).body
+    assert_nil lease.reload.signed_lease
+    assert_equal secrets.fetch("pane_token"), response.parsed_body.fetch("pane_token")
+    refute_includes response.body, secrets.fetch("model_token")
+    place(token)
+    assert_response :ok
+    assert @provider.requests.empty?
+    submit(launch({"memory_mib" => 1024}))
+    assert_error 409, "capacity_exhausted"
+    place(hosted("resume_from" => lease.harness_id))
+    assert_error 409, "operation_conflict"
+
+    provider_status("running")
+    stop(lease)
+    assert_response :ok
+    assert_equal({"status" => "stopping", "harness_id" => lease.harness_id}, response.parsed_body)
+    stop_grant = @provider.requests.pop(true)
+    assert_equal "/v1/harnesses/#{lease.harness_id}/suspend", stop_grant.path
+    assert_equal lease.harness_id, CompactJws.verify(stop_grant.body.fetch("lease"), @runtime_key, type: "ap-harness-suspend+jwt")["sub"]
+    provider_status("suspended")
+    get "/v1/harnesses/#{lease.harness_id}", headers: headers
+    assert_response :ok
+    assert_equal "suspended", response.parsed_body.fetch("status")
+    @provider.requests.pop(true)
+    place(hosted("resume_from" => lease.harness_id))
+    assert_error 409, "capacity_exhausted"
+    travel 301.seconds
+    provider_status("running")
+    place(hosted("resume_from" => lease.harness_id, "interface" => "tui"))
+    assert_response :ok
+    refute_equal secrets.fetch("pane_token"), response.parsed_body.fetch("pane_token")
+    assert_empty SandboxLease.all
+  end
+
+  test "a session may use only its own running sandbox on the configured host" do
+    submit(workspace_launch(@session_id))
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    place(hosted("session_id" => SecureRandom.hex(16), "sandbox_id" => id))
+    assert_error 403, "launch_not_authorized"
+    place(hosted("sandbox_id" => SecureRandom.hex(16)))
+    assert_error 403, "launch_not_authorized"
+    assert @provider.requests.empty?
+    provider_status("starting")
+    place(hosted("sandbox_id" => id, "harness" => "claude", "interface" => "stream-json", "model_id" => "claude-test"))
+    assert_response :ok
+    refute response.parsed_body.key?("pane_token")
+    grant = CompactJws.verify(@provider.requests.pop(true).body.fetch("lease"), @runtime_key, type: "ap-harness+jwt")
+    secrets = decrypt(grant)
+    assert_equal BrokerSettings.current.workspace_token(@session_id, id), secrets.fetch("workspace_token")
+    assert_equal 4, secrets.values.uniq.size
+    refute_includes response.body, secrets.fetch("tool_token")
+    assert_equal 1, SandboxLease.count
+  end
+
+  test "refuses unauthorized routes, signatures and stale lifecycle authority" do
+    post "/v1/harnesses", params: {launch: hosted}, as: :json
+    assert_error 401, "unauthorized"
+    [launch, hosted("compartment" => "other"), hosted("model_id" => "unapproved"), hosted("lease_seconds" => 3601),
+      hosted("harness" => "other"), hosted("interface" => "stream-json"), hosted("extra" => true),
+      hosted("resume_from" => SecureRandom.hex(16)), hosted("exp" => Time.now.to_i - 1)].each do |token|
+      place(token)
+      assert_error 403, "launch_not_authorized"
+    end
+    assert @provider.requests.empty?
+    provider_status("running")
+    place(hosted)
+    assert_response :ok
+    lease = HarnessLease.sole
+    stop(lease, "session_id" => SecureRandom.hex(16))
+    assert_error 403, "launch_not_authorized"
+    stop(lease, "exp" => Time.now.to_i + 70)
+    assert_error 403, "launch_not_authorized"
+    travel 301.seconds
+    get "/v1/harnesses/#{lease.harness_id}", headers: headers
+    assert_response :ok
+    assert_equal({"status" => "expired", "harness_id" => lease.harness_id}, response.parsed_body)
+  end
+
+  private
+
+  def bindings
+    payload(launch).slice("aud", "project", "compartment", "policy_revision", "repository", "iat", "exp")
+      .merge("session_id" => @session_id)
+  end
+
+  def hosted(overrides = {})
+    claims = bindings.merge("jti" => SecureRandom.hex(16), "harness" => "pi", "interface" => "rpc",
+      "model_id" => "local/model", "lease_seconds" => 300, "resume_from" => nil, "sandbox_id" => nil)
+    CompactJws.sign(claims.merge(overrides), @operator, type: "ap-host+jwt")
+  end
+
+  def place(token)
+    post "/v1/harnesses", params: JSON.generate(launch: token), headers: headers
+  end
+
+  def stop(lease, overrides = {})
+    claims = bindings.merge("sub" => lease.harness_id, "exp" => Time.now.to_i + 30).merge(overrides)
+    token = CompactJws.sign(claims, @operator, type: "ap-host-suspend+jwt")
+    post "/v1/harnesses/#{lease.harness_id}/suspend", params: JSON.generate(launch: token), headers: headers
+  end
+
+  def provider_status(status)
+    @provider.replies << lambda do |request|
+      id = request.body ? payload(request.body.fetch("lease")).fetch("sub") : request.path.split("/").last
+      ["200 OK", JSON.generate(harness_id: id, status: status)]
+    end
+  end
+
+  def decrypt(grant)
+    bytes = Base64.urlsafe_decode64(grant.fetch("sealed"))
+    cipher = OpenSSL::Cipher.new("aes-256-gcm").decrypt
+    cipher.key = [@host_key].pack("H*")
+    cipher.iv = bytes.byteslice(0, 12)
+    cipher.auth_tag = bytes.byteslice(-16, 16)
+    cipher.auth_data = "ap-harness-v1:#{grant.fetch('aud')}:#{grant.fetch('sub')}"
+    JSON.parse(cipher.update(bytes.byteslice(12...-16)) + cipher.final)
+  end
+end
