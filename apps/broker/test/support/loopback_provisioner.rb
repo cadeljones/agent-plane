@@ -5,20 +5,25 @@ class LoopbackProvisioner
 
   attr_reader :origin, :requests, :replies
 
-  def initialize(&default_reply)
+  def initialize(ssl_context: nil, &default_reply)
     @server = TCPServer.new("127.0.0.1", 0)
-    @origin = "http://127.0.0.1:#{@server.local_address.ip_port}"
+    listener = ssl_context ? OpenSSL::SSL::SSLServer.new(@server, ssl_context) : @server
+    @origin = "#{ssl_context ? 'https' : 'http'}://127.0.0.1:#{@server.local_address.ip_port}"
     @requests = Queue.new
     @replies = Queue.new
     @thread = Thread.new do
       loop do
         socket = begin
-          @server.accept
+          listener.accept
+        rescue OpenSSL::SSL::SSLError, Errno::ECONNRESET
+          next
         rescue IOError
           break
         end
         begin
-          method, path = socket.gets.split
+          line = socket.gets
+          next unless line
+          method, path = line.split
           headers = {}
           while (line = socket.gets) && line != "\r\n"
             key, value = line.split(":", 2)
@@ -28,9 +33,14 @@ class LoopbackProvisioner
           request = Request.new(method, path, headers, body.empty? ? nil : JSON.parse(body))
           @requests << request
           reply = @replies.empty? ? default_reply : @replies.pop
-          status, content = reply.call(request)
+          status, content, extra_headers = reply.call(request)
           next unless status
-          socket.write("HTTP/1.1 #{status}\r\nContent-Type: application/json\r\nContent-Length: #{content.bytesize}\r\nConnection: close\r\n\r\n#{content}")
+          headers = {"Content-Type" => "application/json", "Content-Length" => content.bytesize, "Connection" => "close"}
+          headers.merge!(extra_headers) if extra_headers
+          wire_headers = headers.map { |key, value| "#{key}: #{value}\r\n" }.join
+          socket.write("HTTP/1.1 #{status}\r\n#{wire_headers}\r\n#{content}")
+        rescue OpenSSL::SSL::SSLError, Errno::ECONNRESET, Errno::EPIPE
+          raise unless ssl_context
         ensure
           socket.close
         end
