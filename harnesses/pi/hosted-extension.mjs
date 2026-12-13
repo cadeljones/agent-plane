@@ -1,3 +1,4 @@
+import { createConnection } from 'node:net';
 import { createSandboxClient, sandboxToolFields, shellOutput } from './sandbox.mjs';
 
 const tuiCommands = new Set([
@@ -39,7 +40,8 @@ export function hostedExtension(config, token, CustomEditor) {
 
     pi.on('session_before_switch', () => ({ cancel: true }));
     pi.on('session_before_fork', () => ({ cancel: true }));
-    pi.on('session_start', (_event, ctx) => {
+    let notifyEditor = process.env.AP_NOTIFY_EDITOR === '1';
+    pi.on('session_start', async (_event, ctx) => {
       if (!ctx.hasUI) return;
       ctx.ui.setEditorComponent((tui, theme, keybindings) => {
         const editor = new CustomEditor(tui, theme, keybindings);
@@ -59,6 +61,16 @@ export function hostedExtension(config, token, CustomEditor) {
         });
         return editor;
       });
+      if (notifyEditor) {
+        notifyEditor = false;
+        await new Promise((resolve, reject) => {
+          const socket = createConnection('/tmp/ap-pi-editor.sock', () => {
+            socket.end();
+            resolve();
+          });
+          socket.on('error', reject);
+        });
+      }
     });
 
     pi.on('user_bash', () => {

@@ -1,10 +1,12 @@
 import json
 import os
+import select
 import socket
 import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -112,7 +114,7 @@ class Model(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    for harness in ("pi", "claude"):
+    for harness, interface in (("pi", "tui"), ("pi", "rpc"), ("claude", "stream-json")):
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="aph-") as root:
             base = Path(root)
             token = uuid.uuid4().hex
@@ -167,9 +169,9 @@ if __name__ == "__main__":
                 servers.append(server)
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 args.extend(["--mount-socket", endpoint + ":/run/agent-plane/" + dep + ".sock"])
-            args.extend(
-                ["--", "/boot-ap/ap-harness-guest", harness, "rpc" if harness == "pi" else "stream-json"]
-            )
+            if interface == "tui":
+                args.append("-t")
+            args.extend(["--", "/boot-ap/ap-harness-guest", harness, interface])
             child = subprocess.Popen(
                 args,
                 stdin=subprocess.PIPE,
@@ -179,7 +181,25 @@ if __name__ == "__main__":
             )
             ready, _ = control.accept()
             assert ready.recv(1) == b"\x01"
-            if harness == "pi":
+            if interface == "tui":
+                try:
+                    child.stdin.write("read README\r")
+                    child.stdin.flush()
+                    output = bytearray()
+                    deadline = time.monotonic() + 20
+                    while b"GUEST_ACCEPTED" not in output:
+                        left = deadline - time.monotonic()
+                        assert left > 0 and select.select([child.stdout], [], [], left)[0], (
+                            "Pi did not accept input at readiness"
+                        )
+                        chunk = os.read(child.stdout.fileno(), 32768)
+                        assert chunk and len(output) < 1024 * 1024
+                        output.extend(chunk)
+                    reply = output.decode(errors="replace")
+                finally:
+                    ready.sendall(b"\x00")
+                    child.wait(timeout=20)
+            elif harness == "pi":
                 child.stdin.write(json.dumps({"type": "prompt", "message": "read README"}) + "\n")
                 child.stdin.flush()
                 reply = ""
@@ -194,10 +214,10 @@ if __name__ == "__main__":
             code = child.wait(timeout=20)
             ready.close()
             control.close()
-            print(harness, code, calls, len(tools), flush=True)
-            assert code == 0 and "GUEST_ACCEPTED" in reply and len(tools) == 1 and len(calls) == 2, (
-                "unexpected hosted tool round trip"
-            )
+            print(harness, interface, code, calls, len(tools), flush=True)
+            assert (
+                code == 0 and "GUEST_ACCEPTED" in reply and len(tools) == 1 and len(calls) == 2
+            ), "unexpected hosted tool round trip"
             for server in servers:
                 server.shutdown()
                 server.server_close()
