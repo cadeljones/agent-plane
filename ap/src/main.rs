@@ -1,4 +1,5 @@
 mod client;
+mod hosted;
 mod install;
 mod nomad;
 mod services;

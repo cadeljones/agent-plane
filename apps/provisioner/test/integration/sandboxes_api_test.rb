@@ -1,28 +1,20 @@
 require "test_helper"
+require_relative "../support/runtime_socket_fixture"
 
 class SandboxesApiTest < ActionDispatch::IntegrationTest
   include SignedLeaseFixture
+  include RuntimeSocketFixture
 
   self.use_transactional_tests = false
 
   setup do
     SandboxOperation.delete_all
-    @socket_dir = Dir.mktmpdir("prv-", "/tmp")
-    @socket_path = File.join(@socket_dir, "runtime.sock")
-    @server = UNIXServer.new(@socket_path)
-    @requests = Queue.new
-    configure(@socket_path)
+    start_runtime_fixture
     @lease = sign(claims)
   end
 
   teardown do
-    if @worker
-      @worker.kill unless @worker.join(1)
-      @worker.value
-    end
-  ensure
-    @server.close
-    FileUtils.remove_entry(@socket_dir)
+    stop_runtime_fixture
   end
 
   test "forwards an unchanged lease and authenticated status request, without forwarding a replay" do
@@ -207,41 +199,8 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
 
   private
 
-  def broker_headers(token = BROKER_TOKEN)
-    {"Authorization" => "Bearer #{token}", "Content-Type" => "application/json"}
-  end
-
   def submit(lease = @lease)
     post "/v1/sandboxes", params: JSON.generate(lease: lease), headers: broker_headers
   end
 
-  def serve(*responses)
-    @worker = Thread.new do
-      responses.each do |result|
-        client = @server.accept
-        begin
-          request_line = client.gets.chomp
-          headers = {}
-          while (line = client.gets) && line != "\r\n"
-            name, value = line.split(":", 2)
-            headers[name.downcase] = value.strip
-          end
-          body = client.read(headers.fetch("content-length", 0).to_i)
-          @requests << [request_line, headers["authorization"], body]
-          yield if block_given?
-          next unless result
-
-          status, payload = result
-          encoded = JSON.generate(payload)
-          client.write("HTTP/1.1 #{status} Response\r\nContent-Type: application/json\r\nContent-Length: #{encoded.bytesize}\r\nConnection: close\r\n\r\n#{encoded}")
-        ensure
-          client.close
-        end
-      end
-    end
-  end
-
-  def received_request
-    @requests.pop(timeout: 3) || flunk("host runtime did not receive a request")
-  end
 end

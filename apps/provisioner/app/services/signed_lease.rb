@@ -1,0 +1,64 @@
+require "base64"
+require "json"
+
+class SignedLease
+  Invalid = Class.new(StandardError)
+  ID = /\A[0-9a-f]{32}\z/
+  COMPACT_JWS = /\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/
+  MAX_ISSUANCE_WAIT = 2
+
+  def self.check_window!(claims)
+    now = Time.now.to_i
+    raise Invalid unless claims.fetch("iat") <= now && now < claims.fetch("exp")
+  end
+
+  def self.decode_grant(compact, configuration, type)
+    raise Invalid unless compact.is_a?(String) && compact.bytesize <= 65_524 && COMPACT_JWS.match?(compact)
+
+    header, payload, signature = compact.split(".")
+    signature_bytes = decode(signature)
+    raise Invalid unless signature_bytes.bytesize == 64 &&
+      configuration.lease_public_key.verify(nil, signature_bytes, "#{header}.#{payload}")
+    raise Invalid unless JSON.parse(decode(header), allow_duplicate_key: false) == {"alg" => "EdDSA", "typ" => type}
+
+    claims = JSON.parse(decode(payload), allow_duplicate_key: false)
+    raise Invalid unless claims.is_a?(Hash) && claims["aud"] == configuration.runtime_id
+
+    claims
+  rescue JSON::ParserError, ArgumentError, OpenSSL::PKey::PKeyError
+    raise Invalid, cause: nil
+  end
+
+  def self.verify_window(claims, lifetime)
+    issued_at, expires_at = claims.values_at("iat", "exp")
+    raise Invalid unless issued_at.is_a?(Integer) && expires_at.is_a?(Integer) && (1..lifetime).cover?(expires_at - issued_at)
+
+    wait = issued_at - Time.now.to_r
+    raise Invalid if wait > MAX_ISSUANCE_WAIT
+
+    sleep(wait) if wait.positive?
+    check_window!(claims)
+    claims
+  end
+
+  def self.decode(segment)
+    bytes = Base64.urlsafe_decode64(segment)
+    raise Invalid unless Base64.urlsafe_encode64(bytes, padding: false) == segment
+
+    bytes
+  end
+
+  def self.valid_id?(value)
+    value.is_a?(String) && ID.match?(value)
+  end
+
+  def self.scope_name?(value)
+    value.is_a?(String) && value.present? && value.bytesize <= 256
+  end
+
+  def self.integer_between?(value, min, max)
+    value.is_a?(Integer) && (min..max).cover?(value)
+  end
+
+  private_class_method :decode, :decode_grant, :verify_window, :valid_id?, :scope_name?, :integer_between?
+end
