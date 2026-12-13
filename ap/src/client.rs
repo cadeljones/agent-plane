@@ -25,7 +25,7 @@ mod pane;
 mod preview;
 mod session;
 mod workspace;
-pub use preview::{Preview, preview};
+pub use preview::{Preview, preview, validate_preview_origin};
 pub use session::{SessionCommand, session};
 pub use workspace::{Workspace, workspace};
 

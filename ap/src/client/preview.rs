@@ -87,11 +87,7 @@ fn read_response<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| DispatcherError::InvalidJson)
 }
 
-fn origin(config: &ClientConfig, id: &str) -> Result<String> {
-    let raw = config
-        .preview_origin
-        .as_deref()
-        .context("previews are not configured")?;
+pub fn validate_preview_origin(raw: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(raw).context("invalid preview origin")?;
     let domain = url.domain().context("preview origin requires a DNS name")?;
     let local = url.scheme() == "http" && domain == "localhost" && url.port().is_some();
@@ -110,6 +106,15 @@ fn origin(config: &ClientConfig, id: &str) -> Result<String> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')),
         "invalid preview origin"
     );
+    Ok(url)
+}
+
+fn origin(config: &ClientConfig, id: &str) -> Result<String> {
+    let raw = config
+        .preview_origin
+        .as_deref()
+        .context("previews are not configured")?;
+    validate_preview_origin(raw)?;
     Ok(raw.replacen("://", &format!("://{id}."), 1))
 }
 
