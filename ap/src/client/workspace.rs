@@ -1,20 +1,20 @@
 use super::{
-    ClientHome, Dispatcher, DispatcherError, LaunchReceipt, REQUEST_LIMIT, SANDBOXES,
-    SandboxStatus, WAIT_LIMIT, WorkspaceExpectation, read_json, read_response, report, valid_id,
-    valid_repository, write_output,
+    ClientConfig, ClientHome, Dispatcher, DispatcherError, LaunchBindings, LaunchReceipt,
+    REQUEST_LIMIT, SANDBOXES, SandboxStatus, WAIT_LIMIT, WorkspaceExpectation, read_json,
+    read_response, report, valid_id, valid_repository, write_output,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use http::header::AUTHORIZATION;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ const PENDING: &str = "workspace-pending.json";
 const WORKSPACES: &str = "/v1/workspaces";
 const MAX_PENDING_BYTES: u64 = 128 * 1024;
 
-fn required_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+pub(super) fn required_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
@@ -53,49 +53,63 @@ struct PendingPost {
 
 #[derive(Deserialize)]
 struct SignedWorkspace {
+    #[serde(flatten)]
+    bindings: LaunchBindings,
     jti: String,
     exp: u64,
     lease_seconds: u64,
     workspace: Placement,
 }
 
+pub(super) fn load_pending<T: serde::de::DeserializeOwned>(
+    home: &ClientHome,
+    name: &str,
+) -> Result<Option<T>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.path.join(name))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("opening {name}")),
+    };
+    let text = home.read_file(&file, name, true, MAX_PENDING_BYTES)?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("invalid {name}"))
+}
+
+pub(super) fn save_pending(
+    home: &ClientHome,
+    name: &str,
+    value: &impl Serialize,
+    replace: bool,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_PENDING_BYTES,
+        "{name} is too large"
+    );
+    let mut file = tempfile::NamedTempFile::new_in(&home.path)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    if replace {
+        file.persist(home.path.join(name))?;
+    } else {
+        file.persist_noclobber(home.path.join(name))?;
+    }
+    File::open(&home.path)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn clear_pending(home: &ClientHome, name: &str) -> Result<()> {
+    fs::remove_file(home.path.join(name)).with_context(|| format!("removing {name}"))?;
+    File::open(&home.path)?.sync_all()?;
+    Ok(())
+}
+
 impl PendingPost {
-    fn load(home: &ClientHome) -> Result<Option<Self>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(home.path.join(PENDING))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context(format!("opening {PENDING}")),
-        };
-        let text = home.read_file(&file, PENDING, true, MAX_PENDING_BYTES)?;
-        serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|_| anyhow::anyhow!("invalid {PENDING}"))
-    }
-
-    fn save(&self, home: &ClientHome) -> Result<()> {
-        let bytes = serde_json::to_vec(self)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_PENDING_BYTES,
-            "{PENDING} is too large"
-        );
-        let mut file = tempfile::NamedTempFile::new_in(&home.path)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(home.path.join(PENDING))?;
-        File::open(&home.path)?.sync_all()?;
-        Ok(())
-    }
-
-    fn clear(home: &ClientHome) -> Result<()> {
-        fs::remove_file(home.path.join(PENDING)).with_context(|| format!("removing {PENDING}"))?;
-        File::open(&home.path)?.sync_all()?;
-        Ok(())
-    }
-
     fn signed_workspace(&self) -> Result<SignedWorkspace> {
         #[derive(Deserialize)]
         struct LaunchBody<'a> {
@@ -113,24 +127,26 @@ impl PendingPost {
     }
 }
 
-fn lock_pending(home: &ClientHome) -> Result<File> {
+pub(super) fn lock_pending(home: &ClientHome, name: &str, operation: &str) -> Result<File> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(home.path.join("workspace-post.lock"))
-        .context("opening workspace POST lock")?;
+        .open(home.path.join(name))
+        .with_context(|| format!("opening {operation} lock"))?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.uid() == home.uid && meta.mode() & 0o077 == 0,
-        "workspace POST lock must be a private regular file owned by the current user"
+        "{operation} lock must be a private regular file owned by the current user"
     );
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => bail!("another ap process is handling a workspace POST"),
-        Err(TryLockError::Error(error)) => Err(error).context("locking workspace POST"),
+        Err(TryLockError::WouldBlock) => bail!("another ap process is handling a {operation}"),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("locking {operation}"))
+        }
     }
 }
 
@@ -158,7 +174,7 @@ impl SignedWorkspace {
             self.jti,
             self.workspace.session_id
         )?;
-        PendingPost::clear(home)?;
+        clear_pending(home, PENDING)?;
         Ok(ExitCode::SUCCESS)
     }
 }
@@ -194,7 +210,18 @@ impl<'a> Workspace<'a> {
     }
 }
 
-fn list_workspaces(dispatcher: &Dispatcher) -> Result<ExitCode> {
+#[derive(Deserialize)]
+struct Entry {
+    sandbox_id: String,
+    #[serde(flatten)]
+    placement: Placement,
+    status: String,
+}
+
+fn visit_workspaces(
+    dispatcher: &Dispatcher,
+    mut visit: impl FnMut(Entry) -> Result<()>,
+) -> Result<()> {
     #[derive(Deserialize)]
     struct Page {
         workspaces: Vec<Entry>,
@@ -202,22 +229,9 @@ fn list_workspaces(dispatcher: &Dispatcher) -> Result<ExitCode> {
         next_after: Option<u64>,
     }
 
-    #[derive(Deserialize)]
-    struct Entry {
-        sandbox_id: String,
-        #[serde(flatten)]
-        placement: Placement,
-        status: String,
-    }
-
     let mut after = 0;
     loop {
-        let response = dispatcher
-            .client
-            .get(format!("{}{WORKSPACES}?after={after}", dispatcher.origin))
-            .header(AUTHORIZATION, dispatcher.authorization.clone())
-            .timeout(REQUEST_LIMIT)
-            .send();
+        let response = dispatcher.get(&format!("{WORKSPACES}?after={after}"), REQUEST_LIMIT);
         let page: Page =
             read_response(response).map_err(|error| error.for_operation("workspace list"))?;
         ensure!(
@@ -236,22 +250,30 @@ fn list_workspaces(dispatcher: &Dispatcher) -> Result<ExitCode> {
                 "invalid workspace record"
             );
         }
-        let mut stdout = io::stdout().lock();
         for record in page.workspaces {
-            writeln!(
-                stdout,
-                "{} {} {}",
-                record.placement.session_id, record.sandbox_id, record.status
-            )?;
+            visit(record)?;
         }
         match page.next_after {
             Some(next) => after = next,
-            None => return Ok(ExitCode::SUCCESS),
+            None => return Ok(()),
         }
     }
 }
 
-fn definitive_rejection(response: reqwest::blocking::Response) -> bool {
+fn list_workspaces(dispatcher: &Dispatcher) -> Result<ExitCode> {
+    let mut stdout = io::stdout().lock();
+    visit_workspaces(dispatcher, |record| {
+        writeln!(
+            stdout,
+            "{} {} {}",
+            record.placement.session_id, record.sandbox_id, record.status
+        )?;
+        Ok(())
+    })?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn definitive_rejection(response: reqwest::blocking::Response) -> Option<&'static str> {
     #[derive(Deserialize)]
     struct Rejection {
         error: String,
@@ -259,18 +281,17 @@ fn definitive_rejection(response: reqwest::blocking::Response) -> bool {
 
     let status = response.status().as_u16();
     if !matches!(status, 400 | 401 | 403 | 409) {
-        return false;
+        return None;
     }
-    let Ok(rejection) = read_json::<Rejection>(response, 1024) else {
-        return false;
-    };
-    matches!(
-        (status, rejection.error.as_str()),
-        (409, "capacity_exhausted" | "operation_conflict")
-            | (400, "invalid_request")
-            | (401, "unauthorized")
-            | (403, "launch_not_authorized")
-    )
+    let rejection: Rejection = read_json(response, 1024).ok()?;
+    match (status, rejection.error.as_str()) {
+        (409, "capacity_exhausted") => Some("capacity_exhausted"),
+        (409, "operation_conflict") => Some("operation_conflict"),
+        (400, "invalid_request") => Some("invalid_request"),
+        (401, "unauthorized") => Some("unauthorized"),
+        (403, "launch_not_authorized") => Some("launch_not_authorized"),
+        _ => None,
+    }
 }
 
 fn launch_workspace(
@@ -279,7 +300,7 @@ fn launch_workspace(
     pending: PendingPost,
     signed: SignedWorkspace,
     replay: bool,
-) -> Result<ExitCode> {
+) -> Result<String> {
     let session = &signed.workspace.session_id;
     let prior = signed.workspace.resume_from.as_deref();
     let operation = if prior.is_some() {
@@ -294,8 +315,8 @@ fn launch_workspace(
     let status = response.status();
     if !status.is_success() {
         let error = DispatcherError::Status(status).for_operation(operation);
-        if !replay && definitive_rejection(response) {
-            PendingPost::clear(home)?;
+        if !replay && definitive_rejection(response).is_some() {
+            clear_pending(home, PENDING)?;
             return Err(error);
         }
         return Err(error).with_context(|| signed.recovery_hint());
@@ -315,7 +336,7 @@ fn launch_workspace(
             Some(WorkspaceExpectation::Placement(session, prior)),
         )?;
         writeln!(io::stderr().lock(), "Session: {session}\nSandbox: {id}")?;
-        PendingPost::clear(home)?;
+        clear_pending(home, PENDING)?;
         Ok::<_, anyhow::Error>((id, status))
     })()
     .with_context(|| signed.recovery_hint())?;
@@ -331,7 +352,7 @@ fn launch_workspace(
         "workspace is {}",
         status.name()
     );
-    report(&id, status)
+    Ok(id)
 }
 
 pub fn workspace(home: &Path, uid: u32, operation: Workspace<'_>) -> Result<ExitCode> {
@@ -368,9 +389,10 @@ pub fn workspace(home: &Path, uid: u32, operation: Workspace<'_>) -> Result<Exit
         }
         _ => (),
     }
-    let _lock = lock_pending(&home)?;
+    let _lock = lock_pending(&home, "workspace-post.lock", "workspace POST")?;
     if matches!(operation, Workspace::Recover | Workspace::Abandon) {
-        let pending = PendingPost::load(&home)?.context("no pending workspace POST")?;
+        let pending =
+            load_pending::<PendingPost>(&home, PENDING)?.context("no pending workspace POST")?;
         let signed = pending.signed_workspace()?;
         if matches!(operation, Workspace::Abandon) {
             return signed.abandon(&home);
@@ -384,9 +406,10 @@ pub fn workspace(home: &Path, uid: u32, operation: Workspace<'_>) -> Result<Exit
             Dispatcher::open(&home, &config)
         })()
         .with_context(|| signed.recovery_hint())?;
-        return launch_workspace(&home, &dispatcher, pending, signed, true);
+        let id = launch_workspace(&home, &dispatcher, pending, signed, true)?;
+        return report(&id, SandboxStatus::Running);
     }
-    if let Some(pending) = PendingPost::load(&home)? {
+    if let Some(pending) = load_pending::<PendingPost>(&home, PENDING)? {
         bail!("{}", pending.signed_workspace()?.recovery_hint());
     }
 
@@ -403,16 +426,125 @@ pub fn workspace(home: &Path, uid: u32, operation: Workspace<'_>) -> Result<Exit
         Workspace::Wake(session, id) => (session.to_owned(), Some(id)),
         _ => unreachable!(),
     };
+    let id = post_workspace(&home, &config, &dispatcher, &session, prior)?;
+    report(&id, SandboxStatus::Running)
+}
+
+fn post_workspace(
+    home: &ClientHome,
+    config: &ClientConfig,
+    dispatcher: &Dispatcher,
+    session: &str,
+    prior: Option<&str>,
+) -> Result<String> {
     let mut claims = config.allocation()?;
     claims["workspace"] = json!({"session_id":session,"resume_from":prior});
     let launch = home.sign(claims, "JWT")?;
     let pending = PendingPost {
-        dispatcher_url: config.dispatcher_url,
+        dispatcher_url: config.dispatcher_url.clone(),
         body: json!({ "launch": launch }).to_string(),
     };
     let signed = pending.signed_workspace()?;
-    pending
-        .save(&home)
+    save_pending(home, PENDING, &pending, false)
         .with_context(|| format!("saving {PENDING} before sending workspace POST"))?;
-    launch_workspace(&home, &dispatcher, pending, signed, false)
+    launch_workspace(home, dispatcher, pending, signed, false)
+}
+
+pub(super) fn hosted_workspace(
+    home: &ClientHome,
+    config: &ClientConfig,
+    dispatcher: &Dispatcher,
+    session: &str,
+    prior: Option<&str>,
+    new: bool,
+) -> Result<String> {
+    if let Some(prior) = prior {
+        let pending = load_pending::<PendingPost>(home, PENDING)?;
+        let own_post = pending
+            .map(|pending| pending.signed_workspace())
+            .transpose()?
+            .is_some_and(|signed| signed.workspace.session_id == session);
+        if !own_post
+            && let Some((id, SandboxStatus::Running)) =
+                discover_workspace(dispatcher, session, Some(prior))?
+        {
+            return report_running_workspace(id);
+        }
+    }
+    let _lock = lock_pending(home, "workspace-post.lock", "workspace POST")?;
+    if let Some(pending) = load_pending::<PendingPost>(home, PENDING)? {
+        let signed = pending.signed_workspace()?;
+        ensure!(
+            session == signed.workspace.session_id,
+            "{}",
+            signed.recovery_hint()
+        );
+        ensure!(
+            config.dispatcher_url == pending.dispatcher_url,
+            "client.json Dispatcher URL has changed"
+        );
+        signed.bindings.require_configured(config)?;
+        return launch_workspace(home, dispatcher, pending, signed, true);
+    }
+    if new {
+        return post_workspace(home, config, dispatcher, session, None);
+    }
+    match discover_workspace(dispatcher, session, prior)? {
+        Some((id, SandboxStatus::Running)) => report_running_workspace(id),
+        Some((
+            id,
+            SandboxStatus::Suspended | SandboxStatus::Exited { .. } | SandboxStatus::Expired,
+        )) => post_workspace(home, config, dispatcher, session, Some(&id)),
+        Some((id, status)) => bail!("workspace {id} is {}; cannot wake it", status.name()),
+        None => post_workspace(home, config, dispatcher, session, None),
+    }
+}
+
+fn report_running_workspace(id: String) -> Result<String> {
+    writeln!(io::stderr().lock(), "Sandbox: {id}")?;
+    Ok(id)
+}
+
+fn discover_workspace(
+    dispatcher: &Dispatcher,
+    session: &str,
+    prior: Option<&str>,
+) -> Result<Option<(String, SandboxStatus)>> {
+    let mut latest = None;
+    visit_workspaces(dispatcher, |entry| {
+        if entry.placement.session_id == session {
+            latest = Some(entry);
+        }
+        Ok(())
+    })?;
+    let (mut id, mut expected) = match &latest {
+        Some(entry) => (
+            entry.sandbox_id.clone(),
+            WorkspaceExpectation::Placement(session, entry.placement.resume_from.as_deref()),
+        ),
+        None => match prior {
+            Some(prior) => (prior.to_owned(), WorkspaceExpectation::Session(session)),
+            None => return Ok(None),
+        },
+    };
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let mut visited = HashSet::new();
+    loop {
+        ensure!(
+            visited.insert(id.clone()),
+            "invalid workspace recovery cycle"
+        );
+        let sandbox = dispatcher.wait_sandbox(
+            &id,
+            deadline.saturating_duration_since(Instant::now()),
+            false,
+            Some(expected),
+        )?;
+        if let Some(predecessor) = sandbox.recover_from {
+            id = predecessor;
+            expected = WorkspaceExpectation::Session(session);
+            continue;
+        }
+        return Ok(Some((id, sandbox.status)));
+    }
 }

@@ -45,6 +45,11 @@ pub fn valid_model_id(model: &str) -> bool {
 }
 
 impl Models {
+    pub(crate) fn for_harness(&self, harness: &str) -> Option<&str> {
+        self.configured()
+            .find_map(|(name, model)| (name == harness).then_some(model))
+    }
+
     pub fn configured(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("pi", self.pi.as_deref()),
