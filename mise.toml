@@ -28,7 +28,7 @@ run = "lychee --offline --include-fragments --no-progress $(git ls-files '*.md')
 
 [tasks."lint:typos"]
 description = "Check spelling"
-sources = ["**/*.md", "**/*.rb", "*.toml", "_typos.toml"]
+sources = ["**/*.md", "**/*.rb", "**/*.rs", "*.toml", "_typos.toml"]
 run = "typos --force-exclude $(git ls-files)"
 
 [tasks."lint:secrets"]
