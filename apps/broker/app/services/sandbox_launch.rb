@@ -16,6 +16,10 @@ class SandboxLaunch
         prior = SandboxLease.authorized(@settings).find_by(session_id: launch.session_id, sandbox_id: launch.resume_from)
         raise LaunchAuthorization::Invalid unless prior&.placed_on?(@settings)
         prior.reconcile_successor!(@settings)
+        pending = bound_harness(launch, Time.now.to_i)
+        if pending && %w[reserved starting].include?(pending.status)
+          pending.confirm!(ProvisionerClient.new(@settings).inspect_harness(pending))
+        end
       end
     end
     lease = reserve(launch)
@@ -32,6 +36,13 @@ class SandboxLaunch
   end
 
   private
+
+  def bound_harness(launch, now)
+    HarnessLease.authorized(@settings).where(session_id: launch.session_id, status: HarnessLease::ACTIVE)
+      .where.not(sandbox_id: nil).where("expires_at > ?", now).sole
+  rescue ActiveRecord::RecordNotFound
+    nil
+  end
 
   def workspace_for(launch, sandbox_id)
     return unless launch.session_id
@@ -66,8 +77,9 @@ class SandboxLaunch
       sandbox_id = SecureRandom.hex(16)
       workspace_id = workspace_for(launch, sandbox_id)
       if launch.resume_from
-        bound_harness_id = HarnessLease.authorized(@settings).where(session_id: launch.session_id, status: "running")
-          .where.not(sandbox_id: nil).where("expires_at > ?", now).pick(:harness_id)
+        harness = bound_harness(launch, now)
+        raise OperationConflict if harness && harness.status != "running"
+        bound_harness_id = harness&.harness_id
       end
       SandboxLease.create!(
         bound_harness_id: bound_harness_id,
