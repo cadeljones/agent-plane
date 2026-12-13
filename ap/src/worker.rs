@@ -14,7 +14,7 @@ use std::{
         fd::AsRawFd,
         unix::{
             fs::{MetadataExt, PermissionsExt},
-            net::UnixListener,
+            net::{UnixListener, UnixStream},
         },
     },
     path::Path,
@@ -241,7 +241,7 @@ impl Worker {
 
     pub fn check_streamlocal_unlink(&self, dir: &Path) -> Result<()> {
         self.probe_streamlocal_unlink(dir).context(
-            "worker reverse Unix socket check failed; use an updated worker ap and configure the worker sshd with AllowStreamLocalForwarding yes and StreamLocalBindUnlink yes",
+            "worker Unix forwarding check failed; use an updated worker ap and check both SSH forwarding directions, StreamLocalBindUnlink, AllowTcpForwarding and PermitOpen",
         )
     }
 
@@ -281,16 +281,17 @@ impl Worker {
                 );
                 thread::sleep(SSH_POLL);
             };
-            let forward = format!(
-                "{}/{name}/{PROBE_SOCKET}:{}",
-                self.home,
-                scratch.path().join("unused").display()
-            );
+            let remote = format!("{}/{name}/{PROBE_SOCKET}", self.home);
+            let source = scratch.path().join("source");
+            let sink = scratch.path().join("sink");
+            let listener = UnixListener::bind(&sink)?;
+            let local = format!("{}:{remote}", source.display());
+            let reverse = format!("{remote}:{}", sink.display());
             let mut ssh = command(dir, SSH)
                 .args(self.options())
                 .arg("-S")
                 .arg(&control)
-                .args(["-O", "forward", "-R", &forward, &self.host])
+                .args(["-O", "forward", "-L", &local, "-R", &reverse, &self.host])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()
@@ -299,6 +300,37 @@ impl Worker {
             ensure!(
                 status.success(),
                 "sshd refused to replace the stale probe socket: {status}"
+            );
+            let mut stream = UnixStream::connect(source)?;
+            stream.set_read_timeout(Some(SSH_PROBE_TIMEOUT))?;
+            let mut fds = [listener.as_raw_fd(), stream.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    2,
+                    SSH_PROBE_TIMEOUT.as_millis().try_into()?,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error()).context("waiting for worker forwarding");
+            }
+            ensure!(
+                fds[0].revents & libc::POLLIN != 0,
+                "worker Unix socket round trip failed"
+            );
+            listener.set_nonblocking(true)?;
+            let (mut peer, _) = listener.accept()?;
+            let nonce = Uuid::new_v4();
+            peer.write_all(nonce.as_bytes())?;
+            let mut reply = [0; 16];
+            stream.read_exact(&mut reply)?;
+            ensure!(
+                &reply == nonce.as_bytes(),
+                "unexpected worker forwarding response"
             );
             Ok(())
         })();
