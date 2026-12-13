@@ -28,7 +28,7 @@ class PlacementsController < ActionController::API
 
     body = request.body.read(MAX_BODY_BYTES + 1)
     return refuse("invalid_request", 400) if body.nil? || body.bytesize > MAX_BODY_BYTES
-    payload = CompactJws.parse_json(body)
+    payload = CompactJws.parse_json(body, allow_comments: action_name != "cancel")
     return refuse("invalid_request", 400) unless payload.is_a?(Hash) && payload.keys == ["launch"] && payload["launch"].is_a?(String)
     @launch = payload.fetch("launch")
   rescue JSON::ParserError

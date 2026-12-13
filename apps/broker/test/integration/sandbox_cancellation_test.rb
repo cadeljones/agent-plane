@@ -75,6 +75,39 @@ class SandboxCancellationTest < PlacementsTest
     end
   end
 
+  test "cancel rejects comments in the request envelope before forwarding" do
+    lease = start_command
+    id = lease.sandbox_id
+    body = JSON.generate(launch: cancellation(id))
+    post "/v1/sandboxes/#{id}/cancel", params: "/* comment */#{body}", headers: headers
+    assert_error 400, "invalid_request"
+    assert @provider.requests.empty?
+    assert_equal "running", lease.reload.status
+  end
+
+  test "cancel rejects comments independently in the signed header and claims" do
+    lease = start_command
+    id = lease.sandbox_id
+    token = cancellation(id)
+    header, claims = token.split(".").first(2).map { |part| Base64.urlsafe_decode64(part) }
+    [["/* comment */#{header}", claims], [header, "// comment\n#{claims}"]].each do |segments|
+      content = segments.map { |segment| Base64.urlsafe_encode64(segment, padding: false) }.join(".")
+      signature = Base64.urlsafe_encode64(@operator.sign(nil, content), padding: false)
+      cancel(id, "#{content}.#{signature}")
+      assert_error 403, "launch_not_authorized"
+      assert @provider.requests.empty?
+      assert_equal "running", lease.reload.status
+    end
+  end
+
+  test "launch still accepts comments in its envelope and signed claims" do
+    token = sign_payload("/* comment */#{JSON.generate(payload(launch))}")
+    post "/v1/sandboxes", params: "/* comment */#{JSON.generate(launch: token)}", headers: headers
+    assert_response :ok
+    assert_equal "running", SandboxLease.sole.status
+    assert_equal "/v1/sandboxes", @provider.requests.pop(true).path
+  end
+
   test "cancel refuses workspace, reserved, unconfirmed, expired and unknown placements" do
     session = SecureRandom.hex(16)
     submit(workspace_launch(session))

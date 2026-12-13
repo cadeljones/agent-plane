@@ -9,7 +9,7 @@ class SandboxCancellation
   end
 
   def call(token, lease)
-    claims = CompactJws.verify(token, @settings.operator_key, type: TYPE)
+    claims = CompactJws.verify(token, @settings.operator_key, type: TYPE, allow_comments: false)
     now = Time.now.to_i
     unless claims.is_a?(Hash) && claims.keys.sort == CLAIMS &&
         claims["aud"] == @settings.broker_id && claims["sub"] == lease.sandbox_id &&
