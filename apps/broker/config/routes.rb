@@ -1,5 +1,9 @@
 Rails.application.routes.draw do
   scope "/v1", format: false do
+    resources :previews, only: :create, constraints: {id: /[a-f0-9]{32}/} do
+      post :revoke, on: :member
+      post :pulse, on: :collection, controller: :preview_pulses
+    end
     post "inference/exchange", to: "inference#exchange"
     post "inference/chat/completions", to: "inference#chat"
     post "inference/messages", to: "inference#messages"
