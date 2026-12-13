@@ -53,6 +53,11 @@ class BrokerClient
     raise Unconfirmed unless status == 200 && body["sandbox_id"] == sandbox_id
 
     result = sandbox_result(body, placement_statuses(workspace))
+    if body.key?("recover_from")
+      id = body["recover_from"]
+      raise Unconfirmed unless workspace && %w[exited expired].include?(result["status"]) && id.is_a?(String) && OperatorJws::ID.match?(id)
+      result["recover_from"] = id
+    end
     if result["status"] == "exited"
       exit_code, stdout, stderr = body.values_at("exit_code", "stdout", "stderr")
       raise Unconfirmed unless exit_code.is_a?(Integer) && stdout.is_a?(String) && stderr.is_a?(String)

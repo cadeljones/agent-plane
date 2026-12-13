@@ -34,7 +34,10 @@ class SandboxesController < OperatorController
     return render_error("unknown_sandbox", 404) unless operation
 
     result = broker.show(operation.sandbox_id, workspace: operation.workspace?)
+    recovery = result["recover_from"]
+    raise BrokerClient::Unconfirmed if recovery && recovery != operation.resume_from
     snapshot = operation.record_result!(result)
+    snapshot["recover_from"] = recovery if recovery && snapshot["status"] == result["status"]
     raise BrokerClient::Unconfirmed if snapshot["status"] == "exited" && !snapshot.key?("exit_code")
 
     render json: snapshot
