@@ -21,6 +21,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "standalone/preview.rs"]
+mod preview;
+
 const TOKEN: &str = "test-only-runtime-provisioner-service";
 const ID: &str = "11111111111111111111111111111111";
 
@@ -1151,9 +1154,15 @@ case "$1:$2" in
     done
     exit 1;;
   machine:exec)
+    for last do
+      if test "$last" = /usr/bin/python3; then preview=1; fi
+    done
+    if test "$preview" = 1; then
+      printf '%s\n' "$$" >"$events/preview-$last-$$"
+      exec cat
+    fi
     cat >/dev/null
     if test -f "$events/fail-checkout"; then exit 1; fi
-    for last do :; done
     if test "$last" = .agents/resume; then
       if test -f "$events/fail-resume"; then exit 1; fi
       if test -f "$events/block-resume"; then
