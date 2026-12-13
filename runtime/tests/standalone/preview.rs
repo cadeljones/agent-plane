@@ -334,7 +334,7 @@ async fn preview_authentication_transport_and_lifecycle() {
             .status(),
             204
         );
-        let (first, second) = tokio::join!(
+        let (first, mut second) = tokio::join!(
             post(&send, "/v1/stream", None),
             post(&send, "/v1/stream", None)
         );
@@ -342,6 +342,20 @@ async fn preview_authentication_transport_and_lifecycle() {
         assert_eq!(response.status(), 200);
         assert_eq!(second.0.status(), 200);
         let workers = preview_workers(&server, 2).await;
+        second
+            .1
+            .send_data(Bytes::from(vec![0; 4 * 1024 * 1024]), false)
+            .unwrap();
+        second.0.body_mut().data().await.unwrap().unwrap();
+        delay(Duration::from_millis(250)).await;
+        let refresh = preview_pulse(&server, &digest, 15);
+        let ack = timeout(
+            Duration::from_secs(2),
+            post(&send, "/v1/pulse", Some(&refresh)),
+        )
+        .await
+        .expect("a flow-controlled upload starved pulse renewal");
+        assert_eq!(ack.0.status(), 204);
         let binary = Bytes::from_static(b"\x00\xffPOST / HTTP/1.1\r\n\r\n").repeat(256);
         input
             .send_data(Bytes::copy_from_slice(&binary), true)

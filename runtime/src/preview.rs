@@ -347,6 +347,8 @@ async fn connect(
     )?;
     let connection = h2::server::Builder::new()
         .max_concurrent_streams((STREAMS_PER_ROUTE + 2) as u32)
+        .initial_window_size(64 * 1024)
+        .initial_connection_window_size((STREAMS_PER_ROUTE as u32 + 1) * 128 * 1024)
         .max_header_list_size(4096)
         .max_send_buffer_size(32 * 1024)
         .max_concurrent_reset_streams(16)
