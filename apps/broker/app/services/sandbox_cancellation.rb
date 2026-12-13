@@ -13,7 +13,8 @@ class SandboxCancellation
     now = Time.now.to_i
     unless claims.is_a?(Hash) && claims.keys.sort == CLAIMS &&
         claims["aud"] == @settings.broker_id && claims["sub"] == lease.sandbox_id &&
-        claims.slice(*SCOPE) == lease.attributes.slice(*SCOPE) && lease.session_id.nil? && lease.workspace_id.nil?
+        claims.slice(*SCOPE) == lease.attributes.slice(*SCOPE) &&
+        lease.session_id.nil? && lease.workspace_id.nil? && !lease.snapshot_build?
       raise LaunchAuthorization::Invalid
     end
     issued, expiry = claims.values_at("iat", "exp")

@@ -29,14 +29,74 @@ class SandboxesTest < PlacementsTest
     assert_equal({
       "aud" => "lab-runtime", "jti" => payload(token).fetch("jti"), "sub" => result.fetch("sandbox_id"),
       "iat" => lease_claims.fetch("iat"), "exp" => lease_claims.fetch("iat") + 300,
-      "repository" => "git/git", "command" => "printf 'hello\\n'", "cpus" => 1, "memory_mib" => 512
+      "repository" => "git/git", "command" => "printf 'hello\\n'", "cpus" => 1, "memory_mib" => 512,
+      "snapshot" => {"project" => "example", "compartment" => "lab", "build" => false}
     }, lease_claims)
+    refute_predicate SandboxLease.sole, :snapshot_build?
 
     SandboxLease.connection_pool.disconnect!
     submit(token)
     assert_response :ok
     assert_equal result, response.parsed_body
     assert @provider.requests.empty?
+  end
+
+  test "snapshot builds reserve the same capacity and retry with identical scoped signed claims" do
+    freeze_time do
+      now = Time.now.to_i
+      claims = snapshot_claims.merge("cpus" => 2, "exp" => now + 5)
+      token = CompactJws.sign(claims, @operator)
+      @provider.replies << ->(_) { ["503 Unavailable", ""] }
+      submit(token)
+      assert_error 502, "provisioner_unconfirmed"
+      request = @provider.requests.pop(true)
+      assert_equal ["POST", "/v1/sandboxes", ["lease"]], [request.method, request.path, request.body.keys]
+      allocation = SandboxLease.sole
+      assert_predicate allocation, :snapshot_build?
+      assert_nil allocation.session_id
+      assert_nil allocation.workspace_id
+      assert_equal({"aud" => "lab-runtime", "jti" => claims.fetch("jti"), "sub" => allocation.sandbox_id,
+        "iat" => now, "exp" => now + 300, "repository" => "git/git", "cpus" => 2, "memory_mib" => 512,
+        "snapshot" => {"project" => "example", "compartment" => "lab", "build" => true}},
+        CompactJws.verify(request.body.fetch("lease"), @runtime_key))
+
+      submit(launch)
+      assert_error 409, "capacity_exhausted"
+      submit(workspace_launch(SecureRandom.hex(16)))
+      assert_error 409, "capacity_exhausted"
+      assert @provider.requests.empty?
+      SandboxLease.connection_pool.disconnect!
+      travel 5.seconds
+      submit(token)
+      assert_response :ok
+      assert_equal request.body, @provider.requests.pop(true).body
+      submit(launch({"jti" => claims.fetch("jti")}))
+      assert_error 409, "operation_conflict"
+      assert_equal 1, SandboxLease.count
+      assert @provider.requests.empty?
+    end
+  end
+
+  test "authorizes snapshot builds independently within the configured scope and limits" do
+    freeze_time do
+      now = Time.now.to_i
+      claims = snapshot_claims
+      submit(CompactJws.sign(claims, @operator), authorization: @env.fetch("BROKER_PROVISIONER_TOKEN"))
+      assert_error 401, "unauthorized"
+      invalid = [true, nil, "BUILD", {"project" => "other", "build" => true}].map { |value| claims.merge("snapshot" => value) }
+      invalid += %w[aud project compartment policy_revision repository].map { |key| claims.merge(key => "other") }
+      invalid += [claims.merge("command" => nil), claims.merge("workspace" => nil), claims.merge("cpus" => 3),
+        claims.merge("memory_mib" => 1025), claims.merge("lease_seconds" => 3601),
+        claims.merge("iat" => now + 1), claims.merge("exp" => now), claims.merge("exp" => now + 301)]
+      tokens = invalid.map { |payload| CompactJws.sign(payload, @operator) } + [CompactJws.sign(claims, @broker),
+        CompactJws.sign(claims, @operator, type: "ap-snapshot+jwt")]
+      tokens.each do |token|
+        submit(token)
+        assert_error 403, "launch_not_authorized"
+      end
+      assert_empty SandboxLease.all
+      assert @provider.requests.empty?
+    end
   end
 
   test "rejects caller impersonation, forged or modified launches, and unsigned overrides" do
@@ -292,6 +352,7 @@ class SandboxesTest < PlacementsTest
     id = response.parsed_body.fetch("sandbox_id")
     assert_equal "starting", response.parsed_body.fetch("status")
     lease = CompactJws.verify(@provider.requests.pop(true).body.fetch("lease"), @runtime_key)
+    assert_equal %w[aud cpus exp iat jti memory_mib repository sub workspace], lease.keys.sort
     secret = BrokerSettings.current.workspace_token(session, id)
     assert_equal({"session_id" => session, "id" => id, "resume_from" => nil, "project" => "example",
       "compartment" => "lab", "token_sha256" => Digest::SHA256.hexdigest(secret)}, lease.fetch("workspace"))

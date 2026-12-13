@@ -1,8 +1,10 @@
 require "digest"
 
 class LaunchAuthorization
-  CLAIMS = %w[aud jti project compartment policy_revision iat exp repository command cpus memory_mib lease_seconds].sort.freeze
-  WORKSPACE_CLAIMS = (CLAIMS - ["command"] + ["workspace"]).sort.freeze
+  COMMON_CLAIMS = %w[aud jti project compartment policy_revision iat exp repository cpus memory_mib lease_seconds].freeze
+  COMMAND_CLAIMS = (COMMON_CLAIMS + %w[command]).sort.freeze
+  SNAPSHOT_CLAIMS = (COMMON_CLAIMS + %w[snapshot]).sort.freeze
+  WORKSPACE_CLAIMS = (COMMON_CLAIMS + %w[workspace]).sort.freeze
   OPERATION_ID = /\A[0-9a-f]{32}\z/
   MAX_LIFETIME = 300
   MAX_COMMAND_BYTES = 4096
@@ -13,7 +15,7 @@ class LaunchAuthorization
 
   def initialize(token, settings)
     @claims = CompactJws.verify(token, settings.operator_key)
-    unless @claims.is_a?(Hash) && [CLAIMS, WORKSPACE_CLAIMS].include?(@claims.keys.sort) &&
+    unless @claims.is_a?(Hash) && [COMMAND_CLAIMS, SNAPSHOT_CLAIMS, WORKSPACE_CLAIMS].include?(@claims.keys.sort) &&
         @claims["jti"].is_a?(String) && OPERATION_ID.match?(@claims["jti"]) && @claims["aud"] == settings.broker_id
       raise Invalid
     end
@@ -28,6 +30,7 @@ class LaunchAuthorization
   def cpus = @claims.fetch("cpus")
   def memory_mib = @claims.fetch("memory_mib")
   def lease_seconds = @claims.fetch("lease_seconds")
+  def snapshot_build? = @claims["snapshot"] == "build"
 
   def authorize!(settings, now)
     issued_at, expires_at = @claims.values_at("iat", "exp")
@@ -46,6 +49,8 @@ class LaunchAuthorization
           (resume_from.nil? || (resume_from.is_a?(String) && OPERATION_ID.match?(resume_from)))
         raise Invalid
       end
+    elsif @claims.key?("snapshot")
+      raise Invalid unless snapshot_build?
     else
       command = @claims.fetch("command")
       unless command.is_a?(String) && command.bytesize <= MAX_COMMAND_BYTES && command.valid_encoding? && command.present? && !command.include?("\0")
@@ -68,6 +73,8 @@ class LaunchAuthorization
       claims["workspace"] = @claims.fetch("workspace").merge("id" => workspace_id,
         "project" => settings.project, "compartment" => settings.compartment,
         "token_sha256" => Digest::SHA256.hexdigest(token))
+    else
+      claims["snapshot"] = {"project" => settings.project, "compartment" => settings.compartment, "build" => snapshot_build?}
     end
     claims
   end

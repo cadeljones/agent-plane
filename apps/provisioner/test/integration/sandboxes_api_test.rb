@@ -41,6 +41,43 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     assert_equal 1, SandboxOperation.count
   end
 
+  test "forwards a scoped snapshot build unchanged and fences changed replays" do
+    scope = {"project" => "owner/repo", "compartment" => "lab"}
+    build = claims.except("command").merge("snapshot" => scope.merge("build" => true))
+    token = sign(build)
+    post "/v1/sandboxes", params: JSON.generate(lease: token), headers: broker_headers(RUNTIME_TOKEN)
+    assert_response :unauthorized
+    submit(sign(build, key: OpenSSL::PKey.generate_key("ED25519")))
+    assert_response :forbidden
+    submit(sign(build.merge("command" => nil)))
+    assert_response :forbidden
+    assert_empty SandboxOperation.all
+    assert_equal :wait_readable, @server.accept_nonblock(exception: false)
+
+    running = {sandbox_id: SANDBOX_ID, status: "running"}
+    exited = running.merge(status: "exited", exit_code: 0, stdout: "setup output", stderr: "")
+    serve([200, running], [200, exited])
+    submit(token)
+    assert_response :ok
+    assert_equal running.stringify_keys, response.parsed_body
+    assert_equal ["POST /v1/sandboxes HTTP/1.1", "Bearer #{RUNTIME_TOKEN}", JSON.generate(lease: token)], received_request
+
+    ActiveRecord::Base.connection_handler.clear_all_connections!
+    submit(token)
+    assert_response :ok
+    assert_equal running.stringify_keys, response.parsed_body
+    submit(sign(build.merge("snapshot" => scope.merge("project" => "other", "build" => true))))
+    assert_response :conflict
+    submit(sign(build.merge("command" => "true", "snapshot" => scope.merge("build" => false))))
+    assert_response :conflict
+    get "/v1/sandboxes/#{SANDBOX_ID}", headers: broker_headers
+    assert_response :ok
+    assert_equal exited.stringify_keys, response.parsed_body
+    assert_equal ["GET /v1/sandboxes/#{SANDBOX_ID} HTTP/1.1", "Bearer #{RUNTIME_TOKEN}", ""], received_request
+    assert_equal 1, SandboxOperation.count
+    assert_equal :wait_readable, @server.accept_nonblock(exception: false)
+  end
+
   test "checks workspace placement and binds each lifecycle grant to its action, runtime and placement" do
     binding = {"id" => SANDBOX_ID, "session_id" => "a" * 32, "project" => "owner/repo",
       "compartment" => "personal", "token_sha256" => "e" * 64, "resume_from" => nil}
