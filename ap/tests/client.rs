@@ -213,8 +213,12 @@ fn respond(mut stream: impl Write, status: &str, headers: &str, body: Value) {
 }
 
 fn failure(output: Output, message: &str) {
+    failure_with_stdout(output, message, b"");
+}
+
+fn failure_with_stdout(output: Output, message: &str, stdout: &[u8]) {
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, stdout);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains(message), "{stderr}");
     assert!(!stderr.contains(DEVICE_TOKEN));
@@ -2379,6 +2383,251 @@ fn resume_structured_output_rejects_lost_history_and_malformed_or_incomplete_rec
         let (request, _) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
         respond(request, "200 OK", "", frame);
         failure(lab.finish_without_another_request(child), error);
+    }
+}
+
+fn resume_rpc_tail(lab: &Lab) -> Child {
+    let child = lab
+        .ap(&["resume", SESSION, "--interface", "rpc", "--tail"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    session_status(lab, SESSION, "200 OK", standalone_pi("running"));
+    child
+}
+
+fn rpc_tail_exchange(lab: &Lab, offset: Option<u64>, input: &[u8]) -> TcpStream {
+    let (request, body) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
+    assert!(body.len() < 64 * 1024);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, offset, input, false)
+    );
+    request
+}
+
+#[test]
+fn resume_rpc_tail_requires_explicit_rpc() {
+    let lab = Lab::new();
+    for args in [
+        vec!["resume", SESSION, "--tail"],
+        vec!["resume", SESSION, "--interface", "stream-json", "--tail"],
+        vec!["resume", SESSION, "--interface", "tui", "--tail"],
+        vec!["resume", SESSION, "--abandon", "--tail"],
+    ] {
+        let child = lab
+            .ap(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        failure(lab.finish_without_another_request(child), "Usage: ap");
+    }
+}
+
+#[test]
+fn resume_rpc_tail_finds_record_boundary_before_correlated_input() {
+    let lab = Lab::new();
+    let mut child = resume_rpc_tail(&lab);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let query = b"{\"id\":\"fresh-17\",\"type\":\"get_state\"}\n";
+    stdin.write_all(query).unwrap();
+
+    let start = 1024 * 1024 + 17;
+    let truncated = b"\xffrolled";
+    let poll = rpc_tail_exchange(&lab, None, b"");
+    respond(poll, "200 OK", "", pane_frame(start, truncated, false));
+    let offset = start + truncated.len() as u64;
+    let poll = rpc_tail_exchange(&lab, Some(offset), b"");
+    let previous = b"{\"type\":\"response\",\"id\":\"previous\"}\n";
+    let retained = [b"{}\n".as_slice(), previous].concat();
+    respond(poll, "200 OK", "", pane_frame(offset, &retained, false));
+    let offset = offset + retained.len() as u64;
+
+    let path = format!("POST /v1/sessions/{SESSION}/pane");
+    let (first, body) = lab.request(&path);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let (poll, input) = if body == pane_input(HARNESS, Some(offset), b"", false) {
+        (first, rpc_tail_exchange(&lab, Some(offset), query))
+    } else {
+        assert_eq!(body, pane_input(HARNESS, Some(offset), query, false));
+        (rpc_tail_exchange(&lab, Some(offset), b""), first)
+    };
+    respond(input, "200 OK", "", pane_frame(offset, b"", false));
+    let reply = b"{\"type\":\"response\",\"id\":\"fresh-17\"}\n";
+    respond(poll, "200 OK", "", pane_frame(offset, reply, false));
+    let offset = offset + reply.len() as u64;
+    let poll = rpc_tail_exchange(&lab, Some(offset), b"");
+    let mut line = Vec::new();
+    stdout.read_until(b'\n', &mut line).unwrap();
+    assert_eq!(line, previous);
+    line.clear();
+    stdout.read_until(b'\n', &mut line).unwrap();
+    assert_eq!(line, reply);
+
+    let prompt = b"{\"id\":\"prompt-17\",\"type\":\"prompt\",\"message\":\"hi\"}\n";
+    stdin.write_all(prompt).unwrap();
+    let input = rpc_tail_exchange(&lab, Some(offset), prompt);
+    respond(input, "200 OK", "", pane_frame(offset, b"", false));
+    let reply = b"{\"type\":\"response\",\"id\":\"prompt-17\"}\n";
+    respond(poll, "200 OK", "", pane_frame(offset, reply, true));
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success(), "{:?}", output);
+    line.clear();
+    stdout.read_to_end(&mut line).unwrap();
+    assert_eq!(line, reply);
+}
+
+#[test]
+fn resume_rpc_tail_sends_fragmented_and_batched_records_whole_then_detaches_without_eof() {
+    let lab = Lab::new();
+    let mut child = resume_rpc_tail(&lab);
+    let mut stdin = child.stdin.take().unwrap();
+    let poll = rpc_tail_exchange(&lab, None, b"");
+    respond(poll, "200 OK", "", pane_frame(0, b"{}\n", false));
+    let poll = rpc_tail_exchange(&lab, Some(3), b"");
+
+    let record = format!("{{\"payload\":\"{}\"}}\n", "a".repeat(32768 - 15));
+    assert_eq!(record.len(), 32768);
+    let split = record.len() - 2;
+    stdin.write_all(&record.as_bytes()[..split]).unwrap();
+    stdin
+        .write_all(&[&record.as_bytes()[split..], b"{\"id\":2}\n"].concat())
+        .unwrap();
+    drop(stdin);
+    let first = rpc_tail_exchange(&lab, Some(3), record.as_bytes());
+    respond(first, "200 OK", "", pane_frame(3, b"", false));
+    let second = rpc_tail_exchange(&lab, Some(3), b"{\"id\":2}\n");
+    respond(second, "200 OK", "", pane_frame(3, b"", false));
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(output.stdout, b"{}\n");
+    drop(poll);
+}
+
+#[test]
+fn resume_rpc_tail_refuses_trailing_invalid_input_without_forwarding_it_or_eof() {
+    let lab = Lab::new();
+    let oversized = format!("\"{}\"\n", "a".repeat(32766));
+    for (trailing, error) in [
+        (oversized.as_bytes(), "input record exceeds 32768 bytes"),
+        (
+            b"not JSON\n".as_slice(),
+            "invalid JSON record in RPC pane input",
+        ),
+        (
+            b"{}".as_slice(),
+            "input ended with an incomplete JSON record",
+        ),
+    ] {
+        let mut child = resume_rpc_tail(&lab);
+        let mut stdin = child.stdin.take().unwrap();
+        let poll = rpc_tail_exchange(&lab, None, b"");
+        respond(poll, "200 OK", "", pane_frame(0, b"", false));
+        let poll = rpc_tail_exchange(&lab, Some(0), b"");
+
+        stdin.write_all(b"{}\n").unwrap();
+        let valid = rpc_tail_exchange(&lab, Some(0), b"{}\n");
+        respond(valid, "200 OK", "", pane_frame(0, b"", false));
+        stdin.write_all(trailing).unwrap();
+        drop(stdin);
+        failure(lab.finish_without_another_request(child), error);
+        drop(poll);
+    }
+}
+
+#[test]
+fn resume_rpc_tail_does_not_retry_input_or_send_eof_after_an_ambiguous_failure() {
+    let lab = Lab::new();
+    let mut child = resume_rpc_tail(&lab);
+    let poll = rpc_tail_exchange(&lab, None, b"");
+    respond(poll, "200 OK", "", pane_frame(200, b"suffix\n", false));
+    let poll = rpc_tail_exchange(&lab, Some(207), b"");
+    let input = b"{\"id\":1,\"type\":\"get_state\"}\n";
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    drop(stdin);
+    let request = rpc_tail_exchange(&lab, Some(207), input);
+    respond(
+        request,
+        "502 Bad Gateway",
+        "",
+        json!({"error":"pane_unavailable"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "pane input could not be confirmed and was not retried",
+    );
+    drop(poll);
+}
+
+#[test]
+fn resume_rpc_tail_requires_continuous_valid_output_after_the_prefix() {
+    let lab = Lab::new();
+    for (status, frame, stdout, error) in [
+        (
+            "409 Conflict",
+            json!({"error":"operation_conflict"}),
+            b"".as_slice(),
+            "structured pane output continuity could not be confirmed",
+        ),
+        (
+            "200 OK",
+            pane_frame(208, b"{}\n", true),
+            b"".as_slice(),
+            "could not be read as valid JSON",
+        ),
+        (
+            "200 OK",
+            pane_frame(207, b"{}\n{bad}\n", true),
+            b"{}\n".as_slice(),
+            "invalid JSON record",
+        ),
+        (
+            "200 OK",
+            pane_frame(207, b"{}\n{\"unfinished\":", true),
+            b"{}\n".as_slice(),
+            "closed with an incomplete JSON record",
+        ),
+    ] {
+        let child = resume_rpc_tail(&lab);
+        let poll = rpc_tail_exchange(&lab, None, b"");
+        respond(poll, "200 OK", "", pane_frame(200, b"suffix\n", false));
+        let poll = rpc_tail_exchange(&lab, Some(207), b"");
+        respond(poll, status, "", frame);
+        failure_with_stdout(lab.finish_without_another_request(child), error, stdout);
+    }
+}
+
+#[test]
+fn resume_rpc_tail_bounds_and_requires_the_initial_record_boundary() {
+    let lab = Lab::new();
+    for closed in [false, true] {
+        let child = resume_rpc_tail(&lab);
+        let mut poll = rpc_tail_exchange(&lab, None, b"");
+        let mut cursor = 1024 * 1024;
+        if !closed {
+            let chunk = [b'x'; 32768];
+            for _ in 0..32 {
+                respond(poll, "200 OK", "", pane_frame(cursor, &chunk, false));
+                cursor += chunk.len() as u64;
+                poll = rpc_tail_exchange(&lab, Some(cursor), b"");
+            }
+        }
+        respond(poll, "200 OK", "", pane_frame(cursor, b"x", closed));
+        let output = lab.finish_without_another_request(child);
+        assert!(output.stdout.is_empty());
+        failure(
+            output,
+            if closed {
+                "closed before the initial record boundary"
+            } else {
+                "output prefix exceeds 1048576 bytes"
+            },
+        );
     }
 }
 

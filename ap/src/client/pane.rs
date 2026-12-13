@@ -17,6 +17,7 @@ use std::{
 };
 
 const INPUT_BYTES: usize = 8192;
+const RPC_INPUT_RECORD_BYTES: usize = 32768;
 const FRAME_BYTES: u64 = 64 * 1024;
 const OUTPUT_BYTES: usize = 32768;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -175,27 +176,46 @@ impl Pane {
             closed: wire.closed,
         })
     }
+
+    fn send_input(&self, offset: Option<u64>, input: &[u8], eof: bool) -> Result<Frame> {
+        self.exchange(offset, input, eof)
+            .map_err(|error| error.for_operation("pane input"))
+            .context(
+                "pane input could not be confirmed and was not retried; reconnect with ap resume",
+            )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Tui,
+    Structured,
+    RpcTail,
 }
 
 struct Output {
     offset: Option<u64>,
     record: Option<Vec<u8>>,
+    discarded_prefix: Option<usize>,
 }
 
 impl Output {
-    fn new(tui: bool) -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
             offset: None,
-            record: (!tui).then(Vec::new),
+            record: (mode != Mode::Tui).then(Vec::new),
+            discarded_prefix: (mode == Mode::RpcTail).then_some(0),
         }
     }
 
     fn render(&mut self, out: &mut impl Write, frame: Frame) -> Result<bool> {
-        let seen = self.offset.unwrap_or(if self.record.is_some() {
-            0
-        } else {
-            frame.start
-        });
+        let seen = self.offset.unwrap_or(
+            if self.record.is_none() || self.discarded_prefix.is_some() {
+                frame.start
+            } else {
+                0
+            },
+        );
         if frame.end < seen {
             return Ok(false);
         }
@@ -204,7 +224,28 @@ impl Output {
             "pane output history was lost (expected offset {seen}, first available {})",
             frame.start
         );
-        let data = &frame.data[(seen - frame.start) as usize..];
+        let mut data = &frame.data[(seen - frame.start) as usize..];
+        if self.offset.is_none() && frame.start == 0 {
+            self.discarded_prefix = None;
+        }
+        if let Some(discarded) = &mut self.discarded_prefix {
+            let newline = data.iter().position(|&byte| byte == b'\n');
+            let skip = newline.map_or(data.len(), |index| index + 1);
+            *discarded += skip;
+            ensure!(
+                *discarded <= MAX_RECORD_BYTES,
+                "structured pane output prefix exceeds {MAX_RECORD_BYTES} bytes without a record boundary"
+            );
+            data = &data[skip..];
+            if newline.is_some() {
+                self.discarded_prefix = None;
+            } else {
+                ensure!(
+                    !frame.closed,
+                    "structured pane output closed before the initial record boundary"
+                );
+            }
+        }
         if let Some(record) = &mut self.record {
             for part in data.split_inclusive(|&byte| byte == b'\n') {
                 ensure!(
@@ -238,9 +279,11 @@ pub(super) fn attach(
     dispatcher: Dispatcher,
     path: String,
     harness: String,
-    tui: bool,
+    mode: Mode,
     allow_empty_eof: bool,
 ) -> Result<()> {
+    let tui = mode == Mode::Tui;
+    let rpc_tail = mode == Mode::RpcTail;
     let _terminal = if tui {
         Some(RawTerminal::open()?)
     } else {
@@ -263,9 +306,10 @@ pub(super) fn attach(
                 }
             }
         })?;
-    let mut output = Output::new(tui);
+    let mut output = Output::new(mode);
     let mut retries = 0;
     let mut buffer = [0; INPUT_BYTES];
+    let mut rpc_record = Vec::new();
     let mut stdin_open = true;
     let mut sent_input = false;
     let mut stdout = io::stdout().lock();
@@ -295,9 +339,39 @@ pub(super) fn attach(
             Err(mpsc::TryRecvError::Disconnected) => bail!("pane poll stopped unexpectedly"),
         }
 
-        let Some(count) = read_input(&mut buffer, stdin_open).context("reading pane input")? else {
+        let read_stdin = stdin_open
+            && (!rpc_tail || (output.offset.is_some() && output.discarded_prefix.is_none()));
+        let Some(count) = read_input(&mut buffer, read_stdin).context("reading pane input")? else {
             continue;
         };
+        if rpc_tail {
+            if count == 0 {
+                ensure!(
+                    rpc_record.is_empty(),
+                    "RPC pane input ended with an incomplete JSON record"
+                );
+                return Ok(());
+            }
+            for part in buffer[..count].split_inclusive(|&byte| byte == b'\n') {
+                ensure!(
+                    rpc_record.len() + part.len() <= RPC_INPUT_RECORD_BYTES,
+                    "RPC pane input record exceeds {RPC_INPUT_RECORD_BYTES} bytes"
+                );
+                rpc_record.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    ensure!(
+                        serde_json::from_slice::<Value>(&rpc_record).is_ok(),
+                        "invalid JSON record in RPC pane input"
+                    );
+                    let frame = pane.send_input(output.offset, &rpc_record, false)?;
+                    if output.render(&mut stdout, frame)? {
+                        return Ok(());
+                    }
+                    rpc_record.clear();
+                }
+            }
+            continue;
+        }
         let detach = tui
             .then(|| buffer[..count].iter().position(|&byte| byte == DETACH))
             .flatten();
@@ -313,8 +387,7 @@ pub(super) fn attach(
             } else {
                 output.offset.or(Some(0))
             };
-            let frame = pane.exchange(offset, input, eof).map_err(|error| error.for_operation("pane input"))
-                .context("pane input could not be confirmed and was not retried; reconnect with ap resume")?;
+            let frame = pane.send_input(offset, input, eof)?;
             if output.render(&mut stdout, frame)? {
                 return Ok(());
             }
@@ -342,7 +415,7 @@ mod tests {
     #[test]
     fn render_does_not_repeat_bytes_from_an_overlapping_poll() {
         let mut output = Vec::new();
-        let mut pane = Output::new(true);
+        let mut pane = Output::new(Mode::Tui);
         assert!(!pane.render(&mut output, frame(10, b"abc", false)).unwrap());
         assert!(!pane.render(&mut output, frame(10, b"ab", false)).unwrap());
         assert!(pane.render(&mut output, frame(11, b"bcde", true)).unwrap());
@@ -353,7 +426,7 @@ mod tests {
 
     #[test]
     fn render_structured_output_holds_partial_records_and_deduplicates_overlaps() {
-        let mut pane = Output::new(false);
+        let mut pane = Output::new(Mode::Structured);
         let mut output = Vec::new();
         assert!(
             !pane
@@ -370,7 +443,7 @@ mod tests {
 
     #[test]
     fn render_structured_output_caps_unfinished_records_across_frames() {
-        let mut pane = Output::new(false);
+        let mut pane = Output::new(Mode::Structured);
         let mut output = Vec::new();
         let chunk = [b'x'; OUTPUT_BYTES];
         for offset in (0..MAX_RECORD_BYTES).step_by(OUTPUT_BYTES) {
