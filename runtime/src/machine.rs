@@ -61,14 +61,11 @@ pub async fn expiry(deadline: SystemTime) {
     }
 }
 
-pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
-    let command = lease.command.as_deref().context("missing command")?;
+pub fn command(job: &Path, smolvm: &Path) -> Command {
     let home = engine::State::path(job);
-    let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
-    let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
-    ensure!(seconds > 0, "lease too short to start");
     let entry = job.join(engine::ENTRY);
-    let mut child = Command::new(&entry)
+    let mut command = Command::new(&entry);
+    command
         .current_dir(&home)
         .env_clear()
         .env("HOME", &home)
@@ -78,6 +75,20 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
         .env("SMOLVM_BOOT_BINARY", &entry)
         .env("SMOLVM_IMAGE_SEEDS", "0")
         .env("AP_RUNTIME_SMOLVM", smolvm)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    command
+}
+
+pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
+    let command = lease.command.as_deref().context("missing command")?;
+    let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
+    let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
+    ensure!(seconds > 0, "lease too short to start");
+    let mut child = self::command(job, smolvm)
         .args([
             "machine",
             "run",
@@ -105,11 +116,6 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
             &format!("https://github.com/{}.git", lease.repository),
             &command.len().to_string(),
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
         .spawn()?;
 
     let mut input = child.stdin.take().context("missing stdin")?;

@@ -110,7 +110,7 @@ fn github_name(name: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
 
-fn signed<T: DeserializeOwned>(token: &str, key: &VerifyingKey, typ: &str) -> Result<T> {
+pub fn signed<T: DeserializeOwned>(token: &str, key: &VerifyingKey, typ: &str) -> Result<T> {
     let (message, signature) = token
         .rsplit_once('.')
         .ok_or_else(|| anyhow::anyhow!("missing signature"))?;

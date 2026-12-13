@@ -385,6 +385,52 @@ fn workspace_dir(job: &Path) -> Result<PathBuf> {
     Ok(runtime_dir(job)?.join("spaces").join(id))
 }
 
+pub struct Binding {
+    directory: PathBuf,
+    original: Placement,
+}
+
+impl Binding {
+    pub fn current(&self) -> Result<(PathBuf, Option<String>)> {
+        let placement = Placement::read(&self.directory)?;
+        let job = Path::new("jobs").join(&placement.id);
+        ensure!(
+            placement.owner == self.original.owner
+                && workspace_dir(&job)? == self.directory
+                && job.join("ready").is_file()
+                && !job.join("suspend").try_exists()?
+                && available(&job, &Claim::read(&job)?, &engine::boot_id()?)?,
+            "unavailable workspace"
+        );
+        self.original.disk.open(&self.directory.join("vm"))?;
+        let successor = (placement.id != self.original.id).then_some(placement.id);
+        Ok((tool_socket(&job)?, successor))
+    }
+}
+
+pub fn bind(id: &str, session: &str, project: &str, compartment: &str) -> Result<Binding> {
+    ensure!(valid_id(id), "invalid workspace placement");
+    let job = Path::new("jobs").join(id);
+    let directory = workspace_dir(&job)?;
+    let placement = Placement::read(&directory)?;
+    ensure!(
+        placement.id == id
+            && placement.owner.session_id == session
+            && placement.owner.project == project
+            && placement.owner.compartment == compartment,
+        "unavailable workspace"
+    );
+    let binding = Binding {
+        directory,
+        original: placement,
+    };
+    ensure!(
+        binding.current()?.1.is_none(),
+        "workspace changed during binding"
+    );
+    Ok(binding)
+}
+
 fn tool_socket(job: &Path) -> Result<PathBuf> {
     Ok(Path::new("tools").join(job.file_name().context("missing placement ID")?))
 }

@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import socketserver
 import subprocess
 import tempfile
@@ -154,6 +155,11 @@ if __name__ == "__main__":
                 "-v",
                 root + "/data:/data:rw",
             ]
+            control = socket.socket(socket.AF_UNIX)
+            control.bind(root + "/control.sock")
+            control.listen()
+            control.settimeout(60)
+            args.extend(["--mount-socket", root + "/control.sock:/run/agent-plane/control.sock"])
             servers = []
             for dep in ("model", "sandbox"):
                 endpoint = root + "/" + dep + ".sock"
@@ -171,6 +177,8 @@ if __name__ == "__main__":
                 env={"HOME": root, "PATH": "/usr/bin:/bin"},
                 text=True,
             )
+            ready, _ = control.accept()
+            assert ready.recv(1) == b"\x01"
             if harness == "pi":
                 child.stdin.write(json.dumps({"type": "prompt", "message": "read README"}) + "\n")
                 child.stdin.flush()
@@ -184,6 +192,8 @@ if __name__ == "__main__":
             else:
                 reply = child.communicate("read README", timeout=90)[0]
             code = child.wait(timeout=20)
+            ready.close()
+            control.close()
             print(harness, code, calls, len(tools), flush=True)
             assert code == 0 and "GUEST_ACCEPTED" in reply and len(tools) == 1 and len(calls) == 2, (
                 "unexpected hosted tool round trip"

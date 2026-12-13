@@ -178,6 +178,8 @@ pub fn valid_boot_id(id: &str) -> bool {
 struct ProcessIdentity {
     pid: i32,
     start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unique_id: Option<u64>,
 }
 
 impl ProcessIdentity {
@@ -214,12 +216,24 @@ impl ProcessIdentity {
             }
             info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
         };
-        Ok(Some(Self { pid, start }))
+        Ok(Some(Self {
+            pid,
+            start,
+            unique_id: None,
+        }))
     }
 
     fn publish(job: &Path, role: &str) -> Result<()> {
         let current = Self::get(std::process::id().try_into()?)?
             .context("missing engine process identity")?;
+        let current = if job.join("harness").try_exists()? {
+            Self {
+                unique_id: harness_process_id(current.pid)?,
+                ..current
+            }
+        } else {
+            current
+        };
         let mut file = NamedTempFile::new_in(job)?;
         serde_json::to_writer(&mut file, &current)?;
         durable(file.as_file())?;
@@ -228,13 +242,154 @@ impl ProcessIdentity {
         Ok(())
     }
 
+    fn recorded(job: &Path, role: &str) -> Result<Option<Self>> {
+        match fs::read(job.join(role)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn live(job: &Path, role: &str) -> Result<Option<Self>> {
-        let identity: Self = match fs::read(job.join(role)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(identity) = Self::recorded(job, role)? else {
+            return Ok(None);
         };
-        Ok(Self::get(identity.pid)?.filter(|actual| *actual == identity))
+        if Self::get(identity.pid)?.is_none_or(|actual| actual.start != identity.start) {
+            return Ok(None);
+        }
+        if let Some(id) = identity.unique_id
+            && harness_process_id(identity.pid)? != Some(id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(identity))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kill_harness(&self) -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let Some(id) = self.unique_id else {
+            return Ok(());
+        };
+        if let Some(fd) = pidfd(self.pid)?
+            && fd.metadata()?.ino() == id
+            && Self::get(self.pid)?.is_some_and(|actual| actual.start == self.start)
+            && unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            } < 0
+        {
+            return ignore_missing_process(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kill_harness(&self) -> Result<()> {
+        unsafe extern "C" {
+            fn proc_signal_with_audittoken(token: *mut [u32; 8], signal: i32) -> i32;
+        }
+        let Some(actual) =
+            MacProcess::get(self.pid)?.filter(|actual| self.unique_id == Some(actual.unique_id))
+        else {
+            return Ok(());
+        };
+        let mut token = [0; 8];
+        token[5] = self.pid.try_into()?;
+        token[7] = actual.pid_version;
+        let error = unsafe { proc_signal_with_audittoken(&mut token, libc::SIGKILL) };
+        if error != 0 {
+            return ignore_missing_process(io::Error::from_raw_os_error(error));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd(pid: i32) -> Result<Option<File>> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH | libc::ENOSYS) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd.try_into()?) }))
+}
+
+#[cfg(target_os = "linux")]
+fn harness_process_id(pid: i32) -> Result<Option<u64>> {
+    use std::os::fd::AsRawFd;
+    const PID_FS_MAGIC: i128 = 0x50494446;
+    let Some(fd) = pidfd(pid)? else {
+        return Ok(None);
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if i128::from(stat.f_type) != PID_FS_MAGIC {
+        return Ok(None);
+    }
+    Ok(Some(fd.metadata()?.ino()))
+}
+
+#[cfg(target_os = "macos")]
+fn harness_process_id(pid: i32) -> Result<Option<u64>> {
+    Ok(MacProcess::get(pid)?.map(|process| process.unique_id))
+}
+
+fn ignore_missing_process(error: io::Error) -> Result<()> {
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error.into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacProcess {
+    executable_uuid: [u8; 16],
+    unique_id: u64,
+    parent_unique_id: u64,
+    pid_version: u32,
+    original_parent_pid_version: u32,
+    reserved: [u64; 2],
+}
+
+#[cfg(target_os = "macos")]
+impl MacProcess {
+    fn get(pid: i32) -> Result<Option<Self>> {
+        ensure!(pid > 0, "invalid engine PID");
+        const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17;
+        let mut info: Self = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info).try_into()?;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+            )
+        };
+        if got != size {
+            let error = io::Error::last_os_error();
+            if got == 0 && error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            return Err(error).context("reading engine process ID");
+        }
+        Ok(Some(info))
     }
 }
 
@@ -249,6 +404,24 @@ pub fn try_gate(job: &Path) -> Result<Option<File>> {
 
 pub fn vm_live(job: &Path) -> Result<bool> {
     Ok(ProcessIdentity::live(job, VMM)?.is_some())
+}
+
+fn stop_harness_process(job: &Path, role: &str) -> Result<bool> {
+    let Some(process) = ProcessIdentity::live(job, role)? else {
+        return Ok(true);
+    };
+    process
+        .kill_harness()
+        .with_context(|| format!("terminating harness {role}"))?;
+    Ok(false)
+}
+
+pub fn stop_harness_vmm(job: &Path) -> Result<bool> {
+    stop_harness_process(job, VMM)
+}
+
+pub fn stop_harness_cli(job: &Path) -> Result<bool> {
+    stop_harness_process(job, CLI)
 }
 
 pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
@@ -455,6 +628,12 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
         gate.try_lock()?;
     }
     ensure!(!ending(job)?, "sandbox already terminated");
+    ensure!(
+        !job.join("harness").try_exists()?
+            || !job.join("suspend").try_exists()?
+            || job.join("ready").try_exists()?,
+        "harness boot canceled"
+    );
     claim.engine.open(&State::path(job))?;
     ensure!(
         boot || is_workspace == workspace_cli,
@@ -599,5 +778,24 @@ fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime) -> Result<bool> {
             }
         }
         sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_signal_rejects_stale_process_identity() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id().try_into().unwrap();
+        let mut stale = ProcessIdentity::get(pid).unwrap().unwrap();
+        stale.kill_harness().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        stale.unique_id = harness_process_id(pid).unwrap().map(|id| id ^ 1);
+        stale.kill_harness().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        assert!(child.wait().unwrap().code().is_none());
     }
 }

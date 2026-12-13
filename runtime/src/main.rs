@@ -1,4 +1,5 @@
 mod engine;
+mod harness;
 mod lease;
 mod machine;
 mod reservations;
@@ -17,8 +18,8 @@ use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use lease::{Lease, valid_id};
 use machine::Output;
 use reservations::{
-    Claim, Completion, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, finish, read_result,
-    reconcile,
+    Allocation, Claim, Completion, Kind, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, finish,
+    read_result, reconcile,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -95,7 +96,7 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
         return Err(StatusCode::NOT_FOUND);
     }
     let job = FsPath::new("jobs").join(&id);
-    if !job.try_exists().map_err(internal)? {
+    if !job.try_exists().map_err(internal)? || job.join("harness").try_exists().map_err(internal)? {
         return Err(StatusCode::NOT_FOUND);
     }
     let claim = Claim::read(&job).map_err(internal)?;
@@ -133,9 +134,27 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
     let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let id = lease.sub.clone();
+    let allocation = Allocation {
+        sub: &lease.sub,
+        jti: &lease.jti,
+        exp: lease.exp,
+        cpus: lease.cpus,
+        memory_mib: lease.memory_mib,
+        kind: lease
+            .workspace
+            .as_ref()
+            .map_or(Kind::Command, |w| Kind::Workspace(&w.id)),
+    };
+    start(&runtime, allocation, body)?;
+    let mut response = status(State(runtime), Path(lease.sub)).await?;
+    response.0.output = None;
+    Ok(response)
+}
+
+fn start(runtime: &Runtime, allocation: Allocation<'_>, body: Launch) -> Result<(), StatusCode> {
+    let id = allocation.sub;
     let lock = runtime.reservations.lock().map_err(internal)?.reserve(
-        &lease,
+        allocation,
         &body.lease,
         runtime.config.max_cpus.unwrap_or(MAX_CPUS),
         runtime.config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB),
@@ -143,7 +162,7 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
     )?;
     if let Some(lock) = lock {
         let mut child = Command::new(&runtime.executable)
-            .args([".", "supervise", &id])
+            .args([".", "supervise", id])
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::from(lock))
@@ -170,9 +189,7 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
             }
         });
     }
-    let mut response = status(State(runtime), Path(id)).await?;
-    response.0.output = None;
-    Ok(response)
+    Ok(())
 }
 
 async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
@@ -182,11 +199,12 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
     let start = async {
         let mut signed = String::new();
         io::stdin().take(65537).read_to_string(&mut signed)?;
+        ensure!(claim.matches(&signed), "lease does not match its claim");
+        if job.join("harness").try_exists()? {
+            return harness::supervise(&job, &config, &key, &signed).await;
+        }
         let lease = Lease::verify(&signed, &key, &config.host_id).await?;
-        ensure!(
-            lease.sub == id && claim.matches(&lease, &signed),
-            "lease does not match its claim"
-        );
+        ensure!(lease.sub == id, "lease does not match job");
         if let Some(space) = &lease.workspace {
             workspace::run(&job, &config.smolvm, &lease, space).await?;
             Ok(Completion::suspended())
@@ -199,7 +217,7 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
     let result = match start.await {
         Ok::<_, anyhow::Error>(result) => result,
         Err(error) => {
-            eprintln!("sandbox {id}: {error}");
+            eprintln!("workload {id}: {error}");
             Completion::exited(Output::failure(if lease::now()? >= claim.exp {
                 "compute lease expired"
             } else {
@@ -258,7 +276,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let lock = File::create("runtime.lock")?;
     lock.try_lock()
         .context("another runtime owns this directory")?;
-    for dir in ["jobs", "pending", "spaces", engine::IMAGE_CACHE] {
+    for dir in ["jobs", "pending", "spaces", "sessions", engine::IMAGE_CACHE] {
         fs::create_dir_all(dir)?;
         ensure!(
             fs::symlink_metadata(dir)?.is_dir(),
@@ -299,15 +317,19 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         }
     });
     let routes = Router::new()
+        .route("/v1/harnesses", post(harness::launch))
+        .route("/v1/harnesses/{id}", get(harness::status))
+        .route("/v1/harnesses/{id}/suspend", post(harness::suspend))
         .route("/v1/sandboxes", post(launch))
         .route("/v1/sandboxes/{id}", get(status))
         .route("/v1/sandboxes/{id}/suspend", post(workspace::suspend))
         .route("/v1/sandboxes/{id}/archive", post(workspace::archive))
-        .layer(DefaultBodyLimit::max(65536))
         .layer(middleware::from_fn_with_state(
             runtime.clone(),
             authenticate,
         ))
+        .route("/v1/harnesses/{id}/pane", post(harness::pane::forward))
+        .layer(DefaultBodyLimit::max(65536))
         .with_state(runtime);
     if fs::exists("runtime.sock")? {
         ensure!(

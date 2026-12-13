@@ -1,3 +1,7 @@
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePublicKey};
 use serde_json::{Value, json};
@@ -7,6 +11,7 @@ use std::{
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
+        process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -34,10 +39,21 @@ impl Drop for Server {
 }
 
 fn start(dir: &TempDir) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ap-runtime"))
-        .arg(dir.path())
-        .spawn()
-        .unwrap();
+    start_with_umask(dir, None)
+}
+
+fn start_with_umask(dir: &TempDir, umask: Option<libc::mode_t>) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ap-runtime"));
+    command.arg(dir.path());
+    if let Some(umask) = umask {
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(umask);
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().unwrap();
     for _ in 0..500 {
         assert!(child.try_wait().unwrap().is_none());
         if UnixStream::connect(dir.path().join("runtime.sock")).is_ok() {
@@ -61,6 +77,10 @@ impl Server {
     }
 
     fn with_dir(config: Value, dir: TempDir) -> Self {
+        Self::with_start(config, dir, start)
+    }
+
+    fn with_start(config: Value, dir: TempDir, start: fn(&TempDir) -> Child) -> Self {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let signer = SigningKey::from_bytes(&[12; 32]);
         let pem = signer
@@ -301,6 +321,324 @@ printf 'ap:guest-ready\n' >&2
 printf 'ran once\n'
 "#,
     )
+}
+
+fn harness_server(vm: PathBuf, max_cpus: u32) -> Server {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::create_dir_all(dir.path().join("harnesses/boot")).unwrap();
+    fs::write(dir.path().join("harnesses/host.key"), "23".repeat(32)).unwrap();
+    fs::write(dir.path().join("harnesses/pi.tar"), "fixture").unwrap();
+    fs::write(
+        dir.path().join("harnesses/boot/ap-harness-guest"),
+        "fixture",
+    )
+    .unwrap();
+    Server::with_start(
+        json!({"host_id":"lab","smolvm":vm,"max_cpus":max_cpus}),
+        dir,
+        |dir| start_with_umask(dir, Some(0o002)),
+    )
+}
+
+fn harness_launch(server: &Server, n: u32) -> Value {
+    harness_launch_bound(server, n, None)
+}
+
+fn harness_launch_bound(server: &Server, n: u32, sandbox: Option<&str>) -> Value {
+    let id = if n == 1 {
+        ID.to_owned()
+    } else {
+        format!("{n:032x}")
+    };
+    let identity = json!({"generation":1,"pane_token":URL_SAFE_NO_PAD.encode([1;64]),
+        "model_token":URL_SAFE_NO_PAD.encode([2;64]),"tool_token":sandbox.map(|_| URL_SAFE_NO_PAD.encode([3;64])),
+        "workspace_token":sandbox.map(|_| URL_SAFE_NO_PAD.encode([4;64])),
+        "handoff_key":sandbox.map(|_| URL_SAFE_NO_PAD.encode([5;64]))});
+    let nonce = [n as u8; 12];
+    let encrypted = Aes256Gcm::new(&[0x23; 32].into())
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &serde_json::to_vec(&identity).unwrap(),
+                aad: format!("ap-harness-v1:lab:{id}").as_bytes(),
+            },
+        )
+        .unwrap();
+    let now = claims()["iat"].as_u64().unwrap();
+    let grant = server.sign_as("ap-harness+jwt", &json!({"aud":"lab","sub":id,
+        "jti":format!("{:032x}", 200+n),"iat":now,"exp":now+60,
+        "session_id":sandbox.map_or_else(|| format!("{:032x}", 100+n), |_| "cccccccccccccccccccccccccccccccc".into()),
+        "project":if sandbox.is_some() { "octocat" } else { "example" },"compartment":"lab","harness":"pi","interface":"rpc","model_id":"fixture",
+        "sandbox_id":sandbox,"cpus":1,"memory_mib":1536,"sealed":URL_SAFE_NO_PAD.encode([nonce.as_slice(), &encrypted].concat())}));
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        "/v1/harnesses",
+        &json!({"lease":grant}).to_string(),
+        200,
+    )
+}
+
+fn harness_status(server: &Server, id: &str) -> Value {
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "GET",
+        &format!("/v1/harnesses/{id}"),
+        "",
+        200,
+    )
+}
+
+fn harness_suspend(server: &Server, id: &str, typ: &str, expected: &[u16]) {
+    let now = claims()["iat"].as_u64().unwrap();
+    let grant = server.sign_as(typ, &json!({"sub":id,"aud":"lab","iat":now,"exp":now+30}));
+    let (code, body) = server.http_response(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        &format!("/v1/harnesses/{id}/suspend"),
+        &json!({"lease":grant}).to_string(),
+    );
+    assert!(expected.contains(&code), "suspend: {code} {body}");
+}
+
+fn fake_harness() -> (TempDir, PathBuf) {
+    engine(&format!("{HARNESS_ENGINE}\n{WORKSPACE_ENGINE}"))
+}
+
+const HARNESS_ENGINE: &str = r#"
+case "$1:$2" in
+  machine:run)
+    id="${SMOLVM_BOOT_BINARY%/*}"
+    id="${id##*/}"
+    for arg do
+      case "$arg" in
+        *':/run/agent-plane/control.sock') printf '%s\n' "${arg%%:*}" >"$events/control-$id";;
+      esac
+    done
+    printf '%s\n' "$$" >>"$events/clis"
+    exec sleep 120;;
+  _boot-vm-owned:harness-config)
+    touch "$events/vmm-$3"
+    exec sleep 120;;
+esac
+"#;
+
+fn boot_fake_harness(job: &Path, vm: &Path) -> Child {
+    let id = job.file_name().unwrap().to_str().unwrap();
+    let vmm = Command::new(job.join("engine-entry"))
+        .env_clear()
+        .env("AP_RUNTIME_SMOLVM", vm)
+        .args(["_boot-vm-owned", "harness-config", id])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_for_file(&vm.with_file_name(format!("vmm-{id}")));
+    vmm
+}
+
+#[test]
+fn harness_suspend_during_control_handshake_waits_for_confirmed_boot_cleanup() {
+    let (_dir, vm) = fake_harness();
+    let mut server = harness_server(vm.clone(), 1);
+    assert_eq!(harness_launch(&server, 1)["status"], "starting");
+    let cli = wait_for_pids(&server.events.join("clis"), 1)[0];
+    let control = fs::read_to_string(server.events.join(format!("control-{ID}"))).unwrap();
+    let control = Path::new(control.trim_end());
+    let sockets = control.parent().unwrap();
+    assert_eq!(
+        fs::metadata(sockets).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(
+        fs::metadata(sockets.join("model"))
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    let handshake = UnixStream::connect(control).unwrap();
+    let job = job(&server);
+    let mut vmm = boot_fake_harness(&job, &vm);
+    harness_suspend(&server, ID, "ap-suspend+jwt", &[403]);
+    assert!(!job.join("suspend").exists());
+    harness_suspend(&server, ID, "ap-harness-suspend+jwt", &[200, 503]);
+    let pending = job.join("pending-result");
+    wait_for_file(&pending);
+    let staged: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    assert_eq!(staged["suspended"], true);
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "GET",
+        &format!("/v1/harnesses/{ID}"),
+        "",
+        503,
+    );
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 503);
+    assert!(!job.join("ready").exists());
+    assert!(!job.join("result").exists());
+    assert!(vmm.try_wait().unwrap().is_none());
+    let supervisor = child_pid(server.process.id(), |cmd| {
+        cmd.get(1..) == Some(&[".", "supervise", ID])
+    });
+    assert_eq!(unsafe { libc::kill(supervisor as i32, libc::SIGKILL) }, 0);
+    server.restart();
+    fs::File::open(&pending)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(30))
+        .unwrap();
+    wait_for_file(&job.join("result"));
+    assert_eq!(harness_status(&server, ID)["status"], "suspended");
+    assert!(!vmm.wait().unwrap().success());
+    assert_process_stopped(cli);
+    assert_clean(&job);
+    assert!(!sockets.exists());
+    drop(handshake);
+    assert_eq!(harness_launch(&server, 2)["status"], "starting");
+    harness_suspend(
+        &server,
+        &format!("{:032x}", 2),
+        "ap-harness-suspend+jwt",
+        &[200, 503],
+    );
+    wait_for_file(&job.with_file_name(format!("{:032x}", 2)).join("result"));
+}
+
+#[test]
+fn harness_suspend_fences_ready_relays_and_cleans_up_stalled_guest() {
+    let (_dir, vm) = fake_harness();
+    let server = harness_server(vm.clone(), 2);
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 60))),
+        200,
+    );
+    wait_status(&server, ID, "running");
+    let harness = format!("{:032x}", 4);
+    let job = job(&server).with_file_name(&harness);
+    assert_eq!(
+        harness_launch_bound(&server, 4, Some(ID))["status"],
+        "starting"
+    );
+    let cli = wait_for_pids(&server.events.join("clis"), 1)[0];
+    let mut vmm = boot_fake_harness(&job, &vm);
+    let control = fs::read_to_string(server.events.join(format!("control-{harness}"))).unwrap();
+    let control = Path::new(control.trim_end());
+    let sockets = control.parent().unwrap();
+    let mut guest = UnixStream::connect(control).unwrap();
+    guest
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    guest.write_all(&[1]).unwrap();
+    wait_for_file(&job.join("ready"));
+    assert_eq!(harness_status(&server, &harness)["status"], "running");
+
+    let open_upload = |socket, path| {
+        let mut stream = UnixStream::connect(sockets.join(socket)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let token = URL_SAFE_NO_PAD.encode([3; 64]);
+        write!(stream, "POST {path} HTTP/1.1\r\nHost: guest\r\nAuthorization: Bearer {token}\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n").unwrap();
+        let mut continued = [0; 25];
+        stream.read_exact(&mut continued).unwrap();
+        assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream
+    };
+    let mut model = open_upload("model", "/v1/chat/completions");
+    let mut tools = open_upload("sandbox", "/v1/tools");
+    harness_suspend(&server, &harness, "ap-harness-suspend+jwt", &[200, 503]);
+    let mut byte = [1];
+    guest.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0]);
+    for stream in [&mut model, &mut tools] {
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+    }
+    for relay in ["model", "sandbox"] {
+        assert!(UnixStream::connect(sockets.join(relay)).is_err());
+    }
+    assert!(!job.join("pending-result").exists());
+    assert!(!process_state(cli).trim().is_empty());
+    assert!(vmm.try_wait().unwrap().is_none());
+    server.request(TOKEN, Some(&server.sign(&workload(3, 1, 512))), 503);
+
+    let pending = job.join("pending-result");
+    wait_for_file(&pending);
+    assert!(!job.join("result").exists());
+    assert!(vmm.try_wait().unwrap().is_none());
+    server.request(TOKEN, Some(&server.sign(&workload(3, 1, 512))), 503);
+    wait_for_file(&job.join("result"));
+    assert_eq!(harness_status(&server, &harness)["status"], "suspended");
+    assert!(!vmm.wait().unwrap().success());
+    assert_process_stopped(cli);
+    assert_clean(&job);
+    assert_eq!(harness_launch(&server, 2)["status"], "starting");
+    let second = format!("{:032x}", 2);
+    harness_suspend(&server, &second, "ap-harness-suspend+jwt", &[200, 503]);
+    wait_for_file(&job.with_file_name(second).join("result"));
+    suspend(&server, ID);
+}
+
+#[test]
+fn harness_suspend_before_spawn_does_not_wait_for_transcript_lock() {
+    let (_dir, vm) = fake_harness();
+    let server = harness_server(vm, 1);
+    let lock = fs::File::open(server.dir.path().join("sessions")).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(harness_launch(&server, 1)["status"], "starting");
+    harness_suspend(&server, ID, "ap-harness-suspend+jwt", &[200, 503]);
+    let job = job(&server);
+    wait_for_file(&job.join("result"));
+    assert_eq!(harness_status(&server, ID)["status"], "suspended");
+    assert!(!job.join("cli").exists());
+    assert!(!server.events.join("clis").exists());
+    assert_clean(&job);
+    assert!(
+        fs::read_dir(server.dir.path().join("sessions"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn harness_transcript_acquisition_waits_for_unrelated_launches() {
+    let (_dir, vm) = fake_harness();
+    let server = harness_server(vm, 2);
+    let lock = fs::File::open(server.dir.path().join("sessions")).unwrap();
+    lock.try_lock().unwrap();
+    let line = Barrier::new(2);
+    thread::scope(|scope| {
+        let launch = |n| {
+            line.wait();
+            harness_launch(&server, n)
+        };
+        let first = scope.spawn(move || launch(1));
+        let second = scope.spawn(move || launch(2));
+        assert_eq!(first.join().unwrap()["status"], "starting");
+        assert_eq!(second.join().unwrap()["status"], "starting");
+    });
+    sleep(Duration::from_millis(250));
+    let second = format!("{:032x}", 2);
+    assert_eq!(harness_status(&server, ID)["status"], "starting");
+    assert_eq!(harness_status(&server, &second)["status"], "starting");
+    drop(lock);
+    wait_for_pids(&server.events.join("clis"), 2);
+    for (id, session) in [(ID, 101), (&second, 102)] {
+        let dir = server
+            .dir
+            .path()
+            .join("sessions")
+            .join(format!("{session:032x}"));
+        let placement: Value =
+            serde_json::from_slice(&fs::read(dir.join("placement")).unwrap()).unwrap();
+        assert_eq!(placement["placement"], id);
+        harness_suspend(&server, id, "ap-harness-suspend+jwt", &[200, 503]);
+        wait_for_file(&server.dir.path().join("jobs").join(id).join("result"));
+        assert_eq!(harness_status(&server, id)["status"], "suspended");
+    }
 }
 
 fn wait_for_invocations(server: &Server, count: usize) -> Vec<i32> {
@@ -788,8 +1126,10 @@ const LATER: &str = "44444444444444444444444444444444";
 const TOOL_TOKEN: &str = "workspace-tool-token";
 
 fn fake_workspace() -> (TempDir, PathBuf) {
-    engine(
-        r#"
+    engine(WORKSPACE_ENGINE)
+}
+
+const WORKSPACE_ENGINE: &str = r#"
 case "$1:$2" in
   machine:create)
     printf 'unpushed edits\n' >storage.raw
@@ -832,9 +1172,7 @@ case "$1:$2" in
     exec sleep 120;;
   *) exit 1;;
 esac
-"#,
-    )
-}
+"#;
 
 fn workspace_disk(server: &Server) -> PathBuf {
     server.dir.path().join("spaces").join(ID).join("vm")

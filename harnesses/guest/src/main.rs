@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, io, net::UdpSocket, os::fd::AsRawFd, process::ExitCode, ptr, time::Duration};
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UnixStream},
     process::Command,
     signal::unix::{SignalKind, signal},
@@ -68,14 +68,21 @@ async fn proxy(mut local: TcpStream) -> Result<()> {
 async fn serve(mut command: Command) -> Result<ExitCode> {
     let listener = TcpListener::bind("127.0.0.1:18267").await?;
     let mut connections = JoinSet::new();
+    let mut control = UnixStream::connect("/run/agent-plane/control.sock").await?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut harness = command
         .env_clear()
         .kill_on_drop(true)
         .spawn()
         .context("starting hosted harness")?;
+    control.write_u8(1).await?;
     loop {
         tokio::select! {
+            stop = control.read_u8() => {
+                ensure!(stop? == 0, "invalid control message");
+                harness.kill().await?;
+                return Ok(ExitCode::SUCCESS);
+            }
             status = harness.wait() => {
                 let code = status?.code().context("harness terminated by signal")?;
                 return Ok(ExitCode::from(u8::try_from(code)?));
