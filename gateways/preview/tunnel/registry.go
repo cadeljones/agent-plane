@@ -127,18 +127,22 @@ func NewRegistry(cfg Config) (*Registry, error) {
 }
 
 func (r *Registry) Active(id string) bool {
+	ctx, _ := r.Lookup(id)
+	return ctx != nil
+}
+
+func (r *Registry) Lookup(id string) (context.Context, func(context.Context) (net.Conn, error)) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	rt := r.routes[id]
-	if rt == nil || rt.availability() != nil {
-		return false
+	r.mu.Unlock()
+	if rt != nil && rt.availability() == nil {
+		select {
+		case <-rt.ready:
+			return rt.ctx, rt.open
+		default:
+		}
 	}
-	select {
-	case <-rt.ready:
-		return true
-	default:
-		return false
-	}
+	return nil, nil
 }
 
 func (r *Registry) Serve(listener net.Listener) error {

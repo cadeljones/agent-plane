@@ -90,12 +90,11 @@ func run(config, dir string) error {
 		return err
 	}
 	defer ingress.Close()
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second,
-		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10}
+	server := browserServer(handler)
 	defer server.Close()
 	stopped := make(chan error, 2)
 	go func() { stopped <- registry.Serve(private) }()
-	go func() { stopped <- server.Serve(ingress) }()
+	go func() { stopped <- server.Serve(browserListener{ingress}) }()
 	return <-stopped
 }
 
