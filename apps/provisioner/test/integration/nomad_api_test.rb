@@ -151,6 +151,35 @@ class NomadApiTest < ActionDispatch::IntegrationTest
     assert_equal :wait_readable, @server.accept_nonblock(exception: false)
   end
 
+  test "reports an unknown sandbox only for an empty Nomad sandbox lookup 404" do
+    configure(@socket_path, surface: "nomad")
+    token = sign(claims)
+    serve([202, ""], [404, ""], [404, {error: "unknown_sandbox"}], [410, ""], [404, ""], [404, ""])
+
+    submit(NOMAD_SANDBOXES, token)
+    assert_response :accepted
+    assert_runtime(:post, NOMAD_SANDBOXES, token)
+
+    [[404, "unknown_sandbox"], [404, "runtime_rejected"], [410, "runtime_rejected"]].each do |status, error|
+      get SANDBOX, headers: broker_headers
+      assert_response status
+      assert_equal({"error" => error}, response.parsed_body)
+      assert_runtime(:get, SANDBOX)
+    end
+
+    next_token = sign(claims.merge("jti" => "a" * 32, "sub" => "b" * 32))
+    submit(NOMAD_SANDBOXES, next_token)
+    assert_response :not_found
+    assert_equal({"error" => "runtime_rejected"}, response.parsed_body)
+    assert_runtime(:post, NOMAD_SANDBOXES, next_token)
+
+    configure(@socket_path)
+    get SANDBOX, headers: broker_headers
+    assert_response :not_found
+    assert_empty response.body
+    assert_runtime(:get, SANDBOX)
+  end
+
   test "keeps queued harness status on the ordinary show path and makes pending suspend retryable" do
     configure(@socket_path, surface: "nomad")
     token = sign_harness

@@ -46,6 +46,27 @@ class PreviewsApiTest < ActionDispatch::IntegrationTest
     assert_response :not_found
   end
 
+  test "forwards previews for a pinned queued Nomad workspace and lets the runtime decide readiness" do
+    configure(@socket_path, surface: "nomad")
+    serve([202, ""], [409, {error: "workspace_not_ready"}], [200, CONNECTED])
+    workspace = {id: SANDBOX_ID, session_id: SESSION_ID, project: "owner/repo", compartment: "personal",
+      token_sha256: "e" * 64, resume_from: nil}
+    launch = sign(claims.except("command").merge("workspace" => workspace))
+    post "/v1/nomad/sandboxes", params: JSON.generate(lease: launch), headers: broker_headers
+    assert_response :accepted
+    assert_equal "POST /v1/nomad/sandboxes HTTP/1.1", received_request.first
+    operation = SandboxOperation.sole
+    assert_equal 202, operation.response_status
+
+    [409, 200].each do |status|
+      submit
+      assert_response status
+      assert_equal(status == 200 ? CONNECTED : {"error" => "runtime_rejected"}, response.parsed_body)
+      assert_equal ["POST #{PATH} HTTP/1.1", "Bearer #{RUNTIME_TOKEN}", JSON.generate(lease: @lease)], received_request
+    end
+    assert_equal 202, operation.reload.response_status
+  end
+
   test "refuses bad authentication, envelopes and preview leases without contacting runtime" do
     post PATH, params: "{malformed", headers: broker_headers(RUNTIME_TOKEN)
     assert_response :unauthorized
@@ -74,7 +95,7 @@ class PreviewsApiTest < ActionDispatch::IntegrationTest
     assert_response :service_unavailable
     assert_equal({"error" => "runtime_not_configured"}, response.parsed_body)
 
-    [nil, 403].each do |status|
+    [nil, 202, 403].each do |status|
       operation.update!(runtime_id: RUNTIME_ID, response_status: status)
       submit
       assert_response :conflict
