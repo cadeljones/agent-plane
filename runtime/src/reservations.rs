@@ -170,6 +170,30 @@ fn stage_completion(job: &Path, claim: &Claim, result: &Completion) -> Result<()
     }
 }
 
+pub fn cancel_command(job: &Path, boot: &str) -> Result<(), StatusCode> {
+    if !job.try_exists().map_err(internal)?
+        || job.join("workspace").try_exists().map_err(internal)?
+        || job.join("harness").try_exists().map_err(internal)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let claim = Claim::read(job).map_err(internal)?;
+    let _gate = engine::try_gate(job)
+        .map_err(internal)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !ending(job).map_err(internal)? {
+        if claim.boot != boot || lease::now().map_err(internal)? >= claim.exp {
+            return Err(StatusCode::CONFLICT);
+        }
+        stage_result(
+            job,
+            &Completion::exited(Output::failure("command canceled")),
+        )
+        .map_err(internal)?;
+    }
+    Ok(())
+}
+
 pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -> Result<bool> {
     let Some(_gate) = engine::try_gate(job)? else {
         return Ok(false);
@@ -185,7 +209,7 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
         stage_completion(job, claim, &Completion::suspended())?;
     }
     if same_boot && harness {
-        if !engine::stop_harness_cli(job)? {
+        if !engine::stop_ephemeral_cli(job)? {
             return Ok(false);
         }
         if engine::vm_live(job)? {
@@ -197,12 +221,15 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
                     .unwrap_or_default()
                     >= SMOLVM_OWNER_SHUTDOWN_GRACE
             {
-                engine::stop_harness_vmm(job)?;
+                engine::stop_ephemeral_vmm(job)?;
             }
             return Ok(false);
         }
     }
     if same_boot && !workspace && !harness && engine::vm_live(job)? {
+        if pending.try_exists()? {
+            engine::stop_ephemeral_vmm(job)?;
+        }
         return Ok(false);
     }
     if !pending.try_exists()? {
@@ -210,7 +237,7 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     }
     if same_boot
         && !harness
-        && (!engine::stop_cli(job, workspace)? || (workspace && engine::vm_live(job)?))
+        && (!engine::guarded_cli_clean(job)? || (workspace && engine::vm_live(job)?))
     {
         return Ok(false);
     }

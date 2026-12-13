@@ -132,6 +132,26 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
     }))
 }
 
+async fn cancel(
+    State(runtime): State<Arc<Runtime>>,
+    Path(id): Path<String>,
+    Json(body): Json<Launch>,
+) -> ApiResult {
+    lease::LifecycleGrant::verify(
+        &body.lease,
+        &runtime.key,
+        &runtime.config.host_id,
+        &id,
+        "ap-cancel+jwt",
+    )
+    .await
+    .map_err(|_| StatusCode::FORBIDDEN)?;
+    reservations::cancel_command(&FsPath::new("jobs").join(&id), &runtime.boot)?;
+    let mut response = status(State(runtime), Path(id)).await?;
+    response.0.output = None;
+    Ok(response)
+}
+
 async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
     let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
         .await
@@ -325,6 +345,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         .route("/v1/harnesses/{id}/suspend", post(harness::suspend))
         .route("/v1/sandboxes", post(launch))
         .route("/v1/sandboxes/{id}", get(status))
+        .route("/v1/sandboxes/{id}/cancel", post(cancel))
         .route("/v1/sandboxes/{id}/suspend", post(workspace::suspend))
         .route("/v1/sandboxes/{id}/archive", post(workspace::archive))
         .route("/v1/previews", post(preview::register))

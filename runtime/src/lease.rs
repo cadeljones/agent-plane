@@ -119,9 +119,18 @@ pub fn signed<T: DeserializeOwned>(token: &str, key: &VerifyingKey, typ: &str) -
     let (head, body) = message
         .split_once('.')
         .ok_or_else(|| anyhow::anyhow!("missing payload"))?;
-    let header: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(head)?)?;
+    let header: Header = decode_object(head)?;
     ensure!(header.alg == "EdDSA" && header.typ == typ, "invalid header");
-    Ok(serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body)?)?)
+    decode_object(body)
+}
+
+fn decode_object<T: DeserializeOwned>(segment: &str) -> Result<T> {
+    let bytes = URL_SAFE_NO_PAD.decode(segment)?;
+    ensure!(
+        bytes.trim_ascii_start().starts_with(b"{"),
+        "expected a signed JSON object"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 impl Lease {
