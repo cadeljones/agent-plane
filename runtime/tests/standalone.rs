@@ -2089,8 +2089,9 @@ fn real_vmm_obeys_lease_deadline_with_both_supervisor_and_cli_stopped() {
     assert!(!disk.exists());
     server.request(TOKEN, Some(&next), 200);
     drop((stopped_cli, stopped_supervisor));
-    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 17);
-    assert_clean(&job(&server));
+    let second = format!("{:032x}", 2);
+    assert_eq!(server.wait_for(&second)["exit_code"], 17);
+    assert_clean(&job(&server).with_file_name(second));
     assert_eq!(public_archive(&server), archive);
     let reused = fs::metadata(archive).unwrap();
     assert_eq!(reused.ino(), archive_identity.ino());
@@ -2177,10 +2178,12 @@ exec "$events/smolvm" "$@"
         data["command"] = json!("cat trace; echo diagnostic >&2; exit 17");
         let signed = server.sign(&data);
         server.request(TOKEN, Some(&signed), 200);
-        let result = server.wait_for(data["sub"].as_str().unwrap());
+        let id = data["sub"].as_str().unwrap();
+        let result = server.wait_for(id);
         assert_eq!(result["stderr"], logs, "{result}");
         assert_eq!(result["stdout"], output, "{result}");
         assert_eq!(result["exit_code"], code, "{result}");
+        assert_clean(&job(&server).with_file_name(id));
     }
 }
 

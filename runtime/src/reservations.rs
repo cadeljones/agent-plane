@@ -244,10 +244,13 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     if workspace && !workspace::cleanup(job)? {
         return Ok(false);
     }
-    claim
+    if !claim
         .engine
         .cleanup(job)
-        .with_context(|| format!("cleaning engine state for {}", job.display()))?;
+        .with_context(|| format!("cleaning engine state for {}", job.display()))?
+    {
+        return Ok(false);
+    }
     fs::rename(pending, job.join(RESULT))?;
     durable(&File::open(job)?)?;
     Ok(true)
