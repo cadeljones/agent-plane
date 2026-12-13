@@ -20,7 +20,8 @@ class SandboxesController < OperatorController
       end
 
       operation = operations.create_or_find_by!(operation_id: launch.operation_id) do |record|
-        record.assign_attributes(placement.merge(launch_digest: launch.digest, session_id: launch.session_id, resume_from: launch.resume_from))
+        record.assign_attributes(placement.merge(launch_digest: launch.digest, session_id: launch.session_id,
+          resume_from: launch.resume_from, snapshot_build: launch.snapshot_build))
       end
     end
     return render_error("operation_conflict", 409) unless operation.launch_digest == launch.digest

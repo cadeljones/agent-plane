@@ -3,10 +3,11 @@ require "digest"
 class SandboxLaunch
   COMMON_CLAIMS = %w[aud compartment cpus exp iat jti lease_seconds memory_mib policy_revision project repository].freeze
   COMMAND_CLAIMS = (COMMON_CLAIMS + %w[command]).sort.freeze
+  SNAPSHOT_CLAIMS = (COMMON_CLAIMS + %w[snapshot]).sort.freeze
   WORKSPACE_CLAIMS = (COMMON_CLAIMS + %w[workspace]).sort.freeze
   WORKSPACE_FIELDS = %w[resume_from session_id].freeze
 
-  attr_reader :operation_id, :digest, :session_id, :resume_from
+  attr_reader :operation_id, :digest, :session_id, :resume_from, :snapshot_build
 
   def initialize(token, configuration)
     claims = OperatorJws.verify(token, configuration.operator_public_key, type: "JWT")
@@ -18,12 +19,17 @@ class SandboxLaunch
       raise OperatorJws::Invalid
     end
 
+    @snapshot_build = false
     case claims.keys.sort
     when COMMAND_CLAIMS
       command = claims.fetch("command")
       unless command.is_a?(String) && command.valid_encoding? && command.bytesize <= 4096 && command.present? && !command.include?("\0")
         raise OperatorJws::Invalid
       end
+    when SNAPSHOT_CLAIMS
+      raise OperatorJws::Invalid unless claims.fetch("snapshot") == "build"
+
+      @snapshot_build = true
     when WORKSPACE_CLAIMS
       workspace = claims.fetch("workspace")
       raise OperatorJws::Invalid unless workspace.is_a?(Hash) && workspace.keys.sort == WORKSPACE_FIELDS

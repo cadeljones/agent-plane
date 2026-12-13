@@ -1,8 +1,12 @@
 class SandboxLease < SignedLease
   REPOSITORY = /\A[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}\z/
-  COMMAND = %w[aud command cpus exp iat jti memory_mib repository sub].freeze
-  WORKSPACE = %w[aud cpus exp iat jti memory_mib repository sub workspace].freeze
+  COMMON_CLAIMS = %w[aud cpus exp iat jti memory_mib repository sub].freeze
+  COMMAND = (COMMON_CLAIMS + %w[command]).sort.freeze
+  SNAPSHOT_COMMAND = (COMMAND + %w[snapshot]).sort.freeze
+  SNAPSHOT_BUILD = (COMMON_CLAIMS + %w[snapshot]).sort.freeze
+  WORKSPACE = (COMMON_CLAIMS + %w[workspace]).sort.freeze
   BINDINGS = %w[compartment id project resume_from session_id token_sha256].freeze
+  SNAPSHOT_BINDINGS = %w[build compartment project].freeze
 
   def self.verify_lifecycle(compact, configuration, action, sandbox_id)
     raise Invalid unless %w[suspend archive].include?(action)
@@ -23,9 +27,12 @@ class SandboxLease < SignedLease
   def self.verify(compact, configuration)
     claims = decode_grant(compact, configuration, "JWT")
     case claims.keys.sort
-    when COMMAND
+    when COMMAND, SNAPSHOT_COMMAND
       command = claims.fetch("command")
       raise Invalid unless command.is_a?(String) && command.present? && command.bytesize <= 32_768 && !command.include?("\0")
+      verify_snapshot(claims.fetch("snapshot"), build: false) if claims.key?("snapshot")
+    when SNAPSHOT_BUILD
+      verify_snapshot(claims.fetch("snapshot"), build: true)
     when WORKSPACE
       verify_workspace(claims.fetch("workspace"), claims.fetch("sub"))
     else
@@ -53,5 +60,10 @@ class SandboxLease < SignedLease
     end
   end
 
-  private_class_method :verify_workspace
+  def self.verify_snapshot(snapshot, build:)
+    raise Invalid unless snapshot.is_a?(Hash) && snapshot.keys.sort == SNAPSHOT_BINDINGS && snapshot["build"] == build
+    raise Invalid unless snapshot.values_at("project", "compartment").all? { |value| scope_name?(value) }
+  end
+
+  private_class_method :verify_workspace, :verify_snapshot
 end

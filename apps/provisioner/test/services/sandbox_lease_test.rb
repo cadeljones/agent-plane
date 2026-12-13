@@ -46,6 +46,32 @@ class SandboxLeaseTest < ActiveSupport::TestCase
     assert_equal 4, verify(sign(claims.merge("cpus" => 4)))["cpus"]
   end
 
+  test "accepts legacy commands, scoped commands and scoped snapshot builds only" do
+    command = claims
+    scope = {"project" => "owner/repo", "compartment" => "lab"}
+    build = command.except("command").merge("snapshot" => scope.merge("build" => true))
+    scoped_command = command.merge("snapshot" => scope.merge("build" => false))
+    [command, scoped_command, build].each { |payload| assert_equal payload, verify(sign(payload)) }
+
+    snapshot = build.fetch("snapshot")
+    bad_snapshots = [nil, "build", [], snapshot.except("build"), snapshot.except("project"),
+      snapshot.except("compartment"), snapshot.merge("repository" => "owner/repo")]
+    bad_snapshots += [false, nil, 1, "true"].map { |value| snapshot.merge("build" => value) }
+    bad_snapshots += %w[project compartment].product([nil, " ", [], "x" * 257]).map do |key, value|
+      snapshot.merge(key => value)
+    end
+    workspace = {"id" => SANDBOX_ID, "session_id" => "a" * 32, "token_sha256" => "e" * 64,
+      "resume_from" => nil}.merge(scope)
+    invalid = bad_snapshots.map { |value| build.merge("snapshot" => value) } + [
+      build.except("snapshot"), build.merge("command" => "true"), build.merge("command" => nil),
+      build.merge("workspace" => workspace), build.merge("workspace" => nil), scoped_command.merge("snapshot" => nil),
+      scoped_command.merge("snapshot" => scope.merge("build" => "false")), scoped_command.merge("workspace" => workspace),
+      build.merge("cpus" => 5), build.merge("repository" => "https://github.com/owner/repo"),
+      build.merge("exp" => Time.now.to_i)
+    ]
+    invalid.each { |payload| assert_raises(SandboxLease::Invalid) { verify(sign(payload)) } }
+  end
+
   test "enforces issuance, expiration and the maximum duration in whole seconds" do
     freeze_time
     now = Time.now.to_i

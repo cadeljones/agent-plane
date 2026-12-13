@@ -7,7 +7,7 @@ class SandboxLifecycle
     issued_at, expires_at = claims.values_at("iat", "exp")
     bindings = configuration.launch_bindings.merge("sub" => operation.sandbox_id)
     placement = bindings.slice(*SandboxOperation::PLACEMENT_BINDINGS)
-    unless !operation.workspace? && operation.slice(*placement.keys) == placement &&
+    unless !operation.workspace? && !operation.snapshot_build? && operation.slice(*placement.keys) == placement &&
         claims.keys.sort == CANCEL_CLAIMS && claims.slice(*bindings.keys) == bindings &&
         OperatorJws.valid_window?(issued_at, expires_at, max_seconds: 60) && issued_at <= now && now < expires_at
       raise OperatorJws::Invalid

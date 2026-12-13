@@ -18,6 +18,18 @@ class HarnessesTest < PlacementsTest
     File.unlink(@host.path)
   end
 
+  test "a snapshot build cannot be attached to a hosted session" do
+    submit(CompactJws.sign(snapshot_claims, @operator))
+    assert_response :ok
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+
+    place(hosted("sandbox_id" => id))
+    assert_error 403, "launch_not_authorized"
+    assert_empty HarnessLease.all
+    assert @provider.requests.empty?
+  end
+
   test "model grants require both identities and are bound to one call and the live session budget" do
     lease = start_inference
     assert_raises(ArgumentError) { BrokerSettings.new(@env.merge("BROKER_GATEWAY_TOKEN" => "x" * 64)) }

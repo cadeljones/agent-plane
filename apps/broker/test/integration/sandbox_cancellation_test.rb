@@ -139,6 +139,31 @@ class SandboxCancellationTest < PlacementsTest
     assert @provider.requests.empty?
   end
 
+  test "cancel refuses a snapshot build both during execution and after standalone output is available" do
+    submit(CompactJws.sign(snapshot_claims, @operator))
+    assert_response :ok
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    token = cancellation(id)
+
+    SandboxLease.connection_pool.disconnect!
+    cancel(id, token)
+    assert_error 403, "launch_not_authorized"
+    lifecycle(id, "suspend", SecureRandom.hex(16))
+    assert_error 403, "launch_not_authorized"
+    assert @provider.requests.empty?
+
+    output = {"sandbox_id" => id, "status" => "exited", "exit_code" => 0, "stdout" => "setup output", "stderr" => ""}
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(output)] }
+    get "/v1/sandboxes/#{id}", headers: headers
+    assert_response :ok
+    assert_equal output, response.parsed_body
+    @provider.requests.pop(true)
+    cancel(id, token)
+    assert_error 403, "launch_not_authorized"
+    assert @provider.requests.empty?
+  end
+
   test "cancel refuses malformed receipts without changing command state" do
     lease = start_command
     id = lease.sandbox_id

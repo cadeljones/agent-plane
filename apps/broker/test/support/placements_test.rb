@@ -44,6 +44,10 @@ class PlacementsTest < ActionDispatch::IntegrationTest
 
   private
 
+  def snapshot_claims
+    payload(launch).except("command").merge("snapshot" => "build")
+  end
+
   def workspace_launch(session, previous = nil)
     claims = payload(launch).except("command").merge("workspace" => {"session_id" => session, "resume_from" => previous})
     CompactJws.sign(claims, @operator)

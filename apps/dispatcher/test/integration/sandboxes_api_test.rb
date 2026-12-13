@@ -92,6 +92,72 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "accepts only an authenticated exact snapshot build launch within the command limits" do
+    with_broker do
+      now = Time.now.to_i
+      claims = launch_claims(now).except("command").merge("snapshot" => "build")
+      post PATH, params: {launch: sign(claims)}, as: :json
+      assert_response :unauthorized
+
+      invalid = [nil, false, true, "BUILD", {"build" => true}].map { |value| claims.merge("snapshot" => value) }
+      invalid += %w[aud project compartment policy_revision repository].map { |key| claims.merge(key => "other") }
+      invalid += [claims.merge("command" => nil), claims.merge("workspace" => workspace_claims.fetch("workspace")),
+        claims.except("snapshot"), claims.merge("cpus" => 5), claims.merge("memory_mib" => 255),
+        claims.merge("lease_seconds" => 3601), claims.merge("exp" => now), claims.merge("iat" => now + 10)]
+      tokens = invalid.map { |payload| sign(payload) } + [sign(claims, key: OpenSSL::PKey.generate_key("ED25519")),
+        sign(claims, header: {alg: "EdDSA", typ: "ap-snapshot+jwt"})]
+      tokens.each do |token|
+        submit(token)
+        assert_response :forbidden
+      end
+      assert_empty SandboxOperation.all
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "replays snapshot builds and records standalone output without allowing cancellation or workspace access" do
+    with_broker do
+      claims = launch_claims.except("command").merge("snapshot" => "build")
+      token = sign(claims)
+      reply nil
+      submit(token)
+      assert_response :bad_gateway
+      assert_forwarded(PATH, token)
+      assert_predicate SandboxOperation.sole, :snapshot_build?
+
+      ActiveRecord::Base.connection_pool.disconnect!
+      reset!
+      travel 61.seconds do
+        reply 200, sandbox("running")
+        submit(token)
+        assert_response :ok
+        assert_equal sandbox("running"), response.parsed_body
+        assert_forwarded(PATH, token)
+        submit(sign)
+        assert_response :conflict
+        submit_lifecycle("cancel", signed_lifecycle("cancel", lifecycle_claims.except("session_id")))
+        assert_response :forbidden
+        submit_lifecycle("suspend", signed_lifecycle("suspend"))
+        assert_response :forbidden
+        get WORKSPACES_PATH, headers: AUTH
+        assert_response :ok
+        assert_empty response.parsed_body.fetch("workspaces")
+        get "#{WORKSPACES_PATH}/#{SESSION_ID}/#{SANDBOX_ID}/previews", headers: AUTH
+        assert_response :not_found
+        assert @broker_requests.empty?
+
+        output = sandbox("exited").merge("exit_code" => 0, "stdout" => "setup output", "stderr" => "")
+        reply 200, output
+        get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+        assert_response :ok
+        assert_equal output, response.parsed_body
+        get PATH, headers: AUTH
+        assert_equal({"sandboxes" => [output]}, response.parsed_body)
+        assert_equal 1, SandboxOperation.count
+      end
+    end
+  end
+
   test "retries the same operation after an unconfirmed request and reconnect, even after authorization expiry" do
     with_broker do
       token = sign
