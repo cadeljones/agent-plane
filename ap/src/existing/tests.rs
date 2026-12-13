@@ -67,6 +67,11 @@ fn rejects_mixed_or_reused_dispatch_credentials_before_installation() {
     };
     prepare(&mut cluster, config.clone()).unwrap();
     for (key, value) in [
+        ("address", json!("https://100.96.0.1:20211")),
+        ("address", json!("https://100.96.0.2")),
+        ("address", json!("https://127.0.0.1")),
+        ("address", json!("https://[::1]")),
+        ("address", json!("https://localhost:4646")),
         ("address", json!("https://nomad.test.")),
         ("address", json!("https://bad_name.test")),
         ("address", json!("https://[::ffff:c000:201]:4646")),

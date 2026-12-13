@@ -46,7 +46,9 @@ impl Compute {
         );
         if let Some(domain) = url.domain() {
             ensure!(
-                domain.len() <= 253
+                domain != "localhost"
+                    && !domain.ends_with(".localhost")
+                    && domain.len() <= 253
                     && domain.split('.').all(|label| {
                         (1..=63).contains(&label.len())
                             && !label.starts_with('-')
@@ -59,12 +61,21 @@ impl Compute {
             );
         }
         if let Some(host) = url.host_str()
-            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>()
+            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
         {
             ensure!(
-                ip.to_ipv4().is_none() || u128::from(ip) <= u16::MAX.into(),
-                "use an IPv4 origin instead of embedded IPv4"
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !matches!(ip, std::net::IpAddr::V4(addr) if matches!(addr.octets(), [100,96,0,0..=3])),
+                "Nomad must be reachable outside the Broker guest and its smolvm gateway"
             );
+            if let std::net::IpAddr::V6(addr) = ip {
+                ensure!(
+                    addr.to_ipv4().is_none() || u128::from(addr) <= u16::MAX.into(),
+                    "use an IPv4 origin instead of embedded IPv4"
+                );
+            }
         }
         for name in [&self.namespace, &self.sandbox_job, &self.harness_job] {
             ensure!(
