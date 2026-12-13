@@ -16,11 +16,16 @@ class SandboxesController < PlacementsController
     result = @lease.inspect_placement!(BrokerSettings.current)
     result.delete("workspace_ready")
     if @lease.status == "expired"
-      render json: {sandbox_id: @lease.sandbox_id, status: "expired"}
+      result = {"sandbox_id" => @lease.sandbox_id, "status" => "expired"}
+      result["recover_from"] = @lease.resume_from if @lease.absent_at && @lease.resume_from
+      render json: result
     elsif result["status"] == "suspended" && @lease.status == "archiving"
       render json: result
     else
       raise ProvisionerClient::Unconfirmed unless result["status"] == @lease.status
+      if @lease.status == "exited" && @lease.workspace_ready == false && @lease.resume_from
+        result["recover_from"] = @lease.resume_from
+      end
       render json: result
     end
   end
