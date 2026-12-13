@@ -8,7 +8,7 @@ module OperatorJws
 
   class Invalid < StandardError; end
 
-  def self.verify(token, key, type:)
+  def self.verify(token, key, type:, allow_comments: true)
     raise Invalid if token.bytesize > MAX_TOKEN_BYTES
 
     segments = token.split(".", -1)
@@ -16,9 +16,9 @@ module OperatorJws
 
     header, payload, signature = segments.map { |segment| Base64.urlsafe_decode64(segment) }
     raise Invalid unless signature.bytesize == 64 && key.verify(nil, signature, segments.first(2).join("."))
-    raise Invalid unless parse(header) == {"alg" => "EdDSA", "typ" => type}
+    raise Invalid unless parse(header, allow_comments: allow_comments) == {"alg" => "EdDSA", "typ" => type}
 
-    claims = parse(payload)
+    claims = parse(payload, allow_comments: allow_comments)
     raise Invalid unless claims.is_a?(Hash)
 
     claims
@@ -44,8 +44,8 @@ module OperatorJws
     issued_at.is_a?(Integer) && expires_at.is_a?(Integer) && (1..max_seconds).cover?(expires_at - issued_at)
   end
 
-  def self.parse(json)
-    JSON.parse(json, allow_duplicate_key: false, max_nesting: 4)
+  def self.parse(json, allow_comments:)
+    JSON.parse(json, allow_comments: allow_comments, allow_duplicate_key: false, max_nesting: 4)
   end
   private_class_method :parse
 end

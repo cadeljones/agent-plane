@@ -97,6 +97,110 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     assert_equal :wait_readable, @server.accept_nonblock(exception: false)
   end
 
+  test "cancel requires a broker bearer, a signed target and a successful placement on the pinned runtime" do
+    now = Time.now.to_i
+    grant = claims(now).slice("aud", "sub").merge("iat" => now - 1, "exp" => now + 59)
+    token = cancel_grant(grant)
+    submit_cancel(token, headers: broker_headers(RUNTIME_TOKEN))
+    assert_response :unauthorized
+    assert_equal "Bearer", response.headers["WWW-Authenticate"]
+    submit_cancel(token)
+    assert_response :not_found
+    assert_empty SandboxOperation.all
+
+    placement = SandboxOperation.create!(sandbox_id: SANDBOX_ID, operation_id: OPERATION_ID, runtime_id: RUNTIME_ID,
+      lease_digest: Digest::SHA256.hexdigest(@lease))
+    [nil, 409].each do |status|
+      placement.update!(response_status: status)
+      submit_cancel(token)
+      assert_response :not_found
+    end
+    placement.update!(runtime_id: "other-host", response_status: 200)
+    submit_cancel(token)
+    assert_response :service_unavailable
+    placement.update!(runtime_id: RUNTIME_ID)
+
+    invalid_claims = [grant.merge("aud" => "other-host"), grant.merge("sub" => "9" * 32), grant.merge("iat" => now.to_f),
+      grant.merge("exp" => now + 60), grant.merge("iat" => now - 60, "exp" => now), grant.merge("iat" => now + 30),
+      grant.merge("session_id" => nil), grant.except("iat")]
+    invalid_tokens = invalid_claims.map { |invalid| cancel_grant(invalid) } + [
+      sign(grant, header: {alg: "EdDSA", typ: "ap-suspend+jwt"}),
+      cancel_grant(grant, key: OpenSSL::PKey.generate_key("ED25519")), cancel_grant("/* comment */#{JSON.generate(grant)}"), nil
+    ]
+    invalid_tokens.each do |invalid|
+      submit_cancel(invalid)
+      assert_response :forbidden
+    end
+    post "/v1/sandboxes/#{SANDBOX_ID}/cancel", params: JSON.generate(lease: token, extra: true), headers: broker_headers
+    assert_response :bad_request
+    post "/v1/sandboxes/#{SANDBOX_ID}/cancel?extra=true", params: JSON.generate(lease: token), headers: broker_headers
+    assert_response :bad_request
+    post "/v1/sandboxes/#{SANDBOX_ID}/cancel", params: "/* comment */#{JSON.generate(lease: token)}", headers: broker_headers
+    assert_response :bad_request
+    assert_equal :wait_readable, @server.accept_nonblock(exception: false)
+    assert_equal 1, SandboxOperation.count
+  end
+
+  test "cancel forwards the original grant and returns only the runtime receipt, while GET retains output" do
+    running = {sandbox_id: SANDBOX_ID, status: "running"}
+    exited = running.merge(status: "exited")
+    completion = exited.merge(exit_code: 17, stdout: "out", stderr: "err")
+    serve([200, running], [200, running], [200, exited], [200, completion])
+    submit
+    assert_response :ok
+    original_placement = SandboxOperation.sole.attributes
+    assert_equal "POST /v1/sandboxes HTTP/1.1", received_request.first
+    token = cancel_grant
+    [running, exited].each do |receipt|
+      submit_cancel(token)
+      assert_response :ok
+      assert_equal receipt.stringify_keys, response.parsed_body
+      assert_equal ["POST /v1/sandboxes/#{SANDBOX_ID}/cancel HTTP/1.1", "Bearer #{RUNTIME_TOKEN}", JSON.generate(lease: token)], received_request
+    end
+    get "/v1/sandboxes/#{SANDBOX_ID}", headers: broker_headers
+    assert_response :ok
+    assert_equal completion.stringify_keys, response.parsed_body
+    assert_equal "GET /v1/sandboxes/#{SANDBOX_ID} HTTP/1.1", received_request.first
+    assert_equal original_placement, SandboxOperation.sole.attributes
+  end
+
+  test "cancel rejects non-200 or malformed runtime receipts" do
+    receipt = {sandbox_id: SANDBOX_ID, status: "exited"}
+    invalid = [receipt.merge(sandbox_id: "9" * 32), receipt.merge(status: "starting"), receipt.merge(status: "expired"),
+      receipt.merge(exit_code: 17), receipt.except(:status), %({"sandbox_id":"#{SANDBOX_ID}","status":"running","status":"exited"}),
+      "/* comment */#{JSON.generate(receipt)}"]
+    replies = [[201, receipt]] + invalid.map { |body| [200, body] }
+    serve([200, receipt], *replies)
+    submit
+    assert_response :ok
+    received_request
+    token = cancel_grant
+    replies.size.times do
+      submit_cancel(token)
+      assert_response :bad_gateway
+      assert_equal({"error" => "invalid_runtime_response"}, response.parsed_body)
+      assert_equal "POST /v1/sandboxes/#{SANDBOX_ID}/cancel HTTP/1.1", received_request.first
+    end
+    assert_equal 1, SandboxOperation.count
+  end
+
+  test "cancel rejects a runtime receipt encoded as UTF-16LE" do
+    receipt = {sandbox_id: SANDBOX_ID, status: "running"}
+    utf16_reply = ->(client) do
+      body = JSON.generate(receipt).encode(Encoding::UTF_16LE)
+      client.write("HTTP/1.1 200 Response\r\nContent-Type: application/json; charset=utf-16le\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n", body.b)
+    end
+    serve([200, receipt], utf16_reply)
+    submit
+    assert_response :ok
+    received_request
+
+    submit_cancel(cancel_grant)
+    assert_response :bad_gateway
+    assert_equal({"error" => "invalid_runtime_response"}, response.parsed_body)
+    assert_equal "POST /v1/sandboxes/#{SANDBOX_ID}/cancel HTTP/1.1", received_request.first
+  end
+
   test "does not forward a lease that expires while claiming dispatch" do
     freeze_time
     now = Time.now.to_i
@@ -198,6 +302,14 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
   end
 
   private
+
+  def submit_cancel(lease, headers: broker_headers)
+    post "/v1/sandboxes/#{SANDBOX_ID}/cancel", params: JSON.generate(lease: lease), headers: headers
+  end
+
+  def cancel_grant(grant = claims.slice("aud", "sub", "iat").merge("exp" => Time.now.to_i + 30), key: SIGNING_KEY)
+    sign(grant, header: {alg: "EdDSA", typ: "ap-cancel+jwt"}, key: key)
+  end
 
   def submit(lease = @lease)
     post "/v1/sandboxes", params: JSON.generate(lease: lease), headers: broker_headers

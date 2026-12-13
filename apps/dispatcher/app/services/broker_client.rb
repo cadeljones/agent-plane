@@ -4,6 +4,7 @@ require "json"
 class BrokerClient
   MAX_REPLY_BYTES = 4 * 1024 * 1024
   COMMAND_STATUSES = %w[running expired exited].freeze
+  CANCEL_STATUSES = %w[running exited].freeze
   WORKSPACE_STATUSES = %w[starting running suspended archived exited expired].freeze
   HARNESS_STATUSES = %w[starting running stopping suspended exited expired].freeze
   HARNESS_SUSPEND_STATUSES = %w[stopping suspended exited expired].freeze
@@ -46,6 +47,16 @@ class BrokerClient
     raise Unconfirmed unless result["sandbox_id"] == sandbox_id
 
     result
+  end
+
+  def cancel(sandbox_id, token)
+    status, body = submit_launch("#{@uri}/#{sandbox_id}/cancel", token)
+    unless status == 200 && body.keys.sort == %w[sandbox_id status] && body["sandbox_id"] == sandbox_id &&
+        CANCEL_STATUSES.include?(body["status"])
+      raise Unconfirmed
+    end
+
+    body
   end
 
   def show(sandbox_id, workspace:)

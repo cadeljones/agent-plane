@@ -1,7 +1,7 @@
 class SandboxesController < OperatorController
   WORKSPACE_PAGE_SIZE = 100
 
-  before_action :load_launch_token, only: %i[create suspend archive]
+  before_action :load_launch_token, only: %i[create suspend archive cancel]
 
   rescue_from BrokerClient::Unconfirmed do
     Rails.logger.warn("Broker did not confirm sandbox request")
@@ -49,6 +49,18 @@ class SandboxesController < OperatorController
 
   def archive
     lifecycle("archive")
+  end
+
+  def cancel
+    operation = find_sandbox
+    return render_error("unknown_sandbox", 404) unless operation
+
+    SandboxLifecycle.verify_cancel!(@launch_token, configuration, operation)
+    result = broker.cancel(operation.sandbox_id, @launch_token)
+    snapshot = operation.record_result!(result)
+    raise BrokerClient::Unconfirmed unless BrokerClient::CANCEL_STATUSES.include?(snapshot["status"])
+
+    render json: snapshot.slice("sandbox_id", "status")
   end
 
   def index

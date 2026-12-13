@@ -24,6 +24,10 @@ class RuntimeClient
     request(:post, "#{PATH}/#{sandbox_id}/#{action}", sandbox_id, json: {lease: lease})
   end
 
+  def cancel(lease, sandbox_id:)
+    request(:post, "#{PATH}/#{sandbox_id}/cancel", sandbox_id, kind: :cancel, json: {lease: lease})
+  end
+
   def show(sandbox_id)
     request(:get, "#{PATH}/#{sandbox_id}", sandbox_id)
   end
@@ -64,6 +68,7 @@ class RuntimeClient
       body = upstream.to_s
       return harness_success(body, resource_id) if kind == :harness
       return preview_success(body, resource_id) if kind == :preview
+      return cancel_success(body, resource_id) if kind == :cancel
       return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, resource_id, output: method == :get)
 
       Response.new(200, body, "application/json")
@@ -98,7 +103,7 @@ class RuntimeClient
   end
 
   def preview_success(body, preview_id)
-    unless [Encoding::BINARY, Encoding::UTF_8, Encoding::US_ASCII].include?(body.encoding) && body.ascii_only? && !body.match?(%r{[/\\]})
+    unless ascii_json_body?(body) && !body.match?(%r{[/\\]})
       return failure(:invalid_runtime_response)
     end
     expected = {"preview_id" => preview_id, "status" => "connected"}
@@ -107,6 +112,24 @@ class RuntimeClient
     Response.new(200, JSON.generate(expected), "application/json")
   rescue JSON::ParserError
     failure(:invalid_runtime_response)
+  end
+
+  def cancel_success(body, sandbox_id)
+    return failure(:invalid_runtime_response) unless ascii_json_body?(body)
+
+    result = JSON.parse(body, allow_comments: false, allow_duplicate_key: false, max_nesting: 4)
+    unless result.is_a?(Hash) && result.keys.sort == %w[sandbox_id status] && result["sandbox_id"] == sandbox_id &&
+        %w[running exited].include?(result["status"])
+      return failure(:invalid_runtime_response)
+    end
+
+    Response.new(200, JSON.generate(result), "application/json")
+  rescue JSON::ParserError
+    failure(:invalid_runtime_response)
+  end
+
+  def ascii_json_body?(body)
+    [Encoding::BINARY, Encoding::UTF_8, Encoding::US_ASCII].include?(body.encoding) && body.ascii_only?
   end
 
   def valid_sandbox_success?(body, sandbox_id, output:)

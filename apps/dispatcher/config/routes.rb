@@ -16,6 +16,7 @@ Rails.application.routes.draw do
     resources :sandboxes, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do
       post :suspend, on: :member
       post :archive, on: :member
+      post :cancel, on: :member
     end
   end
 end

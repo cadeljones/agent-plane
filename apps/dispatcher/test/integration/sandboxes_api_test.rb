@@ -473,6 +473,148 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "cancel requires an operator, a confirmed standalone placement and exact current bindings" do
+    with_broker do
+      now = Time.now.to_i
+      claims = lifecycle_claims(now).except("session_id")
+      token = signed_lifecycle("cancel", claims)
+      path = "#{PATH}/#{SANDBOX_ID}/cancel"
+
+      post path, params: {launch: token}, as: :json
+      assert_response :unauthorized
+      assert_equal "Bearer", response.headers["WWW-Authenticate"]
+      post path, params: {launch: token, session_id: SESSION_ID}, headers: AUTH, as: :json
+      assert_response :bad_request
+      post path, params: "/* comment */#{JSON.generate(launch: token)}", headers: AUTH.merge("Content-Type" => "application/json")
+      assert_response :bad_request
+      submit_lifecycle("cancel", token)
+      assert_response :not_found
+
+      reply 200, sandbox("running")
+      submit(sign(workspace_claims))
+      assert_response :ok
+      @broker_requests.pop(true)
+      submit_lifecycle("cancel", token)
+      assert_response :forbidden
+
+      placement = SandboxOperation.sole
+      placement.update!(session_id: nil, owner: "someone-else")
+      submit_lifecycle("cancel", token)
+      assert_response :not_found
+      placement.update!(owner: "operator", project: "other-project")
+      [token, signed_lifecycle("cancel", claims.merge("project" => "other-project"))].each do |mismatch|
+        submit_lifecycle("cancel", mismatch)
+        assert_response :forbidden
+      end
+      placement.update!(project: claims.fetch("project"))
+
+      invalid_claims = %w[aud compartment policy_revision project repository sub].map { |key| claims.merge(key => "wrong") }
+      invalid_claims.concat([
+        claims.merge("session_id" => nil), claims.except("repository"),
+        claims.merge("iat" => now - 61, "exp" => now - 1), claims.merge("exp" => now + 60),
+        claims.merge("iat" => now + 30), claims.merge("iat" => now.to_f)
+      ])
+      invalid_tokens = invalid_claims.map { |invalid| signed_lifecycle("cancel", invalid) } + [
+        signed_lifecycle("suspend", claims), signed_lifecycle("cancel", claims, key: OpenSSL::PKey.generate_key("ED25519")),
+        signed_lifecycle("cancel", "/* comment */#{JSON.generate(claims)}")
+      ]
+      invalid_tokens.each do |invalid|
+        submit_lifecycle("cancel", invalid)
+        assert_response :forbidden
+      end
+      assert_equal 1, SandboxOperation.count
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "cancel forwards the signed request and preserves terminal output across stale receipts" do
+    with_broker(unix: true) do
+      reply 200, sandbox("running")
+      submit(sign)
+      assert_response :ok
+      @broker_requests.pop(true)
+      token = signed_lifecycle("cancel", lifecycle_claims.except("session_id"))
+      path = "#{PATH}/#{SANDBOX_ID}/cancel"
+
+      reply 200, sandbox("running")
+      submit_lifecycle("cancel", token)
+      assert_response :ok
+      assert_equal sandbox("running"), response.parsed_body
+      assert_forwarded(path, token)
+      assert_equal "running", SandboxOperation.sole.status
+
+      reply 200, sandbox("exited")
+      submit_lifecycle("cancel", token)
+      assert_response :ok
+      assert_equal sandbox("exited"), response.parsed_body
+      assert_forwarded(path, token)
+      assert_nil SandboxOperation.sole.output
+
+      completion = sandbox("exited").merge("exit_code" => 17, "stdout" => "out", "stderr" => "err")
+      reply 200, completion
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal completion, response.parsed_body
+      @broker_requests.pop(true)
+
+      reply 200, sandbox("running")
+      submit_lifecycle("cancel", token)
+      assert_response :ok
+      assert_equal sandbox("exited"), response.parsed_body
+      assert_forwarded(path, token)
+      reply 200, sandbox("running")
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal completion, response.parsed_body
+      assert_equal 1, SandboxOperation.count
+    end
+  end
+
+  test "cancel does not report running after GET observes lease expiry" do
+    with_broker do
+      reply 200, sandbox("running")
+      submit(sign)
+      assert_response :ok
+      @broker_requests.pop(true)
+
+      reply 200, sandbox("expired")
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal sandbox("expired"), response.parsed_body
+      @broker_requests.pop(true)
+
+      token = signed_lifecycle("cancel", lifecycle_claims.except("session_id"))
+      reply 200, sandbox("running")
+      submit_lifecycle("cancel", token)
+      assert_response :bad_gateway
+      assert_equal({"error" => "broker_unconfirmed"}, response.parsed_body)
+      assert_equal sandbox("expired"), SandboxOperation.sole.snapshot
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/cancel", token)
+    end
+  end
+
+  test "cancel rejects non-200 or malformed Broker receipts before updating status" do
+    with_broker do
+      reply 200, sandbox("running")
+      submit(sign)
+      assert_response :ok
+      @broker_requests.pop(true)
+      token = signed_lifecycle("cancel", lifecycle_claims.except("session_id"))
+      invalid = [sandbox("expired"), sandbox("suspended"), sandbox("exited").merge("stdout" => "not returned"),
+        sandbox("exited").merge("sandbox_id" => NEXT_SANDBOX_ID), sandbox("exited").except("status"),
+        %({"sandbox_id":"#{SANDBOX_ID}","status":"running","status":"exited"}), "/* comment */#{JSON.generate(sandbox("exited"))}"]
+
+      ([[201, sandbox("exited")]] + invalid.map { |body| [200, body] }).each do |status, body|
+        reply status, body
+        submit_lifecycle("cancel", token)
+        assert_response :bad_gateway
+        assert_equal({"error" => "broker_unconfirmed"}, response.parsed_body)
+        assert_equal sandbox("running"), SandboxOperation.sole.snapshot
+        assert_forwarded("#{PATH}/#{SANDBOX_ID}/cancel", token)
+      end
+    end
+  end
+
   test "workspace discovery pages only confirmed owned workspace metadata without querying Broker" do
     with_broker do
       get WORKSPACES_PATH

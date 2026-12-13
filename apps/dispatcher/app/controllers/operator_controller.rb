@@ -19,7 +19,7 @@ class OperatorController < ActionController::API
     bytes = request.body.read(MAX_BODY_BYTES + 1)
     return render_error("invalid_request", 400) if !bytes || bytes.bytesize > MAX_BODY_BYTES
 
-    body = JSON.parse(bytes, allow_duplicate_key: false, max_nesting: 4)
+    body = JSON.parse(bytes, allow_comments: action_name != "cancel", allow_duplicate_key: false, max_nesting: 4)
     unless body.is_a?(Hash) && body.keys == ["launch"] && body["launch"].is_a?(String)
       return render_error("invalid_request", 400)
     end
