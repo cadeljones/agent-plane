@@ -165,7 +165,7 @@ pub fn pin(job: &Path, state: &Path, scope: &str, lease: &Lease) -> Result<Optio
     Ok(Some(image.commit))
 }
 
-fn machine_dir(state: &Path) -> Result<PathBuf> {
+pub(crate) fn machine_dir(state: &Path) -> Result<PathBuf> {
     let hash = format!("{:x}", Sha256::digest(b"box"));
     let mut dir = engine::cache_path(state);
     if cfg!(target_os = "macos") {

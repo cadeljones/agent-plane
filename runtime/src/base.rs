@@ -5,8 +5,9 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io,
-    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::Command,
 };
 use tempfile::NamedTempFile;
 
@@ -123,6 +124,88 @@ impl Inputs {
             ],
         })
     }
+}
+
+pub fn prepare(config: &crate::Config, digest: &str) -> Result<()> {
+    config.sandbox_image()?;
+    let archive = Path::new("sandbox.tar");
+    Fingerprint::read(&File::open(archive)?)?;
+    fs::create_dir(engine::IMAGE_CACHE).context("base preparation requires a fresh runtime")?;
+    let share = Path::new(engine::IMAGE_CACHE).join(digest);
+    fs::create_dir(&share)?;
+    fs::rename(archive, share.join("archive.tar"))?;
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o500))?;
+
+    let builder = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let state = builder.path();
+    engine::link_image_cache(state)?;
+    let machine = |action: &str, args: &[&str]| -> Result<()> {
+        let output = Command::new(&config.smolvm)
+            .env_clear()
+            .env("HOME", state)
+            .env("PATH", engine::SYSTEM_PATH)
+            .env("SMOLVM_IMAGE_SEEDS", "0")
+            .current_dir(state)
+            .args(["machine", action, "--name", "box", "--state-dir"])
+            .arg(state)
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "base machine {action} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    machine(
+        "create",
+        &[
+            "--image",
+            &format!("local:{digest}"),
+            "--storage",
+            "2",
+            "--overlay",
+            "2",
+            "--cpus",
+            "1",
+            "--mem",
+            "512",
+            "--stop-on-exit",
+            "--",
+            "/bin/sleep",
+            "180",
+        ],
+    )?;
+    let prepared = machine("start", &[]).and_then(|()| {
+        machine(
+            "exec",
+            &[
+                "--timeout",
+                "30s",
+                "--",
+                "/bin/sh",
+                "-ec",
+                "test ! -e /workspace/repo; test ! -L /workspace/repo; git --version; sync",
+            ],
+        )
+    });
+    let stopped = machine("stop", &[]);
+    prepared?;
+    stopped?;
+
+    let source = snapshot::machine_dir(state)?;
+    let dest = Path::new(DIRECTORY);
+    fs::create_dir(dest)?;
+    for name in snapshot::DISKS {
+        for suffix in ["raw", "formatted"] {
+            let file = format!("{name}.{suffix}");
+            let path = dest.join(&file);
+            fs::rename(source.join(file), &path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+        }
+    }
+    builder.close()?;
+    Ok(())
 }
 
 pub fn seal(digest: &str) -> Result<()> {

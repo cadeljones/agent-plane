@@ -98,12 +98,24 @@ fn configure_runtime(
                 let mut hash = Sha256::new();
                 std::io::copy(&mut File::open(dest)?, &mut hash)?;
                 config["sandbox_sha256"] = format!("{:x}", hash.finalize()).into();
+                config["sandbox_base"] = json!(true);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e).context("checking sandbox.tar"),
         }
     }
-    write(&runtime.join("runtime.json"), config)
+    let prepare = config["sandbox_base"] == true;
+    write(&runtime.join("runtime.json"), config)?;
+    if prepare {
+        let executable = runtime.with_file_name("ap-runtime");
+        crate::run(
+            crate::command(root, executable)
+                .arg(runtime)
+                .arg("prepare-sandbox-base"),
+        )
+        .context("preparing the bundled sandbox base")?;
+    }
+    Ok(())
 }
 
 fn stage_artifact(bundle: &Path, dest: &Path, role: &str) -> Result<()> {

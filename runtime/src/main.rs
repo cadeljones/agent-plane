@@ -365,19 +365,19 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         "invalid runtime configuration"
     );
     let mode = args.next();
-    if mode
-        .as_deref()
-        .is_some_and(|mode| mode == "seal-sandbox-base")
+    if let Some(action @ ("prepare-sandbox-base" | "seal-sandbox-base")) =
+        mode.as_deref().and_then(|s| s.to_str())
     {
-        ensure!(
-            args.next().is_none(),
-            "unexpected seal-sandbox-base arguments"
-        );
+        ensure!(args.next().is_none(), "unexpected {action} arguments");
         let lock = File::create("runtime.lock")?;
         lock.try_lock()
             .context("another runtime owns this directory")?;
         engine::check_version(&config.smolvm)?;
-        return base::seal(config.prepared_image_digest()?);
+        let digest = config.prepared_image_digest()?;
+        if action == "prepare-sandbox-base" {
+            base::prepare(&config, digest)?;
+        }
+        return base::seal(digest);
     }
     let key = VerifyingKey::from_public_key_pem(&fs::read_to_string("broker.pem")?)?;
     if let Some(mode) = mode {
