@@ -304,28 +304,7 @@ impl Appliance {
         services.upgrade(self, role, bundle, running)
     }
 
-    pub fn task_start(&self, role: &str) -> Result<Option<String>> {
-        let allocations = self.api(&format!("/v1/job/ap-{role}/allocations"), false)?;
-        let running = allocations
-            .as_array()
-            .context("invalid Nomad allocation list")?
-            .iter()
-            .find(|a| a["DesiredStatus"] == "run" && a["TaskStates"][role]["State"] == "running");
-        Ok(running
-            .and_then(|a| a["TaskStates"][role]["StartedAt"].as_str())
-            .map(str::to_owned))
-    }
-
-    pub fn registered(&self, name: &str) -> Result<bool> {
-        let jobs = self.api("/v1/jobs", false)?;
-        Ok(jobs
-            .as_array()
-            .context("invalid Nomad job list")?
-            .iter()
-            .any(|job| job["ID"] == name))
-    }
-
-    pub fn job(&self, args: &[&str]) -> Result<()> {
+    fn job(&self, args: &[&str]) -> Result<()> {
         run(command(&self.root, self.root.join("bin/nomad"))
             .env("NOMAD_ADDR", self.address())
             .env("NOMAD_CACERT", self.root.join("tls/nomad-agent-ca.pem"))
@@ -531,6 +510,57 @@ impl Appliance {
             .context("missing Nomad HTTP status")?;
         ensure!(status == "200", "unexpected Nomad HTTP status {status}");
         Ok(serde_json::from_str(body)?)
+    }
+}
+
+pub trait Jobs {
+    fn registered(&self, role: &str) -> Result<bool>;
+    fn submit(&self, role: &str, path: &Path) -> Result<()>;
+    fn stop_job(&self, role: &str) -> Result<()>;
+    fn restart(&self, role: &str) -> Result<Option<String>>;
+    fn task_start(&self, role: &str) -> Result<Option<String>>;
+}
+
+impl Jobs for Appliance {
+    fn registered(&self, role: &str) -> Result<bool> {
+        let name = format!("ap-{role}");
+        let jobs = self.api("/v1/jobs", false)?;
+        Ok(jobs
+            .as_array()
+            .context("invalid Nomad job list")?
+            .iter()
+            .any(|job| job["ID"] == name))
+    }
+
+    fn submit(&self, _role: &str, path: &Path) -> Result<()> {
+        self.job(&[
+            "run",
+            "-detach",
+            "-json",
+            path.to_str().context("invalid job path")?,
+        ])
+    }
+
+    fn stop_job(&self, role: &str) -> Result<()> {
+        self.job(&["stop", "-purge", &format!("ap-{role}")])
+    }
+
+    fn restart(&self, role: &str) -> Result<Option<String>> {
+        let previous = self.task_start(role)?;
+        self.job(&["restart", "-yes", &format!("ap-{role}")])?;
+        Ok(previous)
+    }
+
+    fn task_start(&self, role: &str) -> Result<Option<String>> {
+        let allocations = self.api(&format!("/v1/job/ap-{role}/allocations"), false)?;
+        let running = allocations
+            .as_array()
+            .context("invalid Nomad allocation list")?
+            .iter()
+            .find(|a| a["DesiredStatus"] == "run" && a["TaskStates"][role]["State"] == "running");
+        Ok(running
+            .and_then(|a| a["TaskStates"][role]["StartedAt"].as_str())
+            .map(str::to_owned))
     }
 }
 

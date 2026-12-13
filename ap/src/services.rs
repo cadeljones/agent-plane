@@ -2,7 +2,7 @@ use crate::{
     client,
     hosted::{Hosted, Models, RUNTIME_HOST_KEY},
     inference::{GATEWAY_SOCKET, GATEWAY_TOKEN, Inference, ProviderKey},
-    nomad::Appliance,
+    nomad::Jobs,
     preview_ingress,
     preview_install::{BROWSER_SOCKET, PREVIEW_SOCKET, Preview, pulse_token, require_socket},
     worker::{Enrollment, Worker},
@@ -168,7 +168,23 @@ impl Services {
         }))
     }
 
-    fn roles(&self) -> Vec<&'static str> {
+    pub fn require_remote(&self) -> Result<()> {
+        ensure!(
+            matches!(self.placement, Placement::Remote(_)),
+            "existing Nomad requires --worker on an isolated compute host"
+        );
+        Ok(())
+    }
+
+    pub fn require_worker(&self) -> Result<()> {
+        ensure!(
+            matches!(self.placement, Placement::Worker),
+            "not a dedicated runtime installation"
+        );
+        Ok(())
+    }
+
+    pub fn roles(&self) -> Vec<&'static str> {
         if matches!(self.placement, Placement::Worker) {
             return vec!["runtime"];
         }
@@ -700,7 +716,7 @@ impl Services {
         Ok(())
     }
 
-    pub fn start(&self, appliance: &Appliance, node: Uuid) -> Result<()> {
+    pub fn start(&self, appliance: &impl Jobs, node: Uuid) -> Result<()> {
         let home = self
             .dir
             .parent()
@@ -723,14 +739,8 @@ impl Services {
             worker.enroll(&self.dir)?;
         }
         for role in self.roles() {
-            if !appliance.registered(&format!("ap-{role}"))? {
-                let spec = self.write_job(role, node)?;
-                appliance.job(&[
-                    "run",
-                    "-detach",
-                    "-json",
-                    spec.to_str().context("invalid job path")?,
-                ])?;
+            if !appliance.registered(role)? {
+                appliance.submit(role, &self.write_job(role, node)?)?;
             }
             self.check(role, READY_TIMEOUT)?;
         }
@@ -739,7 +749,7 @@ impl Services {
 
     pub fn upgrade(
         &self,
-        appliance: &Appliance,
+        appliance: &impl Jobs,
         role: &str,
         bundle: &Path,
         running: bool,
@@ -754,36 +764,15 @@ impl Services {
                 "upgrade {role} on the worker host"
             );
             ensure!(!running, "stop the appliance before replacing {role}");
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(self.dir.join("runtime/runtime.lock"))?;
-            lock.try_lock()
-                .context("cannot acquire the runtime lock; check for a surviving runtime")?;
-            self.require_idle()?;
-            if role == "harnesses" {
-                Hosted::upgrade_runtime_assets(bundle, &self.dir)?;
-            } else {
-                stage_artifact(bundle, &self.dir, role)?;
-            }
-            println!("{role}: staged for next start");
-            return Ok(());
+            return self.upgrade_compute(role, bundle);
         }
-        let previous = if running {
-            appliance.task_start(role)?
-        } else {
-            None
-        };
         stage_artifact(bundle, &self.dir, role)?;
         if !running {
             println!("{role}: staged for next start");
             return Ok(());
         }
-        appliance
-            .job(&["restart", "-yes", &format!("ap-{role}")])
+        let previous = appliance
+            .restart(role)
             .with_context(|| format!("{role} replaced on disk; restart failed"))?;
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -797,6 +786,30 @@ impl Services {
             );
             thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    pub fn upgrade_compute(&self, role: &str, bundle: &Path) -> Result<()> {
+        ensure!(
+            matches!(role, "runtime" | "harnesses"),
+            "expected runtime or harnesses"
+        );
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.dir.join("runtime/runtime.lock"))?;
+        lock.try_lock()
+            .context("cannot acquire the runtime lock; check for a surviving runtime")?;
+        self.require_idle()?;
+        if role == "harnesses" {
+            Hosted::upgrade_runtime_assets(bundle, &self.dir)?;
+        } else {
+            stage_artifact(bundle, &self.dir, role)?;
+        }
+        println!("{role}: staged for next start");
+        Ok(())
     }
 
     pub fn status(&self) -> Result<()> {
@@ -820,15 +833,14 @@ impl Services {
         Ok(())
     }
 
-    pub fn stop(&self, appliance: &Appliance) -> Result<()> {
+    pub fn stop(&self, appliance: &impl Jobs) -> Result<()> {
         self.require_idle()?;
         for role in self.roles().into_iter().rev() {
-            let name = format!("ap-{role}");
-            if appliance.registered(&name)? {
+            if appliance.registered(role)? {
                 if role == "runtime" {
                     self.require_idle()?;
                 }
-                appliance.job(&["stop", "-purge", &name])?;
+                appliance.stop_job(role)?;
             }
         }
         Ok(())
