@@ -20,10 +20,51 @@ pub struct Lease {
     pub iat: u64,
     pub exp: u64,
     pub repository: String,
+    #[serde(default, deserialize_with = "present")]
     pub command: Option<String>,
+    #[serde(default, deserialize_with = "object")]
     pub workspace: Option<Workspace>,
+    #[serde(default, deserialize_with = "object")]
+    pub snapshot: Option<Snapshot>,
     pub cpus: u8,
     pub memory_mib: u32,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+fn object<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
+        .map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub project: String,
+    pub compartment: String,
+    pub build: bool,
+}
+
+fn valid_scope(project: &str, compartment: &str) -> bool {
+    [project, compartment]
+        .iter()
+        .all(|s| !s.trim().is_empty() && s.len() <= 256)
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -41,9 +82,7 @@ impl Workspace {
     fn validate(&self, placement: &str) -> bool {
         valid_id(&self.id)
             && valid_id(&self.session_id)
-            && [&self.project, &self.compartment]
-                .iter()
-                .all(|s| !s.trim().is_empty() && s.len() <= 256)
+            && valid_scope(&self.project, &self.compartment)
             && self.token_sha256.len() == 64
             && self
                 .token_sha256
@@ -158,13 +197,24 @@ impl Lease {
             "invalid repository"
         );
         ensure!(
-            match (&lease.command, &lease.workspace) {
-                (Some(command), None) =>
-                    !command.trim().is_empty() && !command.contains('\0') && command.len() <= 32768,
-                (None, Some(space)) => space.validate(&lease.sub),
-                _ => false,
-            },
-            "expected one command or workspace"
+            lease
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| valid_scope(&s.project, &s.compartment))
+                && match (
+                    &lease.command,
+                    &lease.workspace,
+                    lease.snapshot.as_ref().map(|s| s.build)
+                ) {
+                    (Some(command), None, None | Some(false)) =>
+                        !command.trim().is_empty()
+                            && !command.contains('\0')
+                            && command.len() <= 32768,
+                    (None, Some(space), None) => space.validate(&lease.sub),
+                    (None, None, Some(true)) => true,
+                    _ => false,
+                },
+            "expected one command, workspace or snapshot build"
         );
         wait_for_issue(lease.iat).await?;
         Ok(lease)

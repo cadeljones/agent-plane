@@ -691,6 +691,8 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     let engine = PathBuf::from(env::var_os("AP_RUNTIME_SMOLVM").context("missing smolvm path")?);
     ensure!(engine.is_absolute(), "invalid smolvm path");
     let is_workspace = job.join("workspace").try_exists()?;
+    let snapshot = job.join("snapshot").try_exists()?;
+    let scoped = job.join("scoped").try_exists()?;
     let harness = job.join("harness").try_exists()?;
     let gate = File::open(job.join("gate"))?;
     if preview {
@@ -707,7 +709,7 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
-    } else if is_workspace || worker {
+    } else if is_workspace || snapshot || scoped || worker {
         gate.lock()?;
     } else {
         gate.try_lock()?;
@@ -719,12 +721,19 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     );
     claim.engine.open(&State::path(job))?;
     ensure!(
-        boot || is_workspace == workspace_cli,
+        boot || scoped || (is_workspace || snapshot) == workspace_cli,
         "engine operation does not match claim"
     );
-    if is_workspace {
-        ensure!(supervisor_live(job)?, "workspace supervisor lost");
-        let disk = workspace::open_vm(job)?;
+    if !is_workspace {
+        ensure!(!preview && slot.is_none(), "preview requires workspace");
+    }
+    if is_workspace || snapshot || (scoped && workspace_cli) {
+        ensure!(supervisor_live(job)?, "sandbox supervisor lost");
+        let disk = if is_workspace {
+            workspace::open_vm(job)?
+        } else {
+            State::path(job)
+        };
         if workspace_cli {
             ensure!(
                 args.get(2..6)
@@ -771,7 +780,7 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
             deadline
         } else {
             match op {
-                "exec" => SystemTime::now() + Duration::from_secs(120),
+                "exec" if is_workspace => SystemTime::now() + Duration::from_secs(120),
                 "stop" => SystemTime::now() + Duration::from_secs(15),
                 _ => deadline,
             }
