@@ -23,6 +23,7 @@ use std::{
 use uuid::Uuid;
 
 const SESSIONS: &str = "/v1/sessions";
+const DEFERRED_LOCK: &str = "session-deferred.lock";
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -55,6 +56,20 @@ impl Interface {
             Self::Rpc => "rpc",
             Self::StreamJson => "stream-json",
         }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "tui" => Ok(Self::Tui),
+            "rpc" => Ok(Self::Rpc),
+            "stream-json" => Ok(Self::StreamJson),
+            _ => bail!("--interface must be tui, rpc or stream-json"),
+        }
+    }
+
+    fn structured(self) -> Result<Self> {
+        ensure!(self != Self::Tui, "--interface must be rpc or stream-json");
+        Ok(self)
     }
 }
 
@@ -89,6 +104,18 @@ impl Selection {
             "client.json model for {} does not match the session model",
             self.harness.name()
         );
+        Ok(())
+    }
+
+    fn require_interface(&self, expected: Option<Interface>) -> Result<()> {
+        if let Some(expected) = expected {
+            ensure!(
+                self.interface == expected,
+                "session interface is {}; expected {}",
+                self.interface.name(),
+                expected.name()
+            );
+        }
         Ok(())
     }
 
@@ -199,35 +226,46 @@ pub enum SessionCommand<'a> {
         repository: &'a str,
         harness: &'a str,
         interface: &'a str,
+        defer: bool,
     },
     List,
-    Resume(&'a str),
+    Resume(&'a str, Option<&'a str>),
     Abandon(&'a str),
     Suspend(&'a str),
+    Discard(&'a str),
 }
 
 impl<'a> SessionCommand<'a> {
     pub fn parse(args: &'a [String]) -> Option<Self> {
         match args {
             [verb] if verb == "sessions" => Some(Self::List),
-            [verb, id] if verb == "resume" && valid_id(id) => Some(Self::Resume(id)),
+            [verb, id] if verb == "resume" && valid_id(id) => Some(Self::Resume(id, None)),
+            [verb, id, flag, interface]
+                if verb == "resume" && valid_id(id) && flag == "--interface" =>
+            {
+                Some(Self::Resume(id, Some(interface)))
+            }
             [verb, id, flag] if verb == "resume" && valid_id(id) && flag == "--abandon" => {
                 Some(Self::Abandon(id))
             }
             [verb, id] if verb == "suspend" && valid_id(id) => Some(Self::Suspend(id)),
+            [verb, id] if verb == "discard" && valid_id(id) => Some(Self::Discard(id)),
             [verb, rest @ ..] if verb == "new" => {
-                let (options, []) = rest.as_chunks::<2>() else {
-                    return None;
-                };
+                let mut options = rest.iter();
                 let (mut repository, mut harness, mut interface) = (None, None, None);
-                for [flag, value] in options {
+                let mut defer = false;
+                while let Some(flag) = options.next() {
                     let slot = match flag.as_str() {
                         "--github" => &mut repository,
                         "--harness" => &mut harness,
                         "--interface" => &mut interface,
+                        "--defer" if !defer => {
+                            defer = true;
+                            continue;
+                        }
                         _ => return None,
                     };
-                    if slot.replace(value.as_str()).is_some() {
+                    if slot.replace(options.next()?.as_str()).is_some() {
                         return None;
                     }
                 }
@@ -235,6 +273,7 @@ impl<'a> SessionCommand<'a> {
                     repository: repository?,
                     harness: harness?,
                     interface: interface.unwrap_or("tui"),
+                    defer,
                 })
             }
             _ => None,
@@ -250,6 +289,11 @@ struct PendingSession {
 
 #[derive(Deserialize, Serialize)]
 enum Stage {
+    Deferred {
+        session_id: String,
+        bindings: LaunchBindings,
+        selection: Selection,
+    },
     Workspace {
         bindings: LaunchBindings,
         selection: Selection,
@@ -331,6 +375,72 @@ impl SignedSession {
 
 fn pending_name(id: &str) -> String {
     format!("session-{id}-pending.json")
+}
+
+fn save_deferred(
+    home: &ClientHome,
+    config: &ClientConfig,
+    id: &str,
+    selection: Selection,
+) -> Result<()> {
+    let lock = lock_pending(home, DEFERRED_LOCK, "deferred session transition")?;
+    let output = json!({
+        "session_id": id,
+        "model_id": selection.model_id,
+        "harness": selection.harness,
+        "interface": selection.interface,
+    });
+    save_pending(
+        home,
+        &pending_name(id),
+        &PendingSession {
+            dispatcher_url: config.dispatcher_url.clone(),
+            stage: Stage::Deferred {
+                session_id: id.to_owned(),
+                bindings: config.launch_bindings(),
+                selection,
+            },
+        },
+        false,
+    )?;
+    drop(lock);
+    writeln!(io::stdout().lock(), "{output}")?;
+    Ok(())
+}
+
+fn load_deferred(
+    home: &ClientHome,
+    config: &ClientConfig,
+    id: &str,
+    file: &str,
+) -> Result<(LaunchBindings, Selection)> {
+    let pending: PendingSession =
+        load_pending(home, file)?.context("no deferred session intent")?;
+    let Stage::Deferred {
+        session_id,
+        bindings,
+        selection,
+    } = pending.stage
+    else {
+        bail!("session is not a never-started deferred intent");
+    };
+    ensure!(session_id == id, "invalid deferred session ID");
+    ensure!(
+        pending.dispatcher_url == config.dispatcher_url,
+        "client.json Dispatcher URL has changed"
+    );
+    bindings.require_configured(config)?;
+    selection.validate()?;
+    selection.interface.structured()?;
+    selection.require_configured(config)?;
+    Ok((bindings, selection))
+}
+
+fn discard(home: &ClientHome, config: &ClientConfig, id: &str) -> Result<()> {
+    let _lock = lock_pending(home, DEFERRED_LOCK, "deferred session transition")?;
+    let file = pending_name(id);
+    load_deferred(home, config, id, &file)?;
+    clear_pending(home, &file)
 }
 
 fn get_session(
@@ -715,17 +825,40 @@ fn resume(
     config: &ClientConfig,
     dispatcher: &Dispatcher,
     id: &str,
+    expected: Option<Interface>,
 ) -> Result<(HostedSession, Attachment)> {
-    if let Some(pending) = load_pending::<PendingSession>(home, &pending_name(id))? {
+    let file = pending_name(id);
+    if let Some(pending) = load_pending::<PendingSession>(home, &file)? {
         ensure!(
             pending.dispatcher_url == config.dispatcher_url,
             "client.json Dispatcher URL has changed"
         );
         return match pending.stage {
+            Stage::Deferred { .. } => {
+                let lock = lock_pending(home, DEFERRED_LOCK, "deferred session transition")?;
+                let (bindings, selection) = load_deferred(home, config, id, &file)?;
+                selection.require_interface(expected)?;
+                save_pending(
+                    home,
+                    &file,
+                    &PendingSession {
+                        dispatcher_url: pending.dispatcher_url,
+                        stage: Stage::Workspace {
+                            bindings,
+                            selection: selection.clone(),
+                        },
+                    },
+                    true,
+                )?;
+                drop(lock);
+                let receipt = initial_placement(home, config, dispatcher, id, selection, true)?;
+                Ok((receipt, Attachment::Fresh))
+            }
             Stage::Workspace {
                 bindings,
                 selection,
             } => {
+                selection.require_interface(expected)?;
                 bindings.require_configured(config)?;
                 let receipt = initial_placement(home, config, dispatcher, id, selection, false)?;
                 Ok((receipt, Attachment::Fresh))
@@ -734,6 +867,7 @@ fn resume(
                 ref placement,
                 ref body,
             } => {
+                placement.selection.require_interface(expected)?;
                 SignedSession::read(body, None)?.require_placement(placement, id, config)?;
                 placement.selection.terminal()?;
                 let receipt = submit_pending(home, config, dispatcher, pending, true)?;
@@ -744,6 +878,7 @@ fn resume(
     let mut current = get_session(dispatcher, id, REQUEST_LIMIT)
         .map_err(|error| error.for_operation("session lookup"))?;
     current.validate(id)?;
+    current.placement.selection.require_interface(expected)?;
     current.placement.selection.terminal()?;
     if matches!(current.status, Status::Starting | Status::Stopping) {
         current = wait_harness(
@@ -786,19 +921,28 @@ fn resume(
 pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<ExitCode> {
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
-    let dispatcher = Dispatcher::open(&home, &config)?;
-    let (id, selection) = match command {
+    let (id, selection, expected) = match command {
         SessionCommand::List => {
-            list(&dispatcher)?;
+            list(&Dispatcher::open(&home, &config)?)?;
             return Ok(ExitCode::SUCCESS);
         }
-        SessionCommand::Resume(id) | SessionCommand::Abandon(id) | SessionCommand::Suspend(id) => {
-            (id.to_owned(), None)
+        SessionCommand::Discard(id) => {
+            discard(&home, &config, id)?;
+            return Ok(ExitCode::SUCCESS);
         }
+        SessionCommand::Resume(id, expected) => (
+            id.to_owned(),
+            None,
+            expected
+                .map(|value| Interface::parse(value)?.structured())
+                .transpose()?,
+        ),
+        SessionCommand::Abandon(id) | SessionCommand::Suspend(id) => (id.to_owned(), None, None),
         SessionCommand::New {
             repository,
             harness,
             interface,
+            defer,
         } => {
             ensure!(
                 valid_repository(repository) && repository == config.repository,
@@ -809,22 +953,24 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
                 "claude" => Harness::Claude,
                 _ => bail!("--harness must be pi or claude"),
             };
-            let interface = match interface {
-                "tui" => Interface::Tui,
-                "rpc" => Interface::Rpc,
-                "stream-json" => Interface::StreamJson,
-                _ => bail!("--interface must be tui, rpc or stream-json"),
-            };
+            let interface = Interface::parse(interface)?;
             let selection = Selection {
                 harness,
                 interface,
                 model_id: configured_model(&config, harness)?.to_owned(),
             };
             selection.validate()?;
+            let id = Uuid::new_v4().simple().to_string();
+            if defer {
+                interface.structured()?;
+                save_deferred(&home, &config, &id, selection)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             selection.terminal()?;
-            (Uuid::new_v4().simple().to_string(), Some(selection))
+            (id, Some(selection), None)
         }
     };
+    let dispatcher = Dispatcher::open(&home, &config)?;
     writeln!(io::stderr().lock(), "Session: {id}")?;
     let lock = lock_pending(
         &home,
@@ -861,8 +1007,9 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             Attachment::Fresh,
         )
     } else {
-        resume(&home, &config, &dispatcher, &id)?
+        resume(&home, &config, &dispatcher, &id, expected)?
     };
+    receipt.placement.selection.require_interface(expected)?;
     receipt.report()?;
     if attachment != Attachment::Live {
         receipt = wait_harness(
