@@ -158,6 +158,9 @@ func (b *browser) proxy(w http.ResponseWriter, r *http.Request, id string, route
 			req.Header.Set("X-Forwarded-Proto", b.scheme)
 		},
 		ModifyResponse: func(res *http.Response) error {
+			if res.StatusCode < 100 {
+				return errors.New("invalid upstream status")
+			}
 			if res.StatusCode == http.StatusSwitchingProtocols {
 				if !websocketUpgrade(r.Header) || !websocketUpgrade(res.Header) {
 					return errors.New("unexpected protocol upgrade")

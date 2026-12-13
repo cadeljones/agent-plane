@@ -44,6 +44,7 @@ func TestProxySuppressesInformationalResponses(t *testing.T) {
 		{"final response", "HTTP/1.1 200 OK\r\nCache-Control: public\r\nReferrer-Policy: unsafe-url\r\nX-Content-Type-Options: bogus\r\nX-Frame-Options: SAMEORIGIN\r\n" +
 			"CDN-Cache-Control: public\r\nCloudflare-CDN-Cache-Control: public\r\nSurrogate-Control: max-age=3600\r\nContent-Length: 5\r\n\r\nhello", 200},
 		{"upstream failure", "", 502},
+		{"invalid status", "HTTP/1.1 099 Invalid\r\nContent-Length: 5\r\n\r\nhello", 502},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b, fixture, key := setup(t)
