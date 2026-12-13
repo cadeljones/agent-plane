@@ -514,6 +514,54 @@ fn preview_signs_only_operator_access_and_uses_the_configured_browser_origin() {
 }
 
 #[test]
+fn preview_list_needs_no_signing_key_and_binds_all_links_to_the_scoped_placement() {
+    let lab = Lab::new();
+    configure_preview(&lab, "https://preview.example.com");
+    let expiry = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 150;
+    let first = json!({"preview_id":PRIOR, "port":3000, "expires_at":expiry});
+    let next = json!({"preview_id":SESSION, "port":4000, "expires_at":expiry});
+    let list = |session: &str, sandbox: &str, previews: Value| {
+        let child = lab
+            .ap(&["preview", "list", SESSION, ID])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (request, body) = lab.request(&format!("GET /v1/workspaces/{SESSION}/{ID}/previews"));
+        assert!(body.is_empty());
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"session_id":session,"sandbox_id":sandbox,"previews":previews}),
+        );
+        lab.finish_without_another_request(child)
+    };
+    let found = list(SESSION, ID, json!([first, next]));
+    assert!(found.status.success(), "{found:?}");
+    assert_eq!(found.stdout, format!("3000 {expiry} https://{PRIOR}.preview.example.com/\n4000 {expiry} https://{SESSION}.preview.example.com/\n").as_bytes());
+    let empty = list(SESSION, ID, json!([]));
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    for output in [
+        list(PRIOR, ID, json!([first])),
+        list(SESSION, PRIOR, json!([first])),
+        list(SESSION, ID, json!([first, first])),
+        list(SESSION, ID, json!([first, [SESSION, 4000, expiry]])),
+        list(SESSION, ID, json!([first, {"preview_id":SESSION,"port":4000,"expires_at":1}])),
+        list(SESSION, ID, json!([first, {"preview_id":SESSION,"port":4000,"expires_at":expiry,"url":"https://elsewhere.test/"}])),
+        list(SESSION, ID, json!([first, {"preview_id":"evil.test","port":4000,"expires_at":expiry}])),
+        list(SESSION, ID, json!([first, {"preview_id":SESSION,"port":80,"expires_at":expiry}])),
+        list(SESSION, ID, json!((0..9).map(|i| json!({"preview_id":format!("{i:032x}"),"port":3000,"expires_at":expiry})).collect::<Vec<_>>())),
+    ] {
+        assert!(!output.status.success() && output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
 fn preview_login_is_local_and_bound_to_the_exact_preview_origin_and_challenge() {
     let lab = Lab::new();
     let key = lab.signing_key();

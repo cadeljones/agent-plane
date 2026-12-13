@@ -1,4 +1,6 @@
-use super::{ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, valid_id};
+use super::{
+    ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, REQUEST_LIMIT, valid_id,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signer;
@@ -16,6 +18,7 @@ const PREVIEWS: &str = "/v1/previews";
 
 pub enum Preview<'a> {
     Start(&'a str, &'a str, u16),
+    List(&'a str, &'a str),
     Revoke(&'a str, &'a str),
     Login(&'a str, &'a str),
 }
@@ -28,6 +31,11 @@ impl<'a> Preview<'a> {
             {
                 let port = port.parse::<u16>().ok()?;
                 (port >= 1024).then_some(Self::Start(session, sandbox, port))
+            }
+            [verb, session, sandbox]
+                if verb == "list" && valid_id(session) && valid_id(sandbox) =>
+            {
+                Some(Self::List(session, sandbox))
             }
             [verb, session, id] if verb == "revoke" && valid_id(session) && valid_id(id) => {
                 Some(Self::Revoke(session, id))
@@ -64,6 +72,22 @@ struct Connected {
 struct Revoked {
     preview_id: String,
     status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listing {
+    session_id: String,
+    sandbox_id: String,
+    previews: Vec<Box<serde_json::value::RawValue>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    preview_id: String,
+    port: u16,
+    expires_at: u64,
 }
 
 fn read_response<T: serde::de::DeserializeOwned>(
@@ -109,21 +133,63 @@ pub fn validate_preview_origin(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-fn origin(config: &ClientConfig, id: &str) -> Result<String> {
+fn preview_base(config: &ClientConfig) -> Result<&str> {
     let raw = config
         .preview_origin
         .as_deref()
         .context("previews are not configured")?;
     validate_preview_origin(raw)?;
-    Ok(raw.replacen("://", &format!("://{id}."), 1))
+    Ok(raw)
+}
+
+fn origin(base: &str, id: &str) -> String {
+    base.replacen("://", &format!("://{id}."), 1)
+}
+
+fn list(home: &ClientHome, config: &ClientConfig, session: &str, sandbox: &str) -> Result<()> {
+    let base = preview_base(config)?;
+    let dispatcher = Dispatcher::open(home, config)?;
+    let path = format!("/v1/workspaces/{session}/{sandbox}/previews");
+    let listing: Listing = read_response(dispatcher.get(&path, REQUEST_LIMIT))
+        .map_err(|error| error.for_operation("preview list"))?;
+    ensure!(
+        listing.session_id == session
+            && listing.sandbox_id == sandbox
+            && listing.previews.len() <= 8,
+        "invalid preview list"
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut ids = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for raw in listing.previews {
+        ensure!(raw.get().starts_with('{'), "invalid preview record");
+        let Grant {
+            preview_id,
+            port,
+            expires_at,
+        } = serde_json::from_str(raw.get())
+            .map_err(|_| anyhow::anyhow!("invalid preview record"))?;
+        ensure!(
+            valid_id(&preview_id)
+                && port >= 1024
+                && ids.insert(preview_id.clone())
+                && (now + 1..=now + 3600 + 2).contains(&expires_at),
+            "invalid or expired preview record"
+        );
+        let site = origin(base, &preview_id);
+        lines.push(format!("{port} {expires_at} {site}/\n"));
+    }
+    io::stdout().lock().write_all(lines.concat().as_bytes())?;
+    Ok(())
 }
 
 pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode> {
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
     match operation {
+        Preview::List(session, sandbox) => list(&home, &config, session, sandbox)?,
         Preview::Login(id, challenge) => {
-            let site = origin(&config, id)?;
+            let site = origin(preview_base(&config)?, id);
             let message = format!("ap-preview-view-v1\n{site}\n{challenge}");
             let proof = home.signing_key()?.sign(message.as_bytes());
             writeln!(
@@ -138,7 +204,7 @@ pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode
         }
         Preview::Start(session, sandbox, port) => {
             let id = Uuid::new_v4().simple().to_string();
-            let site = origin(&config, &id)?;
+            let site = origin(preview_base(&config)?, &id);
             let dispatcher = Dispatcher::open(&home, &config)?;
             let mut claims = config.bindings(60)?;
             claims["jti"] = json!(id);
