@@ -9,6 +9,7 @@ Rails.application.routes.draw do
     post "inference/messages", to: "inference#messages"
     resources :harnesses, only: %i[create show], constraints: {id: /[a-f0-9]{32}/} do
       post :suspend, on: :member
+      post :workspace, on: :member
     end
   end
   post "/v1/sandboxes", to: "sandboxes#create"
