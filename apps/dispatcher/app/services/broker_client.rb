@@ -3,7 +3,7 @@ require "json"
 
 class BrokerClient
   MAX_REPLY_BYTES = 4 * 1024 * 1024
-  COMMAND_STATUSES = %w[running exited expired].freeze
+  COMMAND_STATUSES = %w[running expired exited].freeze
   WORKSPACE_STATUSES = %w[starting running suspended archived exited expired].freeze
   LIFECYCLE_STATUSES = {
     "suspend" => %w[starting running suspended],

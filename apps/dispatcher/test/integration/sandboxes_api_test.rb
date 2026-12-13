@@ -187,10 +187,26 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
       reply 200, sandbox("expired")
       get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
       assert_response :ok
-      assert_equal sandbox("expired"), response.parsed_body
+      assert_equal sandbox("exited").merge(output), response.parsed_body
       assert_equal output, SandboxOperation.sole.output
       get PATH, headers: AUTH
-      assert_equal({"sandboxes" => [sandbox("expired")]}, response.parsed_body)
+      assert_equal({"sandboxes" => [sandbox("exited").merge(output)]}, response.parsed_body)
+    end
+  end
+
+  test "delayed command output supersedes provisional lease expiry" do
+    with_broker do
+      reply 200, sandbox("running")
+      submit(sign)
+      reply 200, sandbox("expired")
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_equal sandbox("expired"), response.parsed_body
+      completion = sandbox("exited").merge("exit_code" => 7, "stdout" => "done", "stderr" => "")
+      reply 200, completion
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_equal completion, response.parsed_body
+      get PATH, headers: AUTH
+      assert_equal({"sandboxes" => [completion]}, response.parsed_body)
     end
   end
 
