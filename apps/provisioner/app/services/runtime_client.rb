@@ -6,7 +6,10 @@ class RuntimeClient
   Response = Data.define(:status, :body, :content_type)
   PATH = "http://localhost/v1/sandboxes"
   HARNESSES_PATH = "http://localhost/v1/harnesses"
-  HARNESS_TRANSPORT = {debug: Logger.new(nil), body_threshold_size: Float::INFINITY}.freeze
+  HARNESS_TRANSPORT = {
+    debug: Logger.new(nil), body_threshold_size: Float::INFINITY, max_response_body_size: 4096,
+    http1_class: HarnessResponseHttp1, supported_compression_formats: ["identity"].freeze, decompress_response_body: false
+  }.freeze
 
   def initialize(configuration)
     @configuration = configuration

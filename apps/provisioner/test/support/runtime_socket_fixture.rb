@@ -38,6 +38,10 @@ module RuntimeSocketFixture
           @requests << [request_line, headers["authorization"], body]
           yield if block_given?
           next unless result
+          if result.respond_to?(:call)
+            result.call(client)
+            next
+          end
 
           status, payload = result
           encoded = payload.is_a?(String) ? payload : JSON.generate(payload)

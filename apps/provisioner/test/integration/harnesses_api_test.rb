@@ -159,6 +159,54 @@ class HarnessesApiTest < ActionDispatch::IntegrationTest
     refute_includes HarnessOperation.sole.attributes.values.map(&:to_s).join, @lease
   end
 
+  test "rejects oversized harness success and error replies without recording them" do
+    success = JSON.generate(harness_id: HARNESS_ID, status: "running")
+    error = JSON.generate(lease: @lease, private_output: "runtime-private-output")
+    serve([200, success.ljust(4097)], [409, error.ljust(4097)],
+      chunked_reply(200, success.ljust(2048), " " * 2049), chunked_reply(409, error.ljust(2048), " " * 2049),
+      chunked_reply(200, success.ljust(2048), " " * 2048))
+
+    log = StringIO.new
+    logger = ActiveSupport::Logger.new(log)
+    Rails.logger.broadcast_to(logger)
+    4.times do
+      submit
+      assert_response :bad_gateway
+      assert_equal({"error" => "runtime_unavailable"}, response.parsed_body)
+      operation = HarnessOperation.sole
+      assert_nil operation.response_status
+      assert_nil operation.response_body
+      assert_nil operation.dispatch_deadline
+      refute_includes operation.attributes.values.map(&:to_s).join, @lease
+      received_request
+    end
+    submit
+    assert_response :ok
+    assert_equal success, response.body
+    assert_equal success, HarnessOperation.sole.response_body
+    received_request
+
+    assert_includes log.string, "Host runtime request failed: runtime_unavailable"
+    refute_includes log.string, @lease
+    refute_includes log.string, "runtime-private-output"
+  ensure
+    Rails.logger.stop_broadcasting_to(logger) if logger
+  end
+
+  test "closes the connection before reading a chunk declared larger than the harness limit" do
+    peer_closed = Queue.new
+    serve(lambda do |client|
+      client.write("HTTP/1.1 200 Response\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1001\r\n")
+      peer_closed << (IO.select([client], nil, nil, 2) && client.read(1).nil?)
+    end)
+
+    submit
+    assert_response :bad_gateway
+    assert_equal({"error" => "runtime_unavailable"}, response.parsed_body)
+    assert peer_closed.pop(timeout: 3), "provisioner waited for the oversized chunk body"
+    assert_nil HarnessOperation.sole.response_body
+  end
+
   test "concurrent retries do not dispatch while the first harness request is in flight" do
     release = Queue.new
     serve([200, {harness_id: HARNESS_ID, status: "starting"}]) { release.pop }
@@ -180,6 +228,13 @@ class HarnessesApiTest < ActionDispatch::IntegrationTest
   end
 
   private
+
+  def chunked_reply(status, *chunks)
+    lambda do |client|
+      body = chunks.map { |chunk| "#{chunk.bytesize.to_s(16)}\r\n#{chunk}\r\n" }.join
+      client.write("HTTP/1.1 #{status} Response\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n#{body}0\r\n\r\n")
+    end
+  end
 
   def submit(lease = @lease)
     post PATH, params: JSON.generate(lease: lease), headers: broker_headers
