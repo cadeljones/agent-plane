@@ -110,7 +110,7 @@ struct Guest {
     smolvm: PathBuf,
     state: PathBuf,
     job: PathBuf,
-    token: String,
+    token: Option<String>,
     deadline: SystemTime,
     busy: Mutex<()>,
 }
@@ -273,7 +273,7 @@ impl Guest {
             .deadline
             .duration_since(SystemTime::now())?
             .as_secs()
-            .min(120);
+            .min(if self.token.is_some() { 120 } else { 3600 });
         ensure!(left > 0, "workspace lease expiring");
         let mut child = self
             .command("exec")
@@ -301,52 +301,124 @@ impl Guest {
         })
     }
 
-    async fn prepare(&self, lease: &Lease, space: &Workspace) -> Result<()> {
-        if space.resume_from.is_none() {
-            self.manage(
-                "create",
+    async fn create(&self, lease: &Lease, restore: bool) -> Result<()> {
+        self.manage(
+            "create",
+            &[
+                "--image",
+                machine::IMAGE,
+                "--block-private",
+                "--allow-host",
+                "github.com",
+                "--storage",
+                "2",
+                "--overlay",
+                "2",
+                "--cpus",
+                &lease.cpus.to_string(),
+                "--mem",
+                &lease.memory_mib.to_string(),
+                "--",
+                "/bin/sleep",
+                "infinity",
+            ],
+        )
+        .await?;
+
+        if restore {
+            crate::snapshot::restore(&self.job, &self.state, lease)?;
+        }
+        Ok(())
+    }
+
+    async fn checkout(&self, lease: &Lease) -> Result<()> {
+        let checkout = self
+            .exec(
+                "/",
                 &[
-                    "--image",
-                    machine::IMAGE,
-                    "--block-private",
-                    "--allow-host",
-                    "github.com",
-                    "--storage",
-                    "2",
-                    "--overlay",
-                    "2",
-                    "--cpus",
-                    &lease.cpus.to_string(),
-                    "--mem",
-                    &lease.memory_mib.to_string(),
-                    "--",
-                    "/bin/sleep",
-                    "infinity",
+                    "git",
+                    "clone",
+                    "--quiet",
+                    "--depth",
+                    "1",
+                    &format!("https://github.com/{}.git", lease.repository),
+                    REPO,
                 ],
+                vec![],
             )
             .await?;
-        }
+        ensure!(checkout.exit_code == 0, "checkout failed");
+
+        Ok(())
+    }
+
+    async fn refresh(&self, lease: &Lease) -> Result<String> {
+        let result = self
+            .exec(
+                REPO,
+                &[
+                    "/bin/sh",
+                    "-ec",
+                    r#"head=$(git ls-remote --symref "$1" HEAD)
+branch=$(printf '%s\n' "$head" | awk '$1 == "ref:" && $3 == "HEAD" && sub("^refs/heads/", "", $2) { print $2 }')
+git check-ref-format --branch "$branch" >/dev/null
+previous=$(git branch --show-current)
+if test -n "$previous" && test "$previous" != "$branch"; then
+    git update-ref -d "refs/remotes/origin/$previous"
+    git branch -M "$branch"
+fi
+tracking="refs/remotes/origin/$branch"
+refspec="+refs/heads/$branch:$tracking"
+git fetch --quiet --no-tags --depth 1 "$1" "$refspec"
+new=$(git rev-parse --verify "$tracking^{commit}")
+git config --replace-all remote.origin.fetch "$refspec"
+git symbolic-ref refs/remotes/origin/HEAD "$tracking"
+if test "$(git branch --show-current)" != "$branch" || test "$(git rev-parse HEAD)" != "$new"; then
+    git checkout --quiet --force -B "$branch" "$new" --
+fi
+git branch --set-upstream-to="$tracking" "$branch" >/dev/null
+printf '%s\n' "$new""#,
+                    "sh",
+                    &format!("https://github.com/{}.git", lease.repository),
+                ],
+                vec![],
+            )
+            .await?;
+        checked_commit(result)
+    }
+
+    async fn prepare(&self, lease: &Lease, space: &Workspace, scope: &str) -> Result<()> {
+        let fresh = space.resume_from.is_none();
+        let base = if fresh {
+            let base = crate::snapshot::pin(&self.job, &self.state, scope, lease)?;
+            self.create(lease, base.is_some()).await?;
+            base
+        } else {
+            None
+        };
         self.manage("start", &[]).await?;
-        if space.resume_from.is_none() {
-            let checkout = self
-                .exec(
-                    "/",
-                    &[
-                        "git",
-                        "clone",
-                        "--quiet",
-                        "--depth",
-                        "1",
-                        &format!("https://github.com/{}.git", lease.repository),
-                        REPO,
-                    ],
-                    vec![],
-                )
-                .await?;
-            ensure!(checkout.exit_code == 0, "checkout failed");
-            self.hook(".agents/setup").await?;
+        if fresh {
+            let changed = if let Some(commit) = base {
+                self.refresh(lease).await? != commit
+            } else {
+                self.checkout(lease).await?;
+                true
+            };
+            if changed {
+                self.hook(".agents/setup").await?;
+            }
         }
         self.hook(".agents/resume").await
+    }
+
+    async fn stop(&self) -> Result<()> {
+        if engine::vm_live(&self.job)? {
+            self.manage("stop", &[]).await?;
+            while engine::vm_live(&self.job)? {
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+        Ok(())
     }
 
     async fn hook(&self, path: &str) -> Result<()> {
@@ -379,7 +451,8 @@ async fn tool(
         .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let hash = format!("{:x}", Sha256::digest(token));
-    if values.next().is_some() || !bool::from(hash.as_bytes().ct_eq(guest.token.as_bytes())) {
+    let expected = guest.token.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
+    if values.next().is_some() || !bool::from(hash.as_bytes().ct_eq(expected.as_bytes())) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let _lock = guest.busy.try_lock().map_err(|_| StatusCode::CONFLICT)?;
@@ -656,19 +729,116 @@ pub fn cleanup(job: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) -> Result<()> {
+fn checked_commit(output: Output) -> Result<String> {
+    let commit = output.stdout.trim();
+    ensure!(
+        output.exit_code == 0 && crate::snapshot::valid_commit(commit),
+        "cannot resolve repository commit"
+    );
+    Ok(commit.to_owned())
+}
+
+pub async fn standalone(
+    job: &Path,
+    smolvm: &Path,
+    lease: &Lease,
+    scope: &str,
+    base: Option<String>,
+) -> Result<Output> {
+    let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
+    let guest = Guest {
+        smolvm: smolvm.to_owned(),
+        state: engine::State::path(job),
+        job: job.to_owned(),
+        token: None,
+        deadline,
+        busy: Mutex::new(()),
+    };
+    let run = async {
+        guest.create(lease, base.is_some()).await?;
+        guest.manage("start", &[]).await?;
+        let work = async {
+            let commit = if base.is_some() {
+                guest.refresh(lease).await?
+            } else {
+                guest.checkout(lease).await?;
+                checked_commit(
+                    guest
+                        .exec(REPO, &["git", "rev-parse", "HEAD"], vec![])
+                        .await?,
+                )?
+            };
+            let output = if let Some(command) = &lease.command {
+                let setup = if base.as_ref() == Some(&commit) {
+                    ""
+                } else {
+                    ".agents/setup"
+                };
+                guest
+                    .exec(
+                        REPO,
+                        &[
+                            "/bin/sh",
+                            "-ec",
+                            machine::START,
+                            "sh",
+                            "",
+                            &command.len().to_string(),
+                            setup,
+                        ],
+                        command.as_bytes().to_vec(),
+                    )
+                    .await?
+            } else {
+                guest
+                    .exec(
+                        REPO,
+                        &[
+                            "/bin/sh",
+                            "-ec",
+                            r#"if test -f .agents/setup; then .agents/setup </dev/null; fi; sync"#,
+                        ],
+                        vec![],
+                    )
+                    .await?
+            };
+            Ok::<_, anyhow::Error>((commit, output))
+        }
+        .await;
+        ensure!(engine::vm_live(job)?, "sandbox stopped before shutdown");
+        guest.stop().await?;
+        let (commit, output) = work?;
+        if lease.command.is_none() && output.exit_code == 0 {
+            crate::snapshot::seal(job, lease, scope, &commit)?;
+        }
+        Ok(output)
+    };
+    tokio::select! {
+        biased;
+        _=machine::expiry(deadline)=>Ok(Output::failure("compute lease expired")),
+        result=run=>result,
+    }
+}
+
+pub async fn run(
+    job: &Path,
+    smolvm: &Path,
+    lease: &Lease,
+    space: &Workspace,
+    scope: &str,
+) -> Result<()> {
     let state = acquire(job, lease, space)?;
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let guest = Arc::new(Guest {
         smolvm: smolvm.to_owned(),
         state,
         job: job.to_owned(),
-        token: space.token_sha256.clone(),
+        token: Some(space.token_sha256.clone()),
         deadline,
         busy: Mutex::new(()),
     });
     let serve = async {
-        guest.prepare(lease, space).await?;
+        guest.prepare(lease, space, scope).await?;
         let endpoint = tool_socket(job)?;
         fs::create_dir_all(endpoint.parent().context("missing tools directory")?)?;
         let listener = UnixListener::bind(&endpoint)?;
@@ -695,12 +865,7 @@ pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) ->
     };
     let run = async {
         let result = serve.await;
-        if engine::vm_live(job)? {
-            guest.manage("stop", &[]).await?;
-            while engine::vm_live(job)? {
-                sleep(Duration::from_millis(25)).await;
-            }
-        }
+        guest.stop().await?;
         result
     };
     tokio::select! {

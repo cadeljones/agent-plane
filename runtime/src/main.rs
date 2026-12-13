@@ -4,6 +4,7 @@ mod lease;
 mod machine;
 mod preview;
 mod reservations;
+mod snapshot;
 mod workspace;
 
 use anyhow::{Context, Result, ensure};
@@ -156,16 +157,19 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
     let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
+    let scope = snapshot::scope(&lease, &runtime.key).map_err(internal)?;
     let allocation = Allocation {
         sub: &lease.sub,
         jti: &lease.jti,
         exp: lease.exp,
         cpus: lease.cpus,
         memory_mib: lease.memory_mib,
-        kind: lease
-            .workspace
-            .as_ref()
-            .map_or(Kind::Command, |w| Kind::Workspace(&w.id)),
+        kind: match (&lease.workspace, &lease.snapshot, &scope) {
+            (Some(w), _, _) => Kind::Workspace(&w.id),
+            (_, Some(s), Some(scope)) if s.build => Kind::Snapshot(scope),
+            (_, Some(_), _) => Kind::ScopedCommand,
+            _ => Kind::Command,
+        },
     };
     start(&runtime, allocation, body)?;
     let mut response = status(State(runtime), Path(lease.sub)).await?;
@@ -227,14 +231,21 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
         }
         let lease = Lease::verify(&signed, &key, &config.host_id).await?;
         ensure!(lease.sub == id, "lease does not match job");
-        if let Some(space) = &lease.workspace {
-            workspace::run(&job, &config.smolvm, &lease, space).await?;
-            Ok(Completion::suspended())
-        } else {
-            Ok(Completion::exited(
-                machine::run(&job, &config.smolvm, lease).await?,
-            ))
+        if let Some(scope) = snapshot::scope(&lease, &key)? {
+            if let Some(space) = &lease.workspace {
+                workspace::run(&job, &config.smolvm, &lease, space, &scope).await?;
+                return Ok(Completion::suspended());
+            }
+            let base = snapshot::pin(&job, &engine::State::path(&job), &scope, &lease)?;
+            if lease.command.is_none() || base.is_some() {
+                return Ok(Completion::exited(
+                    workspace::standalone(&job, &config.smolvm, &lease, &scope, base).await?,
+                ));
+            }
         }
+        Ok(Completion::exited(
+            machine::run(&job, &config.smolvm, lease).await?,
+        ))
     };
     let result = match start.await {
         Ok::<_, anyhow::Error>(result) => result,
@@ -298,7 +309,14 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let lock = File::create("runtime.lock")?;
     lock.try_lock()
         .context("another runtime owns this directory")?;
-    for dir in ["jobs", "pending", "spaces", "sessions", engine::IMAGE_CACHE] {
+    for dir in [
+        "jobs",
+        "pending",
+        "spaces",
+        "sessions",
+        "snapshots",
+        engine::IMAGE_CACHE,
+    ] {
         fs::create_dir_all(dir)?;
         ensure!(
             fs::symlink_metadata(dir)?.is_dir(),

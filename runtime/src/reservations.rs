@@ -75,6 +75,8 @@ pub struct Allocation<'a> {
 
 pub enum Kind<'a> {
     Command,
+    ScopedCommand,
+    Snapshot(&'a str),
     Workspace(&'a str),
     Harness(&'a str),
 }
@@ -173,6 +175,7 @@ fn stage_completion(job: &Path, claim: &Claim, result: &Completion) -> Result<()
 pub fn cancel_command(job: &Path, boot: &str) -> Result<(), StatusCode> {
     if !job.try_exists().map_err(internal)?
         || job.join("workspace").try_exists().map_err(internal)?
+        || job.join("snapshot").try_exists().map_err(internal)?
         || job.join("harness").try_exists().map_err(internal)?
     {
         return Err(StatusCode::NOT_FOUND);
@@ -226,6 +229,14 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
             return Ok(false);
         }
     }
+    let snapshot = job.join("snapshot").try_exists()?;
+    if result.output.exit_code != 0
+        && !pending.try_exists()?
+        && (snapshot || job.join("scoped").try_exists()?)
+        && !job.join("publishing").try_exists()?
+    {
+        stage_completion(job, claim, result)?;
+    }
     if same_boot && !workspace && !harness && engine::vm_live(job)? {
         if pending.try_exists()? {
             engine::stop_ephemeral_vmm(job)?;
@@ -233,7 +244,19 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
         return Ok(false);
     }
     if !pending.try_exists()? {
-        stage_completion(job, claim, result)?;
+        if snapshot {
+            if same_boot && !engine::guarded_cli_clean(job)? {
+                return Ok(false);
+            }
+            use crate::snapshot::Publication;
+            match crate::snapshot::complete(job, &result.output, claim.exp)? {
+                Publication::Busy => return Ok(false),
+                Publication::Failed => stage_completion(job, claim, result)?,
+                Publication::Finished(output) => stage_result(job, &Completion::exited(output))?,
+            }
+        } else {
+            stage_completion(job, claim, result)?;
+        }
     }
     if same_boot
         && !harness
@@ -383,6 +406,8 @@ fn prepare(
         Kind::Workspace(id) => Some(("workspace", id)),
         Kind::Harness(id) => Some(("harness", id)),
         Kind::Command => None,
+        Kind::ScopedCommand => Some(("scoped", "")),
+        Kind::Snapshot(scope) => Some(("snapshot", scope)),
     };
     if let Some((name, id)) = marker {
         fs::write(path.join(name), id)?;

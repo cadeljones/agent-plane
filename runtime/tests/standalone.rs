@@ -23,6 +23,8 @@ use tempfile::TempDir;
 
 #[path = "standalone/preview.rs"]
 mod preview;
+#[path = "standalone/snapshot.rs"]
+mod snapshot;
 
 const TOKEN: &str = "test-only-runtime-provisioner-service";
 const ID: &str = "11111111111111111111111111111111";

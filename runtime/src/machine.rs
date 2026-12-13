@@ -15,12 +15,14 @@ use tokio::{
 pub const IMAGE: &str =
     "buildpack-deps@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d";
 const LIMIT: usize = 256 * 1024;
-const START: &str = r#"cat >/tmp/ap-command
+pub const START: &str = r#"cat >/tmp/ap-command
 test "$(wc -c </tmp/ap-command)" = "$2"
-printf 'ap:guest-ready\n' >&2
-git clone --quiet --depth 1 "$1" /workspace/repo </dev/null
-cd /workspace/repo
-for hook in .agents/setup .agents/resume; do
+if test -n "$1"; then
+    printf 'ap:guest-ready\n' >&2
+    git clone --quiet --depth 1 "$1" /workspace/repo </dev/null
+    cd /workspace/repo
+fi
+for hook in "$3" .agents/resume; do
     if test -f "$hook"; then
         "$hook" </dev/null >&2 || {
             status=$?
@@ -123,6 +125,7 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
             "sh",
             &format!("https://github.com/{}.git", lease.repository),
             &command.len().to_string(),
+            ".agents/setup",
         ])
         .spawn()?;
 
