@@ -31,17 +31,25 @@ fn model<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     let model = String::deserialize(deserializer)?;
-    let mut bytes = model.bytes();
-    if model.len() > 200
-        || !bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b))
-    {
+    if !valid_model(&model) {
         return Err(serde::de::Error::custom("invalid model ID"));
     }
     Ok(Some(model))
 }
 
+pub(crate) fn valid_model(model: &str) -> bool {
+    let mut bytes = model.bytes();
+    model.len() <= 200
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b))
+}
+
 impl Models {
+    pub(crate) fn for_harness(&self, harness: &str) -> Option<&str> {
+        self.configured()
+            .find_map(|(name, model)| (name == harness).then_some(model))
+    }
+
     fn configured(&self) -> impl Iterator<Item = (&'static str, &str)> {
         [
             ("pi", self.pi.as_deref()),

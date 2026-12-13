@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
+    mem::MaybeUninit,
     net::{TcpListener, TcpStream},
+    os::fd::FromRawFd,
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt, symlink},
         net::UnixListener,
@@ -54,6 +56,7 @@ impl Lab {
                 "compartment": "lab",
                 "policy_revision": "revision-1",
                 "repository": REPO,
+                "models": {"pi":"test/pi", "claude":"test/claude"},
             })
             .to_string(),
         )
@@ -414,10 +417,13 @@ fn run_does_not_retry_a_failed_launch() {
     }
 }
 
-fn workspace_claims(body: &str, key: &SigningKey) -> Value {
+fn signed_claims(body: &str, key: &SigningKey, kind: &str) -> Value {
     let json: Value = serde_json::from_str(body).unwrap();
     let segments: Vec<_> = json["launch"].as_str().unwrap().split('.').collect();
     assert_eq!(segments.len(), 3);
+    let header: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments[0]).unwrap()).unwrap();
+    assert_eq!(header, json!({"alg":"EdDSA","typ":kind}));
     let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(segments[2]).unwrap()).unwrap();
     key.verifying_key()
         .verify_strict(
@@ -426,6 +432,10 @@ fn workspace_claims(body: &str, key: &SigningKey) -> Value {
         )
         .unwrap();
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(segments[1]).unwrap()).unwrap()
+}
+
+fn workspace_claims(body: &str, key: &SigningKey) -> Value {
+    signed_claims(body, key, "JWT")
 }
 
 #[test]
@@ -695,7 +705,7 @@ fn workspace_lifecycle_checks_the_session_and_names_the_failed_operation() {
         for session in [None, Some(PRIOR), Some(SESSION)] {
             let child = lab.workspace(&[verb, SESSION, ID]);
             let (request, body) = lab.request(&format!("POST /v1/sandboxes/{ID}/{verb}"));
-            let claims = workspace_claims(&body, &key);
+            let claims = signed_claims(&body, &key, &format!("ap-{verb}+jwt"));
             assert_eq!(claims["session_id"], SESSION);
             assert_eq!(claims["sub"], ID);
             if let Some(session) = session {
@@ -1050,4 +1060,491 @@ fn client_refuses_untrusted_origins_invalid_arguments_and_unsafe_files() {
         lab.dispatcher.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+const HARNESS: &str = "cccccccccccccccccccccccccccccccc";
+const NEXT_HARNESS: &str = "dddddddddddddddddddddddddddddddd";
+
+fn hosted(session: &str, status: &str, harness: &str, interface: &str) -> Value {
+    json!({"session_id":session, "harness_id":HARNESS, "status":status,
+        "harness":harness, "interface":interface, "model_id":format!("test/{harness}"),
+        "sandbox_id":ID, "resume_from":null})
+}
+
+fn pane_frame(start: u64, data: &[u8], closed: bool) -> Value {
+    json!({"offset": start + data.len() as u64, "data": URL_SAFE_NO_PAD.encode(data), "closed":closed})
+}
+
+fn pane_input(harness: &str, offset: Option<u64>, input: &[u8], eof: bool) -> Value {
+    json!({"harness_id":harness, "offset":offset, "input":URL_SAFE_NO_PAD.encode(input), "eof":eof})
+}
+
+#[test]
+fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claude_prompt() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let child = lab
+        .ap(&[
+            "new",
+            "--github",
+            REPO,
+            "--harness",
+            "claude",
+            "--interface",
+            "stream-json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, body) = lab.request("POST /v1/sandboxes");
+    let workspace = workspace_claims(&body, &key);
+    let session = workspace["workspace"]["session_id"].as_str().unwrap();
+    assert_eq!(workspace["workspace"]["resume_from"], Value::Null);
+    assert_eq!(session.len(), 32);
+    respond(request, "200 OK", "", json!({"sandbox_id":ID}));
+    let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id":ID, "session_id":session, "resume_from":null,"status":"running"}),
+    );
+    let (request, exact) = lab.request("POST /v1/sessions");
+    let claims = signed_claims(&exact, &key, "ap-host+jwt");
+    assert_eq!(claims.as_object().unwrap().len(), 15);
+    assert_eq!(claims["session_id"], session);
+    assert_eq!(claims["sandbox_id"], ID);
+    assert!(claims["resume_from"].is_null());
+    assert_eq!(claims["repository"], REPO);
+    assert_eq!(claims["harness"], "claude");
+    assert_eq!(claims["interface"], "stream-json");
+    assert_eq!(claims["model_id"], "test/claude");
+    assert_eq!(claims["lease_seconds"], 300);
+    assert_ne!(claims["jti"], workspace["jti"]);
+    let pending = lab
+        .home
+        .path()
+        .join(format!("session-{session}-pending.json"));
+    assert_eq!(
+        pending.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    respond(
+        request,
+        "502 Bad Gateway",
+        "",
+        json!({"error":"broker_unconfirmed"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        &format!("ap resume {session} to retry the exact request"),
+    );
+
+    let mut child = lab
+        .ap(&["resume", session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, retried) = lab.request("POST /v1/sessions");
+    assert_eq!(retried, exact);
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(session, "starting", "claude", "stream-json"),
+    );
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{session}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(session, "running", "claude", "stream-json"),
+    );
+    assert!(!pending.exists());
+    let path = format!("POST /v1/sessions/{session}/pane");
+    let (poll, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, b"", false)
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let prompt = "plain prompt: what is in this repo?\n".as_bytes();
+    stdin.write_all(prompt).unwrap();
+    let (request, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, prompt, false)
+    );
+    respond(request, "200 OK", "", pane_frame(0, b"{", false));
+    drop(stdin);
+    let (request, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, Some(1), b"", true)
+    );
+    respond(
+        request,
+        "200 OK",
+        "",
+        pane_frame(1, b"\"type\":\"result\"}\n", true),
+    );
+    let output = lab.finish_without_another_request(child);
+    drop(poll);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"{\"type\":\"result\"}\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains(session) && stderr.contains(HARNESS) && !stderr.contains(DEVICE_TOKEN));
+}
+
+#[test]
+fn resume_live_pi_rpc_does_not_retry_ambiguous_input() {
+    let lab = Lab::new();
+    let mut child = lab
+        .ap(&["resume", SESSION])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(SESSION, "running", "pi", "rpc"),
+    );
+    let path = format!("POST /v1/sessions/{SESSION}/pane");
+    let (poll, _) = lab.request(&path);
+    let input = b"{\"type\":\"get_state\"}\n";
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    let (request, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, input, false)
+    );
+    respond(
+        request,
+        "502 Bad Gateway",
+        "",
+        json!({"error":"pane_unavailable"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "pane input could not be confirmed and was not retried",
+    );
+    drop((stdin, poll));
+}
+
+#[test]
+fn native_tui_detaches_without_eof_and_restores_terminal() {
+    let lab = Lab::new();
+    let mut master = -1;
+    let mut slave = -1;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { File::from_raw_fd(master) };
+    let slave = unsafe { File::from_raw_fd(slave) };
+    let termios = || {
+        use std::os::fd::AsRawFd;
+        let mut mode = MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), mode.as_mut_ptr()) },
+            0
+        );
+        unsafe { mode.assume_init() }
+    };
+    let original = termios();
+    let child = lab
+        .ap(&["resume", SESSION])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(SESSION, "running", "pi", "tui"),
+    );
+    let path = format!("POST /v1/sessions/{SESSION}/pane");
+    let (poll, _) = lab.request(&path);
+    assert_eq!(termios().c_lflag & (libc::ICANON | libc::ECHO), 0);
+    master.write_all(b"x\x1dy").unwrap();
+    let (request, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, b"x", false)
+    );
+    respond(request, "200 OK", "", pane_frame(0, b"", false));
+    assert!(lab.finish_without_another_request(child).status.success());
+    let restored = termios();
+    assert_eq!(restored.c_lflag, original.c_lflag);
+    assert_eq!(restored.c_oflag, original.c_oflag);
+    assert_eq!(restored.c_iflag, original.c_iflag);
+    assert_eq!(restored.c_cc, original.c_cc);
+    drop(poll);
+}
+
+#[test]
+fn resume_reuses_current_workspace_and_reports_the_broker_fence() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    for fenced in [true, false] {
+        let child = lab
+            .ap(&["resume", SESSION])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+        respond(
+            request,
+            "200 OK",
+            "",
+            hosted(SESSION, "suspended", "pi", "rpc"),
+        );
+        let (request, _) = lab.request("GET /v1/workspaces?after=0");
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"workspaces":[
+            {"session_id":SESSION,"sandbox_id":ID,"status":"suspended","resume_from":null},
+            {"session_id":SESSION,"sandbox_id":PRIOR,"status":"running","resume_from":ID}],"next_after":null}),
+        );
+        let (request, _) = lab.request(&format!("GET /v1/sandboxes/{PRIOR}"));
+        respond(
+            request,
+            "200 OK",
+            "",
+            json!({"sandbox_id":PRIOR,"session_id":SESSION,"resume_from":ID,"status":"running"}),
+        );
+        let (request, body) = lab.request("POST /v1/sessions");
+        let claims = signed_claims(&body, &key, "ap-host+jwt");
+        assert_eq!(claims["session_id"], SESSION);
+        assert_eq!(claims["sandbox_id"], PRIOR);
+        assert_eq!(claims["resume_from"], HARNESS);
+        if fenced {
+            respond(
+                request,
+                "409 Conflict",
+                "",
+                json!({"error":"operation_conflict"}),
+            );
+            failure(
+                lab.finish_without_another_request(child),
+                "original lease expires",
+            );
+            assert!(
+                !lab.home
+                    .path()
+                    .join(format!("session-{SESSION}-pending.json"))
+                    .exists()
+            );
+        } else {
+            let mut result = hosted(SESSION, "running", "pi", "rpc");
+            result["harness_id"] = json!(NEXT_HARNESS);
+            result["sandbox_id"] = json!(PRIOR);
+            result["resume_from"] = json!(HARNESS);
+            respond(request, "200 OK", "", result.clone());
+            let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+            result["status"] = json!("exited");
+            respond(request, "200 OK", "", result);
+            failure(
+                lab.finish_without_another_request(child),
+                &format!("harness {NEXT_HARNESS} is exited"),
+            );
+        }
+    }
+}
+
+#[test]
+fn suspend_is_signed_for_only_the_current_harness_and_sessions_list_paginates() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let child = lab
+        .ap(&["suspend", SESSION])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(SESSION, "running", "pi", "rpc"),
+    );
+    let (request, body) = lab.request(&format!("POST /v1/sessions/{SESSION}/suspend"));
+    let claims = signed_claims(&body, &key, "ap-host-suspend+jwt");
+    assert_eq!(claims.as_object().unwrap().len(), 9);
+    assert_eq!(claims["session_id"], SESSION);
+    assert_eq!(claims["sub"], HARNESS);
+    assert_eq!(
+        claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
+        60
+    );
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(SESSION, "stopping", "pi", "rpc"),
+    );
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(SESSION, "suspended", "pi", "rpc"),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("workspace unchanged")
+    );
+
+    let child = lab
+        .ap(&["sessions"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, _) = lab.request("GET /v1/sessions?after=0");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sessions":[hosted(SESSION, "suspended", "pi", "rpc")], "next_after":9}),
+    );
+    let (request, _) = lab.request("GET /v1/sessions?after=9");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sessions":[], "next_after":null}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        format!("{SESSION} {HARNESS} suspended pi rpc test/pi {ID}\n").as_bytes()
+    );
+}
+
+#[test]
+fn resume_wakes_a_suspended_workspace_before_replacing_its_harness() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let child = lab
+        .ap(&["resume", SESSION])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut placement = hosted(SESSION, "suspended", "pi", "rpc");
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    respond(request, "200 OK", "", placement.clone());
+    let (request, _) = lab.request("GET /v1/workspaces?after=0");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"workspaces":[{"session_id":SESSION,"sandbox_id":ID,"status":"running","resume_from":null}], "next_after":null}),
+    );
+    let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id":ID,"session_id":SESSION,"resume_from":null,"status":"suspended"}),
+    );
+    let (request, body) = lab.request("POST /v1/sandboxes");
+    assert_eq!(
+        workspace_claims(&body, &key)["workspace"],
+        json!({"session_id":SESSION,"resume_from":ID})
+    );
+    respond(request, "200 OK", "", json!({"sandbox_id":PRIOR}));
+    let (request, _) = lab.request(&format!("GET /v1/sandboxes/{PRIOR}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id":PRIOR,"session_id":SESSION,"resume_from":ID,"status":"running"}),
+    );
+    let (request, body) = lab.request("POST /v1/sessions");
+    let claims = signed_claims(&body, &key, "ap-host+jwt");
+    assert_eq!(claims["sandbox_id"], PRIOR);
+    assert_eq!(claims["resume_from"], HARNESS);
+    placement["sandbox_id"] = json!(PRIOR);
+    placement["resume_from"] = json!(HARNESS);
+    placement["harness_id"] = json!(NEXT_HARNESS);
+    placement["status"] = json!("starting");
+    respond(request, "200 OK", "", placement.clone());
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    placement["status"] = json!("expired");
+    respond(request, "200 OK", "", placement);
+    failure(
+        lab.finish_without_another_request(child),
+        &format!("harness {NEXT_HARNESS} is expired"),
+    );
+}
+
+#[test]
+fn resume_live_stream_with_empty_redirect_does_not_send_eof_again() {
+    let lab = Lab::new();
+    let child = lab
+        .ap(&["resume", SESSION])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (request, _) = lab.request(&format!("GET /v1/sessions/{SESSION}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        hosted(SESSION, "running", "claude", "stream-json"),
+    );
+    let path = format!("POST /v1/sessions/{SESSION}/pane");
+    let (request, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, b"", false)
+    );
+    respond(
+        request,
+        "200 OK",
+        "",
+        pane_frame(100, b"{\"type\":\"result\"}\n", true),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"{\"type\":\"result\"}\n");
 }

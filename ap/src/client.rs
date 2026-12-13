@@ -21,7 +21,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod pane;
+mod session;
 mod workspace;
+pub use session::{SessionCommand, session};
 pub use workspace::{Workspace, workspace};
 
 const SANDBOXES: &str = "/v1/sandboxes";
@@ -170,6 +173,7 @@ impl ClientHome {
     }
 }
 
+#[derive(Clone)]
 struct Dispatcher {
     origin: String,
     authorization: HeaderValue,
@@ -291,12 +295,29 @@ impl Dispatcher {
         })
     }
 
+    fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<Response> {
+        self.client
+            .get(format!("{}{path}", self.origin))
+            .header(AUTHORIZATION, self.authorization.clone())
+            .timeout(timeout)
+            .send()
+    }
+
     fn post(&self, path: &str, body: String) -> reqwest::Result<Response> {
+        self.post_with_timeout(path, body, REQUEST_LIMIT)
+    }
+
+    fn post_with_timeout(
+        &self,
+        path: &str,
+        body: String,
+        timeout: Duration,
+    ) -> reqwest::Result<Response> {
         self.client
             .post(format!("{}{path}", self.origin))
             .header(AUTHORIZATION, self.authorization.clone())
             .header(http::header::CONTENT_TYPE, "application/json")
-            .timeout(REQUEST_LIMIT)
+            .timeout(timeout)
             .body(body)
             .send()
     }
@@ -314,12 +335,7 @@ impl Dispatcher {
         timeout: Duration,
         workspace: Option<WorkspaceExpectation<'_>>,
     ) -> std::result::Result<SandboxStatus, DispatcherError> {
-        let response = self
-            .client
-            .get(format!("{}{SANDBOXES}/{id}", self.origin))
-            .header(AUTHORIZATION, self.authorization.clone())
-            .timeout(timeout)
-            .send();
+        let response = self.get(&format!("{SANDBOXES}/{id}"), timeout);
         let sandbox: Sandbox = read_response(response)?;
         if sandbox.sandbox_id != id {
             return Err(DispatcherError::MismatchedId);
