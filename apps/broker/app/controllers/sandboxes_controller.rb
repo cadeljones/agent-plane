@@ -12,6 +12,11 @@ class SandboxesController < PlacementsController
     report(lease, operation)
   end
 
+  def cancel
+    lease = SandboxCancellation.new(BrokerSettings.current).call(@launch, @lease)
+    report(lease, "cancel")
+  end
+
   def show
     result = @lease.inspect_placement!(BrokerSettings.current)
     result.delete("workspace_ready")

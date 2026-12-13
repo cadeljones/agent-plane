@@ -50,6 +50,12 @@ class ProvisionerClient
     status
   end
 
+  def cancel_sandbox(lease, grant)
+    result = perform(:post, "#{@endpoint}/#{lease.sandbox_id}/cancel", lease, 4096, json: {lease: grant})
+    raise Unconfirmed unless result.keys.sort == %w[sandbox_id status] && %w[running exited].include?(result["status"])
+    result.fetch("status")
+  end
+
   def inspect_sandbox(lease)
     result = perform(:get, "#{@endpoint}/#{lease.sandbox_id}", lease, MAX_OUTPUT_BYTES)
     return result.slice("sandbox_id", "status") unless result["status"] == "exited"
