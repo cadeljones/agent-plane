@@ -1,5 +1,7 @@
 Rails.application.routes.draw do
   scope "/v1", format: false do
+    post "nomad/sandboxes", to: "sandboxes#create", defaults: {surface: "nomad"}
+    post "nomad/harnesses", to: "harnesses#create", defaults: {surface: "nomad"}
     post "sandboxes/:id/:operation", to: "sandboxes#lifecycle", constraints: {id: /[0-9a-f]{32}/, operation: /suspend|archive/}
     post "sandboxes/:id/cancel", to: "sandboxes#cancel", constraints: {id: /[0-9a-f]{32}/}
     resources :sandboxes, only: %i[create show], constraints: {id: /[0-9a-f]{32}/}

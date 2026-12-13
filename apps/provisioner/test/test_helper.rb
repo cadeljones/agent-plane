@@ -15,17 +15,19 @@ module SignedLeaseFixture
   OPERATION_ID = "1" * 32
   SANDBOX_ID = "2" * 32
 
-  def configure(socket, runtime_id: RUNTIME_ID)
+  def configure(socket, runtime_id: RUNTIME_ID, surface: nil)
     Tempfile.create do |key|
       key.write(SIGNING_KEY.public_to_pem)
       key.flush
-      Rails.application.config.x.provisioner = ProvisionerConfiguration.new(
+      env = {
         "PROVISIONER_BROKER_TOKEN" => BROKER_TOKEN,
         "PROVISIONER_RUNTIME_TOKEN" => RUNTIME_TOKEN,
         "PROVISIONER_RUNTIME_ID" => runtime_id,
         "PROVISIONER_RUNTIME_SOCKET" => socket,
         "PROVISIONER_LEASE_PUBLIC_KEY_FILE" => key.path
-      )
+      }
+      env["PROVISIONER_SURFACE"] = surface unless surface.nil?
+      Rails.application.config.x.provisioner = ProvisionerConfiguration.new(env)
     end
   end
 
