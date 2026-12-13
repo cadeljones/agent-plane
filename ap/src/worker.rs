@@ -1,4 +1,7 @@
-use crate::command;
+use crate::{
+    command,
+    hosted::{BROKER_HOST_KEY, Hosted},
+};
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,8 @@ pub struct Enrollment {
     pub host_id: Uuid,
     pub broker: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<Hosted>,
 }
 
 impl Enrollment {
@@ -41,22 +46,30 @@ impl Enrollment {
         let mut bytes = Vec::new();
         input.take(4097).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 4096, "enrollment too large");
-        let enrollment: Self = serde_json::from_slice(&bytes)?;
+        Self::decode(&bytes)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let enrollment: Self = serde_json::from_slice(bytes)?;
         VerifyingKey::from_public_key_pem(&enrollment.broker)?;
         ensure!(
             enrollment.token.len() == 64 && enrollment.token.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid enrollment token"
         );
+        if let Some(hosted) = &enrollment.hosted {
+            hosted.validate()?;
+        }
         Ok(enrollment)
     }
 
-    pub fn load(dir: &Path) -> Result<Self> {
+    pub fn load(dir: &Path, hosted_key_path: &str) -> Result<Self> {
         let runtime = dir.join("runtime");
         let config: Value = serde_json::from_slice(&fs::read(runtime.join("runtime.json"))?)?;
         Ok(Self {
             host_id: serde_json::from_value(config["host_id"].clone())?,
             broker: fs::read_to_string(runtime.join("broker.pem"))?,
             token: fs::read_to_string(runtime.join("provisioner.token"))?,
+            hosted: Hosted::load(dir, hosted_key_path)?,
         })
     }
 }
@@ -148,7 +161,7 @@ impl Worker {
     }
 
     pub fn enroll(&self, dir: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec(&Enrollment::load(dir)?)?;
+        let bytes = serde_json::to_vec(&Enrollment::load(dir, BROKER_HOST_KEY)?)?;
         let mut ssh = command(dir, SSH)
             .args(self.options())
             .arg(&self.host)

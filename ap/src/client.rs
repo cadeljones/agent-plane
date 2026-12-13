@@ -36,6 +36,7 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
     dispatcher_url: String,
+    models: Option<crate::hosted::Models>,
     broker_id: String,
     project: String,
     compartment: String,
@@ -160,8 +161,12 @@ impl ClientHome {
     }
 
     fn config(&self) -> Result<ClientConfig> {
-        serde_json::from_str(&self.read("client.json", false)?)
-            .map_err(|_| anyhow::anyhow!("invalid client.json"))
+        let config: ClientConfig = serde_json::from_str(&self.read("client.json", false)?)
+            .map_err(|_| anyhow::anyhow!("invalid client.json"))?;
+        if let Some(models) = &config.models {
+            models.validate()?;
+        }
+        Ok(config)
     }
 }
 
