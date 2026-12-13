@@ -3,8 +3,13 @@ require "json"
 
 class BrokerClient
   MAX_REPLY_BYTES = 4 * 1024 * 1024
-  STATUSES = %w[running exited expired].freeze
-  LAUNCH_ERRORS = {
+  COMMAND_STATUSES = %w[running expired exited].freeze
+  WORKSPACE_STATUSES = %w[starting running suspended archived exited expired].freeze
+  LIFECYCLE_STATUSES = {
+    "suspend" => %w[starting running suspended],
+    "archive" => %w[archived]
+  }.freeze
+  POST_ERRORS = {
     400 => %w[invalid_request],
     401 => %w[unauthorized],
     403 => %w[launch_not_authorized],
@@ -14,7 +19,7 @@ class BrokerClient
 
   class Unconfirmed < StandardError; end
 
-  class LaunchRejected < StandardError
+  class RequestRejected < StandardError
     attr_reader :status
 
     def initialize(error, status)
@@ -29,20 +34,22 @@ class BrokerClient
     @socket = configuration.broker_socket
   end
 
-  def launch(token)
-    status, body = exchange(:post, @uri, json: {launch: token})
-    error = body["error"]
-    raise LaunchRejected.new(error, status) if LAUNCH_ERRORS.fetch(status, []).include?(error)
-    raise Unconfirmed unless status == 200
-
-    sandbox_result(body)
+  def launch(token, workspace:)
+    post_launch(@uri, token, placement_statuses(workspace))
   end
 
-  def show(sandbox_id)
+  def lifecycle(action, sandbox_id, token)
+    result = post_launch("#{@uri}/#{sandbox_id}/#{action}", token, LIFECYCLE_STATUSES.fetch(action))
+    raise Unconfirmed unless result["sandbox_id"] == sandbox_id
+
+    result
+  end
+
+  def show(sandbox_id, workspace:)
     status, body = exchange(:get, "#{@uri}/#{sandbox_id}")
     raise Unconfirmed unless status == 200 && body["sandbox_id"] == sandbox_id
 
-    result = sandbox_result(body)
+    result = sandbox_result(body, placement_statuses(workspace))
     if result["status"] == "exited"
       exit_code, stdout, stderr = body.values_at("exit_code", "stdout", "stderr")
       raise Unconfirmed unless exit_code.is_a?(Integer) && stdout.is_a?(String) && stderr.is_a?(String)
@@ -54,9 +61,22 @@ class BrokerClient
 
   private
 
-  def sandbox_result(body)
+  def placement_statuses(workspace)
+    workspace ? WORKSPACE_STATUSES : COMMAND_STATUSES
+  end
+
+  def post_launch(uri, token, allowed_statuses)
+    status, body = exchange(:post, uri, json: {launch: token})
+    error = body["error"]
+    raise RequestRejected.new(error, status) if POST_ERRORS.fetch(status, []).include?(error)
+    raise Unconfirmed unless status == 200
+
+    sandbox_result(body, allowed_statuses)
+  end
+
+  def sandbox_result(body, allowed_statuses)
     sandbox_id, status = body.values_at("sandbox_id", "status")
-    raise Unconfirmed unless sandbox_id.is_a?(String) && SandboxLaunch::ID.match?(sandbox_id) && STATUSES.include?(status)
+    raise Unconfirmed unless sandbox_id.is_a?(String) && OperatorJws::ID.match?(sandbox_id) && allowed_statuses.include?(status)
 
     body.slice("sandbox_id", "status")
   end
