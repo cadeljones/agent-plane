@@ -1226,7 +1226,7 @@ fn new_starts_workspace_first_and_resume_replays_exact_launch_then_streams_claud
     let (request, body) = lab.request(&path);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
-        pane_input(HARNESS, None, prompt, false)
+        pane_input(HARNESS, Some(0), prompt, false)
     );
     respond(request, "200 OK", "", pane_frame(0, b"{", false));
     drop(stdin);
@@ -1500,6 +1500,7 @@ fn resume_abandon_checks_the_signed_lease_and_scoped_current_session_without_pos
     wrong_session["session_id"] = json!(PRIOR);
     let mut wrong_selection = standalone_pi("suspended");
     wrong_selection["model_id"] = json!("test/other");
+    let wrong_workspace_type = hosted(SESSION, "running", "pi", "tui");
     for (status, entry, message) in [
         (
             "404 Not Found",
@@ -1517,14 +1518,40 @@ fn resume_abandon_checks_the_signed_lease_and_scoped_current_session_without_pos
             wrong_selection,
             "does not match the pending harness selection",
         ),
+        (
+            "200 OK",
+            wrong_workspace_type,
+            "does not match the pending harness selection or workspace type",
+        ),
     ] {
         let child = lab.resume(SESSION, true);
         session_status(&lab, SESSION, status, entry);
         failure(lab.finish_without_another_request(child), message);
         assert_eq!(fs::read(&pending).unwrap(), original);
     }
+    // Dispatcher allows a replacement to change the interface, but replay must not attach to it.
+    let mut replacement = standalone_pi("running");
+    replacement["harness_id"] = json!(NEXT_HARNESS);
+    replacement["resume_from"] = json!(HARNESS);
+    replacement["interface"] = json!("tui");
+    let child = lab.resume(SESSION, false);
+    let (request, retried) = lab.request("POST /v1/sessions");
+    assert_eq!(retried, record["stage"]["Launch"]["body"].as_str().unwrap());
+    respond(
+        request,
+        "409 Conflict",
+        "",
+        json!({"error":"operation_conflict"}),
+    );
+    session_status(&lab, SESSION, "200 OK", replacement.clone());
+    failure(
+        lab.finish_without_another_request(child),
+        "does not match the pending harness selection",
+    );
+    assert_eq!(fs::read(&pending).unwrap(), original);
+
     let child = lab.resume(SESSION, true);
-    session_status(&lab, SESSION, "200 OK", standalone_pi("suspended"));
+    session_status(&lab, SESSION, "200 OK", replacement);
     let output = lab.finish_without_another_request(child);
     assert!(
         output.status.success(),
@@ -1562,7 +1589,7 @@ fn resume_live_pi_rpc_does_not_retry_ambiguous_input() {
     let (request, body) = lab.request(&path);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
-        pane_input(HARNESS, None, input, false)
+        pane_input(HARNESS, Some(0), input, false)
     );
     respond(
         request,
@@ -1574,6 +1601,45 @@ fn resume_live_pi_rpc_does_not_retry_ambiguous_input() {
         lab.finish_without_another_request(child),
         "pane input could not be confirmed and was not retried",
     );
+    drop((stdin, poll));
+}
+
+#[test]
+fn resume_structured_input_fences_lost_history_while_the_first_poll_is_in_flight() {
+    let lab = Lab::new();
+    let mut child = lab
+        .ap(&["resume", SESSION])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    session_status(&lab, SESSION, "200 OK", standalone_pi("running"));
+    let path = format!("POST /v1/sessions/{SESSION}/pane");
+    let (poll, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, None, b"", false)
+    );
+
+    let input = b"{\"type\":\"get_state\"}\n";
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    let (request, body) = lab.request(&path);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        pane_input(HARNESS, Some(0), input, false)
+    );
+    // The runtime rejects offsets before the retained history before writing input.
+    respond(
+        request,
+        "409 Conflict",
+        "",
+        json!({"error":"operation_conflict"}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.stdout.is_empty());
+    failure(output, "pane input returned HTTP 409");
     drop((stdin, poll));
 }
 
@@ -1818,6 +1884,9 @@ fn resume_wakes_a_suspended_workspace_before_replacing_its_harness() {
         "",
         json!({"sandbox_id":ID,"session_id":SESSION,"resume_from":null,"status":"suspended"}),
     );
+    let suspended = workspace_entry(SESSION, ID, None, "suspended");
+    workspace_list(&lab, std::slice::from_ref(&suspended));
+    workspace_status(&lab, ID, suspended);
     let (request, body) = lab.request("POST /v1/sandboxes");
     assert_eq!(
         workspace_claims(&body, &key)["workspace"],
@@ -1850,6 +1919,76 @@ fn resume_wakes_a_suspended_workspace_before_replacing_its_harness() {
 }
 
 #[test]
+fn resume_live_harness_attaches_without_locking_or_consuming_an_unrelated_workspace_post() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let unrelated = lab.workspace(&["wake", PRIOR, ID]);
+    let (post, _) = lab.request("POST /v1/sandboxes");
+    let pending = lab.home.path().join(PENDING);
+    let original = fs::read(&pending).unwrap();
+    // The unrelated client still holds the POST lock while its request is in flight.
+    let current = hosted(SESSION, "running", "pi", "rpc");
+    let child = lab.resume(SESSION, false);
+    session_status(&lab, SESSION, "200 OK", current.clone());
+    ready_workspace(&lab, SESSION);
+    let (request, _) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
+    respond(request, "200 OK", "", pane_frame(0, b"{}\n", true));
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"{}\n");
+    assert_eq!(fs::read(&pending).unwrap(), original);
+
+    drop(post);
+    failure(
+        lab.finish_without_another_request(unrelated),
+        "ap workspace recover",
+    );
+    let child = lab.resume(SESSION, false);
+    session_status(&lab, SESSION, "200 OK", current);
+    let suspended = workspace_entry(SESSION, ID, None, "suspended");
+    workspace_list(&lab, std::slice::from_ref(&suspended));
+    workspace_status(&lab, ID, suspended);
+    failure(
+        lab.finish_without_another_request(child),
+        "ap workspace recover",
+    );
+    assert_eq!(fs::read(&pending).unwrap(), original);
+}
+
+#[test]
+fn resume_live_harness_rechecks_workspace_before_waking() {
+    let lab = Lab::new();
+    let child = lab.resume(SESSION, false);
+    session_status(
+        &lab,
+        SESSION,
+        "200 OK",
+        hosted(SESSION, "running", "pi", "rpc"),
+    );
+    let suspended = workspace_entry(SESSION, ID, None, "suspended");
+    workspace_list(&lab, std::slice::from_ref(&suspended));
+    workspace_status(&lab, ID, suspended.clone());
+
+    let running = workspace_entry(SESSION, PRIOR, Some(ID), "running");
+    workspace_list(&lab, &[suspended, running.clone()]);
+    workspace_status(&lab, PRIOR, running);
+    let (request, _) = lab.request(&format!("POST /v1/sessions/{SESSION}/pane"));
+    respond(request, "200 OK", "", pane_frame(0, b"{}\n", true));
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("Sandbox: {PRIOR}")));
+    assert!(!lab.home.path().join(PENDING).exists());
+}
+
+#[test]
 fn resume_live_harness_uses_confirmed_workspace_predecessor_and_replays_ambiguous_wake() {
     const WOKEN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     let lab = Lab::new();
@@ -1863,6 +2002,9 @@ fn resume_live_harness_uses_confirmed_workspace_predecessor_and_replays_ambiguou
     let child = lab.resume(SESSION, false);
     session_status(&lab, SESSION, "200 OK", current.clone());
     workspace_list(&lab, &[prior.clone(), failed.clone()]);
+    workspace_status(&lab, PRIOR, recovery.clone());
+    workspace_status(&lab, ID, prior.clone());
+    workspace_list(&lab, &[prior.clone(), failed]);
     workspace_status(&lab, PRIOR, recovery);
     workspace_status(&lab, ID, prior);
     let (request, exact) = lab.request("POST /v1/sandboxes");

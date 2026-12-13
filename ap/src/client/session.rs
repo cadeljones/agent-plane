@@ -341,9 +341,15 @@ fn get_session(
     read_response(dispatcher.get(&format!("{SESSIONS}/{id}"), timeout))
 }
 
+enum PendingLookup {
+    Reconcile,
+    Abandon,
+}
+
 fn lookup_pending_session(
     dispatcher: &Dispatcher,
     placement: &Placement,
+    purpose: PendingLookup,
 ) -> Result<Option<HostedSession>> {
     let id = &placement.session_id;
     let response = dispatcher
@@ -366,8 +372,11 @@ fn lookup_pending_session(
         .map_err(|error| error.for_operation("pending session lookup"))?;
     current.validate(id)?;
     ensure!(
-        current.placement.selection == placement.selection
-            && current.placement.sandbox_id.is_some() == placement.sandbox_id.is_some(),
+        current.placement.selection.harness == placement.selection.harness
+            && current.placement.selection.model_id == placement.selection.model_id
+            && current.placement.sandbox_id.is_some() == placement.sandbox_id.is_some()
+            && (matches!(purpose, PendingLookup::Abandon)
+                || current.placement.selection.interface == placement.selection.interface),
         "scoped current session does not match the pending harness selection or workspace type"
     );
     Ok(Some(current))
@@ -399,7 +408,7 @@ fn abandon(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() >= until,
         "cannot abandon pending harness launch before Unix time {until}"
     );
-    let current = lookup_pending_session(dispatcher, &placement)?;
+    let current = lookup_pending_session(dispatcher, &placement, PendingLookup::Abandon)?;
     if let Some(current) = current {
         current.report()?;
     }
@@ -518,7 +527,8 @@ fn submit_pending(
                     "run ap resume {id} --abandon after the signed launch window and lease have expired to forget the local submission"
                 )
             };
-            let current = lookup_pending_session(dispatcher, &placement).with_context(abandon)?;
+            let current = lookup_pending_session(dispatcher, &placement, PendingLookup::Reconcile)
+                .with_context(abandon)?;
             if let Some(current) = current
                 && Some(current.harness_id.as_str()) != placement.resume_from.as_deref()
             {

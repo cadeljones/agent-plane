@@ -308,7 +308,13 @@ pub(super) fn attach(
         }
         if !input.is_empty() || eof {
             sent_input |= !input.is_empty();
-            let frame = pane.exchange(output.offset, input, eof).map_err(|error| error.for_operation("pane input"))
+            // Fence structured writes at byte zero until output continuity is established.
+            let offset = if tui {
+                output.offset
+            } else {
+                output.offset.or(Some(0))
+            };
+            let frame = pane.exchange(offset, input, eof).map_err(|error| error.for_operation("pane input"))
                 .context("pane input could not be confirmed and was not retried; reconnect with ap resume")?;
             if output.render(&mut stdout, frame)? {
                 return Ok(());

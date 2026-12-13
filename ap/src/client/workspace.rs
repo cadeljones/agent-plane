@@ -458,6 +458,20 @@ pub(super) fn hosted_workspace(
     prior: Option<&str>,
     new: bool,
 ) -> Result<String> {
+    if let Some(prior) = prior {
+        // Preserve exact replay for this session; the locked path rereads the record.
+        let pending = load_pending::<PendingPost>(home, PENDING)?;
+        let own_post = pending
+            .map(|pending| pending.signed_workspace())
+            .transpose()?
+            .is_some_and(|signed| signed.workspace.session_id == session);
+        if !own_post
+            && let Some((id, SandboxStatus::Running)) =
+                discover_workspace(dispatcher, session, Some(prior))?
+        {
+            return report_running_workspace(id);
+        }
+    }
     let _lock = lock_pending(home, "workspace-post.lock", "workspace POST")?;
     if let Some(pending) = load_pending::<PendingPost>(home, PENDING)? {
         let signed = pending.signed_workspace()?;
@@ -476,6 +490,28 @@ pub(super) fn hosted_workspace(
     if new {
         return post_workspace(home, config, dispatcher, session, None);
     }
+    // Recheck under the POST lock before acting on a workspace that needs a wake.
+    match discover_workspace(dispatcher, session, prior)? {
+        Some((id, SandboxStatus::Running)) => report_running_workspace(id),
+        Some((
+            id,
+            SandboxStatus::Suspended | SandboxStatus::Exited { .. } | SandboxStatus::Expired,
+        )) => post_workspace(home, config, dispatcher, session, Some(&id)),
+        Some((id, status)) => bail!("workspace {id} is {}; cannot wake it", status.name()),
+        None => post_workspace(home, config, dispatcher, session, None),
+    }
+}
+
+fn report_running_workspace(id: String) -> Result<String> {
+    writeln!(io::stderr().lock(), "Sandbox: {id}")?;
+    Ok(id)
+}
+
+fn discover_workspace(
+    dispatcher: &Dispatcher,
+    session: &str,
+    prior: Option<&str>,
+) -> Result<Option<(String, SandboxStatus)>> {
     let mut latest = None;
     visit_workspaces(dispatcher, |entry| {
         if entry.placement.session_id == session {
@@ -490,7 +526,7 @@ pub(super) fn hosted_workspace(
         ),
         None => match prior {
             Some(prior) => (prior.to_owned(), WorkspaceExpectation::Session(session)),
-            None => return post_workspace(home, config, dispatcher, session, None),
+            None => return Ok(None),
         },
     };
     let deadline = Instant::now() + WAIT_LIMIT;
@@ -511,15 +547,6 @@ pub(super) fn hosted_workspace(
             expected = WorkspaceExpectation::Session(session);
             continue;
         }
-        return match sandbox.status {
-            SandboxStatus::Running => {
-                writeln!(io::stderr().lock(), "Sandbox: {id}")?;
-                Ok(id)
-            }
-            SandboxStatus::Suspended | SandboxStatus::Exited { .. } | SandboxStatus::Expired => {
-                post_workspace(home, config, dispatcher, session, Some(&id))
-            }
-            status => bail!("workspace {id} is {}; cannot wake it", status.name()),
-        };
+        return Ok(Some((id, sandbox.status)));
     }
 }
