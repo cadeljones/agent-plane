@@ -1,6 +1,7 @@
 use crate::{
     lease,
-    reservations::{Claim, durable, ending},
+    reservations::{Claim, durable, ending, supervisor_live},
+    workspace,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    thread::sleep,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
@@ -23,6 +25,8 @@ const SMOLVM_VERSION: &[u8] = b"smolvm 1.41.0\n";
 pub const ENTRY: &str = "engine-entry";
 pub const IMAGE_CACHE: &str = "public-images";
 const CLI: &str = "cli";
+const WORKSPACE_CLI_GUARD: &str = "cli-guard";
+const WORKSPACE_CLI_WORKER: &str = "workspace-cli-worker";
 const VMM: &str = "vmm";
 
 #[derive(Deserialize, Serialize)]
@@ -51,23 +55,24 @@ impl State {
             env::current_dir()?.join(IMAGE_CACHE),
             cache.join("smolvm-image-archives"),
         )?;
-        let metadata = fs::symlink_metadata(&path)?;
-        durable(&File::open(&path)?)?;
+        Self::record(&path)
+    }
+
+    pub fn record(path: &Path) -> Result<Self> {
+        let directory = open_directory(path)?;
+        let metadata = directory.metadata()?;
+        durable(&directory)?;
         Ok(Self {
             device: metadata.dev(),
             inode: metadata.ino(),
         })
     }
 
-    fn open(&self, job: &Path) -> Result<File> {
-        let path = Self::path(job);
-        let directory = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(&path)?;
+    pub fn open(&self, path: &Path) -> Result<File> {
+        let directory = open_directory(path)?;
         let metadata = directory.metadata()?;
         ensure!(
-            metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode,
+            metadata.dev() == self.device && metadata.ino() == self.inode,
             "unfamiliar engine state at {}",
             path.display()
         );
@@ -76,7 +81,7 @@ impl State {
 
     pub fn cleanup(&self, job: &Path) -> Result<()> {
         let path = Self::path(job);
-        let directory = self.open(job)?;
+        let directory = self.open(&path)?;
         if directory.metadata()?.mode() & 0o777 == 0o500
             && fs::read_dir(&path)?.next().transpose()?.is_none()
         {
@@ -105,6 +110,13 @@ impl State {
         durable(&directory)?;
         Ok(())
     }
+}
+
+pub fn open_directory(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
 }
 
 pub fn check_version(engine: &Path) -> Result<()> {
@@ -172,29 +184,9 @@ impl ProcessIdentity {
     fn get(pid: i32) -> Result<Option<Self>> {
         ensure!(pid > 0, "invalid engine PID");
         #[cfg(target_os = "linux")]
-        let start = {
-            let stat = match fs::read(format!("/proc/{pid}/stat")) {
-                Ok(stat) => stat,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            let end = stat
-                .iter()
-                .rposition(|&b| b == b')')
-                .context("invalid process stat")?;
-            let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
-            let state = fields.next().context("missing process state")?;
-            let threads: u32 = fields
-                .nth(16)
-                .context("missing process thread count")?
-                .parse()?;
-            if matches!(state, "Z" | "X") && threads <= 1 {
-                return Ok(None);
-            }
-            fields
-                .nth(1)
-                .context("missing process start time")?
-                .parse()?
+        let start = match LinuxProcess::live(pid, None)? {
+            Some(process) => process.start,
+            None => return Ok(None),
         };
         #[cfg(target_os = "macos")]
         let start = {
@@ -246,35 +238,152 @@ impl ProcessIdentity {
     }
 }
 
-pub fn idle_gate(job: &Path, same_boot: bool) -> Result<Option<File>> {
+pub fn try_gate(job: &Path) -> Result<Option<File>> {
     let gate = File::open(job.join("gate"))?;
     match gate.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        Ok(()) => Ok(Some(gate)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
-    if same_boot && ProcessIdentity::live(job, VMM)?.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(gate))
 }
 
-pub fn stop_cli(job: &Path) -> Result<bool> {
-    let Some(cli) = ProcessIdentity::live(job, CLI)? else {
-        return Ok(true);
-    };
-    let group = unsafe { libc::getpgid(cli.pid) };
-    if ProcessIdentity::get(cli.pid)?.as_ref() != Some(&cli) {
-        return Ok(true);
+pub fn vm_live(job: &Path) -> Result<bool> {
+    Ok(ProcessIdentity::live(job, VMM)?.is_some())
+}
+
+pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
+    if workspace {
+        return workspace_cli_clean(job);
     }
-    ensure!(group == cli.pid, "engine CLI changed process group");
+    if let Some(cli) = ProcessIdentity::live(job, CLI)? {
+        let group = unsafe { libc::getpgid(cli.pid) };
+        if ProcessIdentity::get(cli.pid)?.as_ref() == Some(&cli) {
+            ensure!(group == cli.pid, "engine CLI changed process group");
+            kill_group(group)?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn kill_group(group: i32) -> Result<()> {
+    ensure!(group > 0, "invalid engine CLI process group");
     if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error).context("terminating engine CLI");
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM) && !group_live(group)? {
+            return Ok(());
+        }
+        return Err(error).context("terminating engine CLI process group");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxProcess {
+    group: i32,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProcess {
+    fn live(pid: i32, expected_group: Option<i32>) -> Result<Option<Self>> {
+        if let Some(group) = expected_group
+            && process_group(pid)? != Some(group)
+        {
+            return Ok(None);
+        }
+        let stat = match fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                if let Some(group) = expected_group
+                    && process_group(pid)? == Some(group)
+                {
+                    return Err(e)
+                        .with_context(|| format!("reading process {pid} in target group"));
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading process {pid}")),
+        };
+        let end = stat
+            .iter()
+            .rposition(|&b| b == b')')
+            .context("invalid process stat")?;
+        let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
+        let state = fields.next().context("missing process state")?;
+        let group = fields.nth(1).context("missing process group")?.parse()?;
+        let threads: u32 = fields
+            .nth(14)
+            .context("missing process thread count")?
+            .parse()?;
+        if matches!(state, "Z" | "X") && threads <= 1 {
+            return Ok(None);
+        }
+        let start = fields
+            .nth(1)
+            .context("missing process start time")?
+            .parse()?;
+        Ok(Some(Self { group, start }))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_group(pid: i32) -> Result<Option<i32>> {
+    let group = unsafe { libc::getpgid(pid) };
+    if group >= 0 {
+        return Ok(Some(group));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(None);
+    }
+    Err(error).with_context(|| format!("getting process group for {pid}"))
+}
+
+#[cfg(target_os = "linux")]
+fn group_live(group: i32) -> Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>()
+            && LinuxProcess::live(pid, Some(group))?.is_some_and(|process| process.group == group)
+        {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn group_live(group: i32) -> Result<bool> {
+    let mut pids = vec![0i32; 16];
+    loop {
+        let bytes = std::mem::size_of_val(pids.as_slice()).try_into()?;
+        let count = unsafe {
+            *libc::__error() = 0;
+            libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes)
+        };
+        if count <= 0 {
+            let error = io::Error::last_os_error();
+            ensure!(
+                count == 0 && error.raw_os_error() == Some(0),
+                "listing engine CLI process group: {error}"
+            );
+        }
+        let count = usize::try_from(count)?;
+        if count < pids.len() {
+            for &pid in &pids[..count] {
+                if ProcessIdentity::get(pid)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
 }
 
 fn arm_timer(exp: u64) -> Result<()> {
@@ -293,7 +402,7 @@ fn arm_timer(exp: u64) -> Result<()> {
         },
         it_value: libc::timeval {
             tv_sec: left.as_secs().try_into()?,
-            tv_usec: left.subsec_micros().try_into()?,
+            tv_usec: left.subsec_micros() as _,
         },
     };
     if unsafe {
@@ -310,11 +419,19 @@ fn arm_timer(exp: u64) -> Result<()> {
 }
 
 pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
+    let mut args = args.peekable();
+    let worker = args.peek().is_some_and(|arg| arg == WORKSPACE_CLI_WORKER);
+    if worker {
+        args.next();
+    }
     let args: Vec<_> = args.collect();
     let boot = args.len() == 3 && args[0] == "_boot-vm-owned";
+    let op = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
+    let machine = args.first().is_some_and(|arg| arg == "machine");
+    let workspace_cli = machine && matches!(op, "create" | "start" | "exec" | "stop");
     ensure!(
-        boot || args.starts_with(&["machine".into(), "run".into()]),
-        "engine entry only permits foreground runs and owned VMM boots"
+        workspace_cli || (!worker && (boot || (machine && op == "run"))),
+        "invalid engine operation"
     );
     let job = entry.parent().context("missing job directory")?;
     ensure!(
@@ -330,11 +447,157 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     );
     let engine = PathBuf::from(env::var_os("AP_RUNTIME_SMOLVM").context("missing smolvm path")?);
     ensure!(engine.is_absolute(), "invalid smolvm path");
+    let is_workspace = job.join("workspace").try_exists()?;
     let gate = File::open(job.join("gate"))?;
-    gate.try_lock()?;
+    if is_workspace {
+        gate.lock()?;
+    } else {
+        gate.try_lock()?;
+    }
     ensure!(!ending(job)?, "sandbox already terminated");
-    claim.engine.open(job)?;
+    claim.engine.open(&State::path(job))?;
+    ensure!(
+        boot || is_workspace == workspace_cli,
+        "engine operation does not match claim"
+    );
+    if is_workspace {
+        ensure!(supervisor_live(job)?, "workspace supervisor lost");
+        let disk = workspace::open_vm(job)?;
+        if workspace_cli {
+            ensure!(
+                args.get(2..6)
+                    == Some(&[
+                        "--name".into(),
+                        "box".into(),
+                        "--state-dir".into(),
+                        disk.into_os_string()
+                    ]),
+                "invalid workspace CLI arguments"
+            );
+            if worker {
+                let guard = ProcessIdentity::live(job, WORKSPACE_CLI_GUARD)?
+                    .context("missing workspace CLI guard")?;
+                ensure!(
+                    guard.pid == unsafe { libc::getppid() },
+                    "unexpected workspace CLI parent"
+                );
+                ensure!(
+                    unsafe { libc::getpgrp() } == i32::try_from(std::process::id())?,
+                    "workspace CLI needs its own process group"
+                );
+            } else {
+                let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
+                let limit = match op {
+                    "exec" => SystemTime::now() + Duration::from_secs(120),
+                    "stop" => SystemTime::now() + Duration::from_secs(15),
+                    _ => deadline,
+                };
+                return run_workspace_cli(job, gate, entry, &args, deadline.min(limit));
+            }
+        } else if unsafe { libc::getpgrp() } != i32::try_from(std::process::id())?
+            && unsafe { libc::setpgid(0, 0) } != 0
+        {
+            return Err(io::Error::last_os_error())
+                .context("isolating workspace VMM process group");
+        }
+    }
     arm_timer(claim.exp)?;
     ProcessIdentity::publish(job, if boot { VMM } else { CLI })?;
     Err(Command::new(engine).args(args).exec().into())
+}
+
+fn run_workspace_cli(
+    job: &Path,
+    gate: File,
+    entry: &Path,
+    args: &[OsString],
+    deadline: SystemTime,
+) -> Result<()> {
+    ensure!(
+        SystemTime::now() < deadline,
+        "workspace CLI deadline expired"
+    );
+    ensure!(
+        workspace_cli_clean(job)?,
+        "previous workspace CLI cleanup is unconfirmed"
+    );
+    ProcessIdentity::publish(job, WORKSPACE_CLI_GUARD)?;
+    let child = Command::new(entry)
+        .arg(WORKSPACE_CLI_WORKER)
+        .args(args)
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            clear_workspace_cli(job)?;
+            return Err(error.into());
+        }
+    };
+    drop(gate);
+    let pid = child.id();
+    let completed = wait_for_cli(job, pid, deadline)?;
+    let group = pid.try_into()?;
+    loop {
+        kill_group(group)?;
+        if !group_live(group)? {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    let exit = child.wait()?;
+    let gate = File::open(job.join("gate"))?;
+    gate.lock()?;
+    clear_workspace_cli(job)?;
+    ensure!(completed, "workspace CLI interrupted");
+    std::process::exit(exit.code().unwrap_or(125));
+}
+
+fn workspace_cli_clean(job: &Path) -> Result<bool> {
+    Ok(!job.join(WORKSPACE_CLI_GUARD).try_exists()? && !job.join(CLI).try_exists()?)
+}
+
+fn clear_workspace_cli(job: &Path) -> Result<()> {
+    match fs::remove_file(job.join(CLI)) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_file(job.join(WORKSPACE_CLI_GUARD))?;
+    durable(&File::open(job)?)?;
+    Ok(())
+}
+
+fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime) -> Result<bool> {
+    loop {
+        if ending(job)? {
+            return Ok(false);
+        }
+        let Ok(left) = deadline.duration_since(SystemTime::now()) else {
+            return Ok(false);
+        };
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            if matches!(
+                info.si_code,
+                libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+            ) {
+                return Ok(true);
+            }
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error).context("waiting for workspace CLI");
+            }
+        }
+        sleep(left.min(Duration::from_millis(10)));
+    }
 }

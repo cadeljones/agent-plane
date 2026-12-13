@@ -5,7 +5,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -57,6 +57,10 @@ impl Server {
 
     fn with_config(config: Value) -> Self {
         let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        Self::with_dir(config, dir)
+    }
+
+    fn with_dir(config: Value, dir: TempDir) -> Self {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let signer = SigningKey::from_bytes(&[12; 32]);
         let pem = signer
@@ -86,7 +90,11 @@ impl Server {
     }
 
     fn sign(&self, data: &Value) -> String {
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        self.sign_as("JWT", data)
+    }
+
+    fn sign_as(&self, typ: &str, data: &Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(json!({"alg":"EdDSA","typ":typ}).to_string());
         let body = URL_SAFE_NO_PAD.encode(data.to_string());
         let payload = format!("{header}.{body}");
         let signature = self.signer.sign(payload.as_bytes());
@@ -98,26 +106,57 @@ impl Server {
     }
 
     fn request_for(&self, token: &str, id: &str, lease: Option<&str>, expected: u16) -> Value {
-        let mut sock = UnixStream::connect(self.dir.path().join("runtime.sock")).unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (verb, suffix, body) = match lease {
             Some(lease) => ("POST", String::new(), json!({"lease":lease}).to_string()),
             None => ("GET", format!("/{id}"), String::new()),
         };
-        write!(sock,"{verb} /v1/sandboxes{suffix} HTTP/1.1\r\nHost: runtime\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
-        let mut result = String::new();
-        sock.read_to_string(&mut result).unwrap();
-        let (head, body) = result.split_once("\r\n\r\n").unwrap();
-        assert_eq!(
-            head.split_whitespace().nth(1).unwrap(),
-            expected.to_string(),
-            "{head}"
-        );
+        self.http(
+            "runtime.sock",
+            token,
+            verb,
+            &format!("/v1/sandboxes{suffix}"),
+            &body,
+            expected,
+        )
+    }
+
+    fn http(
+        &self,
+        socket: &str,
+        token: &str,
+        verb: &str,
+        path: &str,
+        body: &str,
+        expected: u16,
+    ) -> Value {
+        let (code, body) = self.http_response(socket, token, verb, path, body);
+        assert_eq!(code, expected, "{verb} {path}: {body}");
         if expected == 200 {
-            serde_json::from_str(body).unwrap()
+            serde_json::from_str(&body).unwrap()
         } else {
             Value::Null
         }
+    }
+
+    fn http_response(
+        &self,
+        socket: &str,
+        token: &str,
+        verb: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        let mut sock = UnixStream::connect(self.dir.path().join(socket)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(sock,"{verb} {path} HTTP/1.1\r\nHost: runtime\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        let mut result = String::new();
+        sock.read_to_string(&mut result).unwrap();
+        let (head, body) = result.split_once("\r\n\r\n").unwrap();
+        (
+            head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            body.to_owned(),
+        )
     }
 
     fn wait(&self) -> Value {
@@ -655,6 +694,804 @@ fn recovery_retries_pending_cleanup_without_deleting_replacement_state() {
 
 fn real_engine() -> PathBuf {
     fs::canonicalize(env::var_os("AP_SMOLVM").unwrap()).unwrap()
+}
+
+fn wait_status(server: &Server, id: &str, status: &str) {
+    let start = Instant::now();
+    loop {
+        let (code, body) = server.http_response(
+            "runtime.sock",
+            TOKEN,
+            "GET",
+            &format!("/v1/sandboxes/{id}"),
+            "",
+        );
+        if code == 200 {
+            let data: Value = serde_json::from_str(&body).unwrap();
+            if data["status"] == status {
+                return;
+            }
+            assert_ne!(data["status"], "exited", "{data}");
+        } else {
+            assert_eq!(code, 503, "{body}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(100), "{code}: {body}");
+        sleep(Duration::from_millis(150));
+    }
+}
+
+fn lifecycle(server: &Server, id: &str, operation: &str, expected: u16) -> Value {
+    let now = claims()["iat"].as_u64().unwrap();
+    let grant = server.sign_as(
+        &format!("ap-{operation}+jwt"),
+        &json!({"sub":id,"aud":"lab","iat":now,"exp":now+30}),
+    );
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        &format!("/v1/sandboxes/{id}/{operation}"),
+        &json!({"lease":grant}).to_string(),
+        expected,
+    )
+}
+
+#[test]
+fn suspend_and_archive_wait_for_a_nearby_issue_time_and_reject_invalid_windows() {
+    let (_dir, vm) = engine("exit 1");
+    let server = Server::new(vm);
+    for operation in ["suspend", "archive"] {
+        let request = |iat, exp, status| {
+            let grant = server.sign_as(
+                &format!("ap-{operation}+jwt"),
+                &json!({"sub":ID,"aud":"lab","iat":iat,"exp":exp}),
+            );
+            server.http(
+                "runtime.sock",
+                TOKEN,
+                "POST",
+                &format!("/v1/sandboxes/{ID}/{operation}"),
+                &json!({"lease":grant}).to_string(),
+                status,
+            );
+        };
+        let now = claims()["iat"].as_u64().unwrap();
+        request(now + 30, now + 60, 403);
+        request(now - 30, now, 403);
+        request(now, now + 61, 403);
+        let iat = claims()["iat"].as_u64().unwrap() + 2;
+        request(iat, iat + 30, 404);
+        assert!(claims()["iat"].as_u64().unwrap() >= iat);
+    }
+}
+
+fn suspend(server: &Server, id: &str) {
+    lifecycle(server, id, "suspend", 200);
+    wait_status(server, id, "suspended");
+}
+
+fn workspace(id: &str, previous: Option<&str>, token: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut data = claims();
+    data.as_object_mut().unwrap().remove("command");
+    data["sub"] = json!(id);
+    data["jti"] = json!(id);
+    data["exp"] = json!(data["iat"].as_u64().unwrap() + 160);
+    data["workspace"] = json!({"id":ID,"session_id":"cccccccccccccccccccccccccccccccc","project":"octocat","compartment":"lab",
+        "token_sha256":format!("{:x}",Sha256::digest(token.as_bytes())),"resume_from":previous});
+    data
+}
+
+const WAKE: &str = "22222222222222222222222222222222";
+const NEXT: &str = "33333333333333333333333333333333";
+const LATER: &str = "44444444444444444444444444444444";
+const TOOL_TOKEN: &str = "workspace-tool-token";
+
+fn fake_workspace() -> (TempDir, PathBuf) {
+    engine(
+        r#"
+case "$1:$2" in
+  machine:create)
+    printf 'unpushed edits\n' >storage.raw
+    if test -f "$events/block-create"; then
+      sleep 120 &
+      printf '%s\n' "$$" "$!" >"$events/create-group"
+      wait
+    fi
+    if test -f "$events/leave-create-helper"; then
+      sleep 120 &
+      printf '%s\n' "$!" >"$events/create-helper"
+    fi;;
+  machine:start)
+    rm -f vm.pid
+    "$SMOLVM_BOOT_BINARY" _boot-vm-owned fake-config fake-token </dev/null >/dev/null 2>&1 &
+    for i in $(seq 1 100); do
+      test ! -s vm.pid || exit 0
+      sleep 0.02
+    done
+    exit 1;;
+  machine:exec)
+    cat >/dev/null
+    if test -f "$events/fail-checkout"; then exit 1; fi
+    for last do :; done
+    if test "$last" = .agents/resume; then
+      if test -f "$events/fail-resume"; then exit 1; fi
+      if test -f "$events/block-resume"; then
+        printf '%s\n' "$$" >"$events/resume-cli"
+        exec sleep 120
+      fi
+    fi;;
+  machine:stop)
+    if test -f "$events/fail-stop"; then
+      while ! test -f "$events/release-stop"; do sleep 0.02; done
+      exit 1
+    fi
+    kill "$(cat vm.pid)";;
+  _boot-vm-owned:*)
+    printf '%s\n' "$$" >vm.pid
+    exec sleep 120;;
+  *) exit 1;;
+esac
+"#,
+    )
+}
+
+fn workspace_disk(server: &Server) -> PathBuf {
+    server.dir.path().join("spaces").join(ID).join("vm")
+}
+
+fn workspace_supervisor(server: &Server, id: &str) -> u32 {
+    child_pid(server.process.id(), |cmd| {
+        cmd.get(1..) == Some(&[".", "supervise", id])
+    })
+}
+
+fn assert_process_stopped(pid: i32) {
+    let status = process_state(pid);
+    assert!(
+        status.trim().is_empty() || status.trim_start().starts_with('Z'),
+        "process {pid}: {status}"
+    );
+}
+
+fn workspace_lease(id: &str, previous: Option<&str>, seconds: u64) -> Value {
+    let mut data = workspace(id, previous, TOOL_TOKEN);
+    data["exp"] = json!(data["iat"].as_u64().unwrap() + seconds);
+    data
+}
+
+fn start_workspace(server: &Server, id: &str, previous: Option<&str>) {
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(id, previous, 30))),
+        200,
+    );
+    wait_status(server, id, "running");
+}
+
+fn workspace_vmm(server: &Server) -> i32 {
+    fs::read_to_string(workspace_disk(server).join("vm.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn wait_for_file(path: &Path) {
+    let start = Instant::now();
+    while !path.is_file() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "missing {path:?}"
+        );
+        sleep(Duration::from_millis(25));
+    }
+}
+
+fn workspace_result(server: &Server, id: &str) -> Value {
+    wait_for_file(&server.dir.path().join("jobs").join(id).join("result"));
+    server.request_for(TOKEN, id, None, 200)
+}
+
+#[test]
+fn workspace_tool_socket_binds_and_cleans_up_in_a_long_runtime_directory() {
+    let (_dir, vm) = fake_workspace();
+    let dir = tempfile::Builder::new()
+        .prefix("runtime-directory-long-enough-to-exceed-unix-socket-path-limit-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let endpoint = dir.path().join("tools").join(ID);
+    assert!(endpoint.as_os_str().len() >= 108);
+    let server = Server::with_dir(json!({"host_id":"lab","smolvm":vm}), dir);
+    start_workspace(&server, ID, None);
+    assert!(
+        fs::symlink_metadata(&endpoint)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    suspend(&server, ID);
+    assert!(!endpoint.try_exists().unwrap());
+}
+
+#[test]
+fn pending_wake_blocks_stale_archive_and_another_wake_until_its_vm_stops() {
+    let (_dir, vm) = fake_workspace();
+    let server = Server::new(vm);
+    start_workspace(&server, ID, None);
+    suspend(&server, ID);
+    fs::File::create(server.events.join("block-resume")).unwrap();
+    let wake = server.sign(&workspace_lease(WAKE, Some(ID), 6));
+    server.request(TOKEN, Some(&wake), 200);
+    let cli = wait_for_pids(&server.events.join("resume-cli"), 1)[0];
+    let vmm = workspace_vmm(&server);
+    lifecycle(&server, ID, "archive", 409);
+    let supervisor = workspace_supervisor(&server, WAKE) as i32;
+    assert_eq!(unsafe { libc::kill(supervisor, libc::SIGKILL) }, 0);
+    let start = Instant::now();
+    while !process_state(supervisor).trim().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    server.request_for(TOKEN, WAKE, None, 503);
+    lifecycle(&server, ID, "archive", 409);
+    assert!(!process_state(vmm).trim().is_empty());
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(NEXT, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, NEXT)["exit_code"], 125);
+    assert_eq!(
+        fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    assert_eq!(
+        workspace_result(&server, WAKE)["stderr"],
+        "sandbox supervisor lost"
+    );
+    assert_process_stopped(vmm);
+    assert_process_stopped(cli);
+    fs::remove_file(server.events.join("block-resume")).unwrap();
+    start_workspace(&server, LATER, Some(ID));
+    suspend(&server, LATER);
+    lifecycle(&server, ID, "archive", 409);
+    assert_eq!(
+        lifecycle(&server, LATER, "archive", 200)["status"],
+        "archived"
+    );
+}
+
+#[test]
+fn expired_ready_workspace_has_one_terminal_result_and_can_be_recovered() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    let signed = server.sign(&workspace_lease(ID, None, 6));
+    server.request(TOKEN, Some(&signed), 200);
+    wait_status(&server, ID, "running");
+    let supervisor = workspace_supervisor(&server, ID);
+    let stopped = Stopped::new(supervisor);
+    let terminal = workspace_result(&server, ID);
+    assert_eq!(
+        terminal,
+        json!({"sandbox_id":ID,"status":"exited","workspace_ready":true,"exit_code":125,"stdout":"","stderr":"compute lease expired"})
+    );
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    drop(stopped);
+    let start = Instant::now();
+    while !process_state(supervisor as i32).trim().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workspace_result(&server, ID), terminal);
+    start_workspace(&server, WAKE, Some(ID));
+    lifecycle(&server, ID, "archive", 409);
+    assert_eq!(
+        fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    suspend(&server, WAKE);
+    assert_eq!(workspace_result(&server, ID), terminal);
+}
+
+#[test]
+fn failed_fresh_checkout_reclaims_workspace_disk_but_failed_resume_keeps_it() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm.clone());
+    fs::File::create(server.events.join("fail-checkout")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 30))),
+        200,
+    );
+    let failed = workspace_result(&server, ID);
+    assert_eq!(failed["exit_code"], 125);
+    assert_eq!(failed["workspace_ready"], false);
+    lifecycle(&server, ID, "archive", 409);
+    assert!(!workspace_disk(&server).exists());
+    fs::remove_file(server.events.join("fail-checkout")).unwrap();
+
+    let server = one_slot(vm);
+    start_workspace(&server, ID, None);
+    suspend(&server, ID);
+    fs::File::create(server.events.join("fail-resume")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(WAKE, Some(ID), 30))),
+        200,
+    );
+    let failed = workspace_result(&server, WAKE);
+    assert_eq!(failed["exit_code"], 125);
+    assert_eq!(failed["workspace_ready"], false);
+    assert_eq!(
+        fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    assert_eq!(lifecycle(&server, ID, "archive", 200)["status"], "archived");
+}
+
+#[test]
+fn archives_latest_ready_exited_workspace_after_a_failed_resume_without_another_wake() {
+    let (_dir, vm) = fake_workspace();
+    let mut server = one_slot(vm);
+    let signed = server.sign(&workspace_lease(ID, None, 30));
+    server.request(TOKEN, Some(&signed), 200);
+    wait_status(&server, ID, "running");
+    assert_eq!(
+        unsafe { libc::kill(workspace_vmm(&server), libc::SIGKILL) },
+        0
+    );
+    let mut terminal = workspace_result(&server, ID);
+    assert_eq!(terminal["status"], "exited");
+    assert_eq!(terminal["workspace_ready"], true);
+    let stored = job(&server).join("result");
+    let original = fs::read(&stored).unwrap();
+
+    fs::File::create(server.events.join("fail-resume")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(WAKE, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, WAKE)["workspace_ready"], false);
+    lifecycle(&server, WAKE, "archive", 409);
+    assert!(workspace_disk(&server).is_dir());
+
+    terminal["status"] = json!("archived");
+    terminal.as_object_mut().unwrap().remove("workspace_ready");
+    assert_eq!(lifecycle(&server, ID, "archive", 200), terminal);
+    assert!(!workspace_disk(&server).exists());
+    server.restart();
+    assert_eq!(lifecycle(&server, ID, "archive", 200), terminal);
+    assert_eq!(server.request(TOKEN, None, 200), terminal);
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200),
+        json!({"sandbox_id":ID,"status":"archived"})
+    );
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(NEXT, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, NEXT)["workspace_ready"], false);
+    assert_eq!(fs::read(stored).unwrap(), original);
+    assert!(!workspace_disk(&server).exists());
+}
+
+#[test]
+fn failed_workspace_stop_does_not_report_a_dead_tool_endpoint_as_running() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    start_workspace(&server, ID, None);
+    let vmm = workspace_vmm(&server);
+    let socket = server.dir.path().join("tools").join(ID);
+    assert!(UnixStream::connect(&socket).is_ok());
+    fs::File::create(server.events.join("fail-stop")).unwrap();
+    lifecycle(&server, ID, "suspend", 200);
+    fs::File::create(server.events.join("release-stop")).unwrap();
+    wait_for_file(&job(&server).join("pending-result"));
+    assert!(UnixStream::connect(socket).is_err());
+    assert!(!process_state(vmm).trim().is_empty());
+    assert!(!job(&server).join("result").exists());
+    server.request(TOKEN, None, 503);
+    lifecycle(&server, ID, "archive", 409);
+    let another = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&another), 503);
+    assert_eq!(unsafe { libc::kill(vmm, libc::SIGKILL) }, 0);
+    let exited = workspace_result(&server, ID);
+    assert_eq!(exited["status"], "exited");
+    assert_eq!(exited["workspace_ready"], true);
+}
+
+#[test]
+fn wake_and_archive_refuse_replacement_vm_directories_and_symlinks() {
+    let (_dir, vm) = fake_workspace();
+    let server = Server::new(vm);
+    start_workspace(&server, ID, None);
+    suspend(&server, ID);
+    let disk = workspace_disk(&server);
+    let owned = disk.with_file_name("owned");
+    fs::rename(&disk, &owned).unwrap();
+    fs::create_dir(&disk).unwrap();
+    fs::write(disk.join("foreign"), "keep").unwrap();
+    let wake = server.sign(&workspace_lease(WAKE, Some(ID), 30));
+    server.request(TOKEN, Some(&wake), 200);
+    assert_eq!(workspace_result(&server, WAKE)["exit_code"], 125);
+    lifecycle(&server, ID, "archive", 500);
+    assert_eq!(fs::read_to_string(disk.join("foreign")).unwrap(), "keep");
+    fs::rename(&disk, owned.with_file_name("replacement")).unwrap();
+    std::os::unix::fs::symlink(&owned, &disk).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(NEXT, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, NEXT)["exit_code"], 125);
+    lifecycle(&server, ID, "archive", 500);
+    assert!(fs::symlink_metadata(&disk).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(owned.join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    fs::remove_file(&disk).unwrap();
+    fs::rename(owned, &disk).unwrap();
+    assert_eq!(lifecycle(&server, ID, "archive", 200)["status"], "archived");
+    assert!(!disk.exists());
+}
+
+#[test]
+fn lost_workspace_supervisor_reaps_create_group_and_failed_disk_on_restart() {
+    let (_dir, vm) = fake_workspace();
+    let mut server = one_slot(vm);
+    fs::File::create(server.events.join("block-create")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 30))),
+        200,
+    );
+    let pids = wait_for_pids(&server.events.join("create-group"), 2);
+    let stopped = Stopped::new(pids[0] as u32);
+    assert!(job(&server).join("cli").is_file());
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, ID) as i32, libc::SIGKILL) },
+        0
+    );
+    server.restart();
+    assert_eq!(
+        workspace_result(&server, ID)["stderr"],
+        "sandbox supervisor lost"
+    );
+    for pid in pids {
+        assert_process_stopped(pid);
+    }
+    drop(stopped);
+    assert!(!workspace_disk(&server).exists());
+    fs::remove_file(server.events.join("block-create")).unwrap();
+    let lease = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&lease), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn lost_workspace_cli_guard_leaves_capacity_and_disk_reserved_when_cleanup_is_uncertain() {
+    let (_dir, vm) = fake_workspace();
+    let mut server = one_slot(vm);
+    fs::File::create(server.events.join("block-create")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 30))),
+        200,
+    );
+    let pids = wait_for_pids(&server.events.join("create-group"), 2);
+    let guard: Value =
+        serde_json::from_slice(&fs::read(job(&server).join("cli-guard")).unwrap()).unwrap();
+    let guard = guard["pid"].as_i64().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(guard, libc::SIGKILL) }, 0);
+    wait_for_process_stop(guard);
+    assert_eq!(unsafe { libc::kill(pids[0], libc::SIGKILL) }, 0);
+    wait_for_process_stop(pids[0]);
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, ID) as i32, libc::SIGKILL) },
+        0
+    );
+    server.restart();
+    wait_for_file(&job(&server).join("pending-result"));
+    assert_eq!(unsafe { libc::getpgid(pids[1]) }, pids[0]);
+    server.request(TOKEN, None, 503);
+    let another = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&another), 503);
+    assert_eq!(unsafe { libc::kill(pids[1], libc::SIGKILL) }, 0);
+    wait_for_process_stop(pids[1]);
+    server.request(TOKEN, Some(&another), 503);
+    assert!(!job(&server).join("result").exists());
+    assert!(workspace_disk(&server).is_dir());
+
+    let claim = job(&server).join("claim");
+    let mut prior: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    prior["boot"] = json!("00000000-0000-0000-0000-000000000000");
+    fs::write(claim, prior.to_string()).unwrap();
+    server.restart();
+    assert_eq!(workspace_result(&server, ID)["workspace_ready"], false);
+    assert!(!workspace_disk(&server).exists());
+    server.request(TOKEN, Some(&another), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+fn wait_for_process_stop(pid: i32) {
+    let start = Instant::now();
+    loop {
+        let state = process_state(pid);
+        if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "process {pid}: {state}"
+        );
+        sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn workspace_cli_cleans_up_its_group_even_if_the_command_exits_first() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    fs::File::create(server.events.join("leave-create-helper")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 8))),
+        200,
+    );
+    let helper = wait_for_pids(&server.events.join("create-helper"), 1)[0];
+    wait_status(&server, ID, "running");
+    assert_process_stopped(helper);
+    suspend(&server, ID);
+}
+
+#[test]
+fn workspace_cli_deadline_kills_its_group_without_runtime_or_supervisor() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    fs::File::create(server.events.join("block-create")).unwrap();
+    let data = workspace_lease(ID, None, 5);
+    server.request(TOKEN, Some(&server.sign(&data)), 200);
+    let pids = wait_for_pids(&server.events.join("create-group"), 2);
+    let stopped = (
+        Stopped::new(pids[0] as u32),
+        Stopped::new(workspace_supervisor(&server, ID)),
+        Stopped::new(server.process.id()),
+    );
+    let expires = UNIX_EPOCH + Duration::from_secs(data["exp"].as_u64().unwrap());
+    sleep(
+        (expires + Duration::from_millis(300))
+            .duration_since(SystemTime::now())
+            .unwrap(),
+    );
+    for pid in pids {
+        assert_process_stopped(pid);
+    }
+    drop(stopped);
+    assert_eq!(
+        workspace_result(&server, ID)["stderr"],
+        "compute lease expired"
+    );
+    assert!(!workspace_disk(&server).exists());
+}
+
+#[test]
+#[ignore = "requires AP_SMOLVM and outbound HTTPS"]
+fn workspace_tools_follow_the_signed_placement_across_suspend_and_wake() {
+    let mut server = Server::new(real_engine());
+    let key = "first-session-identity";
+    let wake_key = "replacement-session-identity";
+    let first = server.sign(&workspace(ID, None, key));
+    server.request(TOKEN, Some(&first), 200);
+    wait_status(&server, ID, "running");
+    server.restart();
+    let call = |id: &str, token: &str, tool: &str, args: Value, code: u16| {
+        server.http(
+            &format!("tools/{id}"),
+            token,
+            "POST",
+            "/v1/tools",
+            &json!({"tool":tool,"arguments":args}).to_string(),
+            code,
+        )
+    };
+    call(ID, TOKEN, "read", json!({"path":"README"}), 401);
+    let read = call(ID, key, "read", json!({"path":"README"}), 200);
+    assert_eq!(read["stdout"], "Hello World!\n", "{read}");
+    let edit = call(
+        ID,
+        key,
+        "edit",
+        json!({"path":"README","oldText":"World","newText":"workspace"}),
+        200,
+    );
+    assert_eq!(edit["exit_code"], 0, "{edit}");
+    let hook = call(
+        ID,
+        key,
+        "write",
+        json!({"path":".agents/resume","content":"#!/bin/sh\necho resumed >ran\n"}),
+        200,
+    );
+    assert_eq!(hook["exit_code"], 0, "{hook}");
+    let run = call(
+        ID,
+        key,
+        "bash",
+        json!({"command":"chmod +x .agents/resume; git diff --name-only; echo command >&2; exit 19"}),
+        200,
+    );
+    assert_eq!(
+        run,
+        json!({"stdout":"README\n","stderr":"command\n","exit_code":19})
+    );
+    suspend(&server, ID);
+    assert!(UnixStream::connect(server.dir.path().join("tools").join(ID)).is_err());
+    let next = "22222222222222222222222222222222";
+    let wake = server.sign(&workspace(next, Some(ID), wake_key));
+    server.request(TOKEN, Some(&wake), 200);
+    wait_status(&server, next, "running");
+    call(next, key, "read", json!({"path":"README"}), 401);
+    let result = call(
+        next,
+        wake_key,
+        "bash",
+        json!({"command":"cat README ran"}),
+        200,
+    );
+    assert_eq!(result["stdout"], "Hello workspace!\nresumed\n", "{result}");
+    let archive = |id: &str, typ: &str, code| {
+        let now = claims()["iat"].as_u64().unwrap();
+        let grant = server.sign_as(typ, &json!({"sub":id,"aud":"lab","iat":now,"exp":now+30}));
+        server.http(
+            "runtime.sock",
+            TOKEN,
+            "POST",
+            &format!("/v1/sandboxes/{id}/archive"),
+            &json!({"lease":grant}).to_string(),
+            code,
+        )
+    };
+    archive(next, "ap-archive+jwt", 409);
+    archive(next, "ap-suspend+jwt", 403);
+    suspend(&server, next);
+    archive(ID, "ap-archive+jwt", 409);
+    let disk = server.dir.path().join("spaces").join(ID).join("vm");
+    assert!(disk.is_dir());
+    assert_eq!(archive(next, "ap-archive+jwt", 200)["status"], "archived");
+    assert!(!disk.exists());
+    assert_eq!(archive(next, "ap-archive+jwt", 200)["status"], "archived");
+    assert_eq!(
+        server.request(TOKEN, Some(&wake), 200)["status"],
+        "archived"
+    );
+    let third = "33333333333333333333333333333333";
+    let stale = server.sign(&workspace(third, Some(next), wake_key));
+    server.request(TOKEN, Some(&stale), 200);
+    assert_eq!(server.wait_for(third)["exit_code"], 125);
+    assert!(!disk.exists());
+}
+
+fn workspace_tool(
+    server: &Server,
+    id: &str,
+    token: &str,
+    tool: &str,
+    args: Value,
+    expected: u16,
+) -> Value {
+    server.http(
+        &format!("tools/{id}"),
+        token,
+        "POST",
+        "/v1/tools",
+        &json!({"tool":tool,"arguments":args}).to_string(),
+        expected,
+    )
+}
+
+#[test]
+#[ignore = "requires AP_SMOLVM and outbound HTTPS"]
+fn real_workspace_recovers_unpushed_edits_after_expiry_and_supervisor_loss() {
+    let server = one_slot(real_engine());
+    let first = server.sign(&workspace_lease(ID, None, 18));
+    server.request(TOKEN, Some(&first), 200);
+    wait_status(&server, ID, "running");
+    let edit = workspace_tool(
+        &server,
+        ID,
+        TOOL_TOKEN,
+        "edit",
+        json!({"path":"README","oldText":"World","newText":"expiry"}),
+        200,
+    );
+    assert_eq!(edit["exit_code"], 0, "{edit}");
+    let stopped = Stopped::new(workspace_supervisor(&server, ID));
+    let expired = workspace_result(&server, ID);
+    assert_eq!(expired["status"], "exited");
+    assert_eq!(expired["stderr"], "compute lease expired");
+    drop(stopped);
+
+    let wake_token = "workspace-tool-token-after-expiry";
+    let mut wake = workspace(WAKE, Some(ID), wake_token);
+    wake["exp"] = json!(wake["iat"].as_u64().unwrap() + 13);
+    server.request(TOKEN, Some(&server.sign(&wake)), 200);
+    wait_status(&server, WAKE, "running");
+    workspace_tool(
+        &server,
+        WAKE,
+        TOOL_TOKEN,
+        "read",
+        json!({"path":"README"}),
+        401,
+    );
+    let recovered = workspace_tool(
+        &server,
+        WAKE,
+        wake_token,
+        "read",
+        json!({"path":"README"}),
+        200,
+    );
+    assert_eq!(recovered["stdout"], "Hello expiry!\n");
+    let write = workspace_tool(
+        &server,
+        WAKE,
+        wake_token,
+        "write",
+        json!({"path":"new/unsent","content":"kept\n"}),
+        200,
+    );
+    assert_eq!(write["exit_code"], 0, "{write}");
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, WAKE) as i32, libc::SIGKILL) },
+        0
+    );
+    let start = Instant::now();
+    while UnixStream::connect(server.dir.path().join("tools").join(WAKE)).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    server.request_for(TOKEN, WAKE, None, 503);
+    lifecycle(&server, WAKE, "suspend", 409);
+    let latest_token = "workspace-tool-token-after-loss";
+    let next = server.sign(&workspace(NEXT, Some(WAKE), latest_token));
+    server.request(TOKEN, Some(&next), 503);
+    let lost = workspace_result(&server, WAKE);
+    assert_eq!(lost["status"], "exited");
+    assert_eq!(lost["stderr"], "sandbox supervisor lost");
+    server.request(TOKEN, Some(&next), 200);
+    wait_status(&server, NEXT, "running");
+    workspace_tool(
+        &server,
+        NEXT,
+        wake_token,
+        "read",
+        json!({"path":"README"}),
+        401,
+    );
+    let recovered = workspace_tool(
+        &server,
+        NEXT,
+        latest_token,
+        "bash",
+        json!({"command":"cat README new/unsent"}),
+        200,
+    );
+    assert_eq!(recovered["stdout"], "Hello expiry!\nkept\n");
+    suspend(&server, NEXT);
+    assert_eq!(
+        lifecycle(&server, NEXT, "archive", 200)["status"],
+        "archived"
+    );
+    assert_eq!(workspace_result(&server, ID), expired);
+    assert_eq!(workspace_result(&server, WAKE), lost);
 }
 
 fn child_pid(parent: u32, matches: impl Fn(&[&str]) -> bool) -> u32 {

@@ -12,7 +12,7 @@ use tokio::{
     time::sleep,
 };
 
-const IMAGE: &str =
+pub const IMAGE: &str =
     "buildpack-deps@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d";
 const LIMIT: usize = 256 * 1024;
 const START: &str = r#"cat >/tmp/ap-command
@@ -25,8 +25,8 @@ exec /bin/sh /tmp/ap-command </dev/null"#;
 #[derive(Deserialize, Serialize)]
 pub struct Output {
     pub exit_code: i32,
-    stdout: String,
-    stderr: String,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 impl Output {
@@ -39,7 +39,7 @@ impl Output {
     }
 }
 
-async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+pub async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
     loop {
@@ -55,13 +55,14 @@ async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     }
 }
 
-async fn expiry(deadline: SystemTime) {
+pub async fn expiry(deadline: SystemTime) {
     while let Ok(left) = deadline.duration_since(SystemTime::now()) {
         sleep(left.min(Duration::from_millis(250))).await;
     }
 }
 
 pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
+    let command = lease.command.as_deref().context("missing command")?;
     let home = engine::State::path(job);
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
@@ -102,7 +103,7 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
             START,
             "sh",
             &format!("https://github.com/{}.git", lease.repository),
-            &lease.command.len().to_string(),
+            &command.len().to_string(),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -114,7 +115,7 @@ pub async fn run(job: &Path, smolvm: &Path, lease: Lease) -> Result<Output> {
     let mut input = child.stdin.take().context("missing stdin")?;
     let output = child.stdout.take().context("missing stdout")?;
     let errors = child.stderr.take().context("missing stderr")?;
-    let send = async move { input.write_all(lease.command.as_bytes()).await };
+    let send = async move { input.write_all(command.as_bytes()).await };
     let finish = async { tokio::join!(child.wait(), send, drain(output), drain(errors)) };
     tokio::select! {
         biased;
