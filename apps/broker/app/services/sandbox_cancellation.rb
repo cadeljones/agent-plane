@@ -24,7 +24,8 @@ class SandboxCancellation
 
     raise SandboxLaunch::OperationConflict unless lease.confirmed_at
     return lease if lease.status == "exited"
-    raise SandboxLaunch::OperationConflict unless lease.status == "running" && lease.expires_at > now
+    cancelable = lease.status == "running" || (@settings.nomad_dispatch && lease.status == "starting")
+    raise SandboxLaunch::OperationConflict unless cancelable && lease.expires_at > now
 
     grant = CompactJws.sign({"aud" => lease.runtime_id, "sub" => lease.sandbox_id, "iat" => now, "exp" => expiry},
       @settings.lease_key, type: TYPE)

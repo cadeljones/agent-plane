@@ -7,6 +7,8 @@ class ProvisionerClient
   class Absent < Unconfirmed; end
 
   def initialize(settings)
+    @settings = settings
+    @nomad = settings.nomad_dispatch
     uri = settings.provisioner_uri
     if uri.scheme == "unix"
       @transport = {transport: "unix", addresses: [uri.path]}
@@ -25,7 +27,7 @@ class ProvisionerClient
   end
 
   def start_harness(lease)
-    perform(:post, @harnesses, lease, 4096, json: {lease: lease.signed_lease}).fetch("status")
+    start_placement(@harnesses, lease).fetch("status")
   end
 
   def suspend_harness(lease, grant)
@@ -37,7 +39,7 @@ class ProvisionerClient
   end
 
   def start_sandbox(lease)
-    result = perform(:post, @endpoint, lease, 4096, json: {lease: lease.signed_lease})
+    result = start_placement(@endpoint, lease)
     raise Unconfirmed if result["status"] == "archived"
     result
   end
@@ -68,13 +70,44 @@ class ProvisionerClient
 
   private
 
-  def perform(method, url, lease, limit, strict_receipt: false, **options)
-    session = HTTPX.with(**@transport, debug_redact: true, http1_class: BoundedHttp1,
-      ssl: {alpn_protocols: ["http/1.1"]}, decompress_response_body: false,
-      timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
-      headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
-    reply = session.request(method, url, **options)
+  def start_placement(endpoint, lease)
+    url = @nomad ? endpoint.sub(%r{/v1/}, "/v1/nomad/") : endpoint
+    perform(:post, url, lease, 4096, nomad_create: !!@nomad, json: {lease: lease.signed_lease})
+  end
+
+  def queued_placement(reply, lease, dispatch:)
+    id_field, id = case lease
+    when SandboxLease then ["sandbox_id", lease.sandbox_id]
+    when HarnessLease then ["harness_id", lease.harness_id]
+    else raise Unconfirmed
+    end
+    raise Unconfirmed unless NomadHttp.json(reply) == {id_field => id, "status" => "queued"}
+
+    if dispatch
+      @nomad.dispatch(lease, @settings)
+    else
+      lease.reload
+      raise Unconfirmed unless lease.status == "starting" && lease.expires_at > Time.now.to_i &&
+        (!lease.is_a?(SandboxLease) || lease.confirmed_at)
+    end
+    {id_field => id, "status" => "starting"}
+  end
+
+  def perform(method, url, lease, limit, strict_receipt: false, nomad_create: false, **options)
+    headers = {"Authorization" => "Bearer #{@token}"}
+    session = if @nomad
+      NomadHttp.session(limit, **@transport)
+    else
+      HTTPX.with(**@transport, debug_redact: true, http1_class: BoundedHttp1,
+        ssl: {alpn_protocols: ["http/1.1"]}, decompress_response_body: false,
+        timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
+        headers: {"Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
+    end
+    reply = session.request(method, url, headers: headers, **options)
     raise Unconfirmed if reply.is_a?(HTTPX::ErrorResponse)
+    if @nomad && reply.status == 202 && (nomad_create || method == :get)
+      return queued_placement(reply, lease, dispatch: nomad_create)
+    end
     if method == :get && reply.status == 404 && (reply.to_s.empty? || CompactJws.parse_json(reply.to_s) == {"error" => "unknown_sandbox"})
       raise Absent
     end
@@ -103,7 +136,7 @@ class ProvisionerClient
     end
     result
   rescue JSON::ParserError
-    raise Unconfirmed
+    raise Unconfirmed, cause: nil
   ensure
     reply&.close
     session&.close

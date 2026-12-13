@@ -59,7 +59,8 @@ class LaunchAuthorization
     end
     unless integer_in?(cpus, BrokerSettings::CPU_RANGE.begin, settings.max_cpus) &&
         integer_in?(memory_mib, BrokerSettings::MEMORY_RANGE.begin, settings.max_memory_mib) &&
-        integer_in?(lease_seconds, BrokerSettings::LEASE_RANGE.begin, settings.max_lease_seconds)
+        integer_in?(lease_seconds, BrokerSettings::LEASE_RANGE.begin, settings.max_lease_seconds) &&
+        (!settings.nomad_dispatch || [cpus, memory_mib] == NomadDispatch::SANDBOX_PROFILE)
       raise Invalid
     end
   end

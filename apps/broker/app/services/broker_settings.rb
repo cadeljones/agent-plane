@@ -13,7 +13,7 @@ class BrokerSettings
   attr_reader :preview_token, :host_key, :models, :gateway_token, :inference, :request_limit
   attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
-    :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key
+    :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key, :nomad_dispatch
 
   def initialize(env)
     @models = %w[pi claude].filter_map do |harness|
@@ -71,6 +71,7 @@ class BrokerSettings
       end
     end
     @provisioner_uri = provisioner_uri_for(required(env, "BROKER_PROVISIONER_URL")).freeze
+    @nomad_dispatch = NomadDispatch.new(env.fetch("BROKER_NOMAD_FILE")) if env.key?("BROKER_NOMAD_FILE")
     @runtime_id = required(env, "BROKER_RUNTIME_ID")
     @operator_key = read_key(env, "BROKER_OPERATOR_PUBLIC_KEY_FILE", private_key: false)
     @lease_key = read_key(env, "BROKER_LEASE_PRIVATE_KEY_FILE", private_key: true)
