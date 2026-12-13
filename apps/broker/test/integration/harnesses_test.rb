@@ -95,6 +95,35 @@ class HarnessesTest < PlacementsTest
     end
   end
 
+  test "canceling a pending TCP connect closes the underlying socket" do
+    connection = InferenceStream::Connection.new(URI("https://model.invalid"), addresses: [HTTPX::Resolver::Entry.new("127.0.0.1")])
+    client, peer = Socket.pair(:UNIX, :STREAM, 0)
+    connection.io.instance_variable_set(:@io, client)
+    connection.force_close(true)
+    assert client.closed?
+    assert_nil peer.read_nonblock(1, exception: false)
+  ensure
+    client&.close
+    peer&.close
+  end
+
+  test "periodic lease checks do not postpone the TLS handshake deadline" do
+    lease = start_inference
+    server = TCPServer.new("127.0.0.1", 0)
+    ticket = model_ticket(lease, server, "https")
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Timeout.timeout(9) { invoke(ticket) }
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_error 502, "inference_unavailable"
+    assert_in_delta 5, elapsed, 1.5
+    assert_equal "upstream_error", InferenceCall.sole.outcome
+    socket = server.accept_nonblock
+    assert_not_empty Timeout.timeout(1) { socket.read }
+  ensure
+    socket&.close
+    server&.close
+  end
+
   test "revocation while waiting for provider headers does not become an upstream failure" do
     lease = start_inference
     with_model(lease, nil, before_headers: -> { lease.update!(status: "stopping") }) do |ticket, peer|
@@ -432,14 +461,18 @@ class HarnessesTest < PlacementsTest
 
   private
 
-  def with_model(lease, content, stalled: false, before_headers: nil)
-    server = TCPServer.new("127.0.0.1", 0)
+  def model_ticket(lease, server, scheme)
     settings = BrokerSettings.current
     route = settings.inference.fetch("chat/completions").dup
-    route.instance_variable_set(:@url, "http://127.0.0.1:#{server.local_address.ip_port}/v1/chat/completions")
+    route.instance_variable_set(:@url, "#{scheme}://127.0.0.1:#{server.local_address.ip_port}/v1/chat/completions")
     settings.instance_variable_set(:@inference, {"chat/completions" => route})
     exchange(proof(lease))
-    ticket = response.parsed_body.fetch("ticket")
+    response.parsed_body.fetch("ticket")
+  end
+
+  def with_model(lease, content, stalled: false, before_headers: nil)
+    server = TCPServer.new("127.0.0.1", 0)
+    ticket = model_ticket(lease, server, "http")
     peer = Thread.new do
       socket = server.accept
       begin

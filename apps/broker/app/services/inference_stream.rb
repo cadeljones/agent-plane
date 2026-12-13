@@ -13,6 +13,15 @@ class InferenceStream
     end
   end
 
+  class Connection < HTTPX::Connection
+    private
+
+    def purge_after_closed
+      io.socket&.close if io&.state == :idle
+      super
+    end
+  end
+
   class Transport < HTTPX.plugin(:stream).class
     attr_accessor :guard
 
@@ -21,12 +30,16 @@ class InferenceStream
     def receive_requests(requests, selector)
       guard.call
       selector.extend(LeaseTimer).guard = guard
+      deadline = selector.after(CONNECT_TIMEOUT) { raise Interrupted }
+      requests.fetch(0).on(:headers) { deadline.cancel }
       super
     ensure
+      deadline&.cancel
       selector.each_connection.to_a.each { |connection| connection.force_close(true) }
     end
   end
 
+  CONNECT_TIMEOUT = 5
   MAX_RESPONSE = 16 * 1024 * 1024
   THREADS = [ENV.fetch("RAILS_MAX_THREADS", "5"), ENV["PUMA_MAX_THREADS"] || ENV["MAX_THREADS"] || "5"].map { |n| Integer(n, 10) }.min
   SLOTS = SizedQueue.new([1, (THREADS - 1) / 2].max)
@@ -123,8 +136,8 @@ class InferenceStream
   def receive(data)
     headers = {"Accept" => "text/event-stream", "Accept-Encoding" => "identity", "Connection" => "close"}
     headers["anthropic-version"] = "2023-06-01" if @call.route == "messages"
-    session = Transport.new(headers: headers, http1_class: BoundedHttp1, debug: Logger.new(nil),
-      ssl: {alpn_protocols: ["http/1.1"]}, timeout: {connect_timeout: 5, total_request_timeout: 240},
+    session = Transport.new(headers: headers, connection_class: Connection, http1_class: BoundedHttp1, debug: Logger.new(nil),
+      ssl: {alpn_protocols: ["http/1.1"]}, timeout: {connect_timeout: CONNECT_TIMEOUT, total_request_timeout: 240},
       max_response_body_size: MAX_RESPONSE, decompress_response_body: false)
     session.guard = method(:guard)
     stream = session.post(@provider.url, json: data, stream: true)
