@@ -233,8 +233,9 @@ impl Output {
             let skip = newline.map_or(data.len(), |index| index + 1);
             *discarded += skip;
             ensure!(
-                *discarded <= MAX_RECORD_BYTES,
-                "structured pane output prefix exceeds {MAX_RECORD_BYTES} bytes without a record boundary"
+                *discarded < MAX_RECORD_BYTES
+                    || (*discarded == MAX_RECORD_BYTES && newline.is_some()),
+                "structured pane output prefix has no record boundary within {MAX_RECORD_BYTES} bytes"
             );
             data = &data[skip..];
             if newline.is_some() {
@@ -354,13 +355,16 @@ pub(super) fn attach(
             }
             for part in buffer[..count].split_inclusive(|&byte| byte == b'\n') {
                 ensure!(
-                    rpc_record.len() + part.len() <= RPC_INPUT_RECORD_BYTES,
+                    rpc_record.len() + part.len() + usize::from(!part.ends_with(b"\n"))
+                        <= RPC_INPUT_RECORD_BYTES,
                     "RPC pane input record exceeds {RPC_INPUT_RECORD_BYTES} bytes"
                 );
                 rpc_record.extend_from_slice(part);
                 if part.ends_with(b"\n") {
+                    let line = &rpc_record[..rpc_record.len() - 1];
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
                     ensure!(
-                        serde_json::from_slice::<Value>(&rpc_record).is_ok(),
+                        !line.contains(&b'\r') && serde_json::from_slice::<Value>(line).is_ok(),
                         "invalid JSON record in RPC pane input"
                     );
                     let frame = pane.send_input(output.offset, &rpc_record, false)?;

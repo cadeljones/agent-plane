@@ -2495,12 +2495,12 @@ fn resume_rpc_tail_sends_fragmented_and_batched_records_whole_then_detaches_with
     let split = record.len() - 2;
     stdin.write_all(&record.as_bytes()[..split]).unwrap();
     stdin
-        .write_all(&[&record.as_bytes()[split..], b"{\"id\":2}\n"].concat())
+        .write_all(&[&record.as_bytes()[split..], b"{\"id\":2}\r\n"].concat())
         .unwrap();
     drop(stdin);
     let first = rpc_tail_exchange(&lab, Some(3), record.as_bytes());
     respond(first, "200 OK", "", pane_frame(3, b"", false));
-    let second = rpc_tail_exchange(&lab, Some(3), b"{\"id\":2}\n");
+    let second = rpc_tail_exchange(&lab, Some(3), b"{\"id\":2}\r\n");
     respond(second, "200 OK", "", pane_frame(3, b"", false));
     let output = lab.finish_without_another_request(child);
     assert!(output.status.success(), "{:?}", output);
@@ -2514,6 +2514,11 @@ fn resume_rpc_tail_refuses_trailing_invalid_input_without_forwarding_it_or_eof()
     let oversized = format!("\"{}\"\n", "a".repeat(32766));
     for (trailing, error) in [
         (oversized.as_bytes(), "input record exceeds 32768 bytes"),
+        (
+            b"{\"type\":\"get_state\",\"nested\":\r{\"type\":\"prompt\",\"message\":\"no\"}\r}\n"
+                .as_slice(),
+            "invalid JSON record in RPC pane input",
+        ),
         (
             b"not JSON\n".as_slice(),
             "invalid JSON record in RPC pane input",
@@ -2611,13 +2616,18 @@ fn resume_rpc_tail_bounds_and_requires_the_initial_record_boundary() {
         let mut cursor = 1024 * 1024;
         if !closed {
             let chunk = [b'x'; 32768];
-            for _ in 0..32 {
+            for _ in 0..31 {
                 respond(poll, "200 OK", "", pane_frame(cursor, &chunk, false));
                 cursor += chunk.len() as u64;
                 poll = rpc_tail_exchange(&lab, Some(cursor), b"");
             }
         }
-        respond(poll, "200 OK", "", pane_frame(cursor, b"x", closed));
+        respond(
+            poll,
+            "200 OK",
+            "",
+            pane_frame(cursor, &[b'x'; 32768], closed),
+        );
         let output = lab.finish_without_another_request(child);
         assert!(output.stdout.is_empty());
         failure(
@@ -2625,7 +2635,7 @@ fn resume_rpc_tail_bounds_and_requires_the_initial_record_boundary() {
             if closed {
                 "closed before the initial record boundary"
             } else {
-                "output prefix exceeds 1048576 bytes"
+                "output prefix has no record boundary within 1048576 bytes"
             },
         );
     }
