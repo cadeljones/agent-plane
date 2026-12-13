@@ -132,19 +132,20 @@ impl State {
         Ok(directory)
     }
 
-    pub fn cleanup(&self, job: &Path) -> Result<()> {
+    pub fn cleanup(&self, job: &Path) -> Result<bool> {
         let path = Self::path(job);
         let directory = self.open(&path)?;
         if directory.metadata()?.mode() & 0o777 == 0o500
             && fs::read_dir(&path)?.next().transpose()?.is_none()
         {
             durable(&directory)?;
-            return Ok(());
+            return Ok(true);
         }
         directory.set_permissions(fs::Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
-            let result = if entry.file_type()?.is_dir() {
+            let is_directory = entry.file_type()?.is_dir();
+            let result = if is_directory {
                 fs::remove_dir_all(entry.path())
             } else {
                 fs::remove_file(entry.path())
@@ -152,16 +153,18 @@ impl State {
             match result {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) if is_directory && e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    return Ok(false);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
         directory.set_permissions(fs::Permissions::from_mode(0o500))?;
-        ensure!(
-            fs::read_dir(&path)?.next().transpose()?.is_none(),
-            "engine state changed during cleanup"
-        );
+        if fs::read_dir(&path)?.next().transpose()?.is_some() {
+            return Ok(false);
+        }
         durable(&directory)?;
-        Ok(())
+        Ok(true)
     }
 }
 
