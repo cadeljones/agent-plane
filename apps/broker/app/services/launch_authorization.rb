@@ -2,6 +2,7 @@ require "digest"
 
 class LaunchAuthorization
   CLAIMS = %w[aud jti project compartment policy_revision iat exp repository command cpus memory_mib lease_seconds].sort.freeze
+  WORKSPACE_CLAIMS = (CLAIMS - ["command"] + ["workspace"]).sort.freeze
   OPERATION_ID = /\A[0-9a-f]{32}\z/
   MAX_LIFETIME = 300
   MAX_COMMAND_BYTES = 4096
@@ -12,7 +13,7 @@ class LaunchAuthorization
 
   def initialize(token, settings)
     @claims = CompactJws.verify(token, settings.operator_key)
-    unless @claims.is_a?(Hash) && @claims.keys.sort == CLAIMS &&
+    unless @claims.is_a?(Hash) && [CLAIMS, WORKSPACE_CLAIMS].include?(@claims.keys.sort) &&
         @claims["jti"].is_a?(String) && OPERATION_ID.match?(@claims["jti"]) && @claims["aud"] == settings.broker_id
       raise Invalid
     end
@@ -22,6 +23,8 @@ class LaunchAuthorization
   end
 
   def operation_id = @claims.fetch("jti")
+  def session_id = @claims.dig("workspace", "session_id")
+  def resume_from = @claims.dig("workspace", "resume_from")
   def cpus = @claims.fetch("cpus")
   def memory_mib = @claims.fetch("memory_mib")
   def lease_seconds = @claims.fetch("lease_seconds")
@@ -36,19 +39,37 @@ class LaunchAuthorization
       raise Invalid
     end
 
-    command = @claims.fetch("command")
-    unless command.is_a?(String) && command.bytesize <= MAX_COMMAND_BYTES && command.valid_encoding? && command.present? && !command.include?("\0") &&
-        integer_in?(cpus, BrokerSettings::CPU_RANGE.begin, settings.max_cpus) &&
+    if @claims.key?("workspace")
+      workspace = @claims["workspace"]
+      unless workspace.is_a?(Hash) && workspace.keys.sort == %w[resume_from session_id] &&
+          session_id.is_a?(String) && OPERATION_ID.match?(session_id) &&
+          (resume_from.nil? || (resume_from.is_a?(String) && OPERATION_ID.match?(resume_from)))
+        raise Invalid
+      end
+    else
+      command = @claims.fetch("command")
+      unless command.is_a?(String) && command.bytesize <= MAX_COMMAND_BYTES && command.valid_encoding? && command.present? && !command.include?("\0")
+        raise Invalid
+      end
+    end
+    unless integer_in?(cpus, BrokerSettings::CPU_RANGE.begin, settings.max_cpus) &&
         integer_in?(memory_mib, BrokerSettings::MEMORY_RANGE.begin, settings.max_memory_mib) &&
         integer_in?(lease_seconds, BrokerSettings::LEASE_RANGE.begin, settings.max_lease_seconds)
       raise Invalid
     end
   end
 
-  def lease_claims(settings, sandbox_id, now)
-    @claims.slice("jti", "repository", "command", "cpus", "memory_mib").merge(
+  def lease_claims(settings, sandbox_id, workspace_id, now)
+    claims = @claims.slice("jti", "repository", "command", "cpus", "memory_mib").merge(
       "aud" => settings.runtime_id, "sub" => sandbox_id, "iat" => now, "exp" => now + lease_seconds
     )
+    if workspace_id
+      token = settings.workspace_token(session_id, sandbox_id)
+      claims["workspace"] = @claims.fetch("workspace").merge("id" => workspace_id,
+        "project" => settings.project, "compartment" => settings.compartment,
+        "token_sha256" => Digest::SHA256.hexdigest(token))
+    end
+    claims
   end
 
   private

@@ -3,51 +3,75 @@ class SandboxesController < ActionController::API
 
   before_action :authenticate_dispatcher
 
+  before_action :load_launch, except: :show
+  before_action :load_sandbox, except: :create
+
+  rescue_from LaunchAuthorization::Invalid do
+    refuse("launch_not_authorized", 403)
+  end
+
+  rescue_from SandboxLaunch::CapacityExhausted do
+    refuse("capacity_exhausted", 409)
+  end
+
+  rescue_from SandboxLaunch::OperationConflict do
+    refuse("operation_conflict", 409)
+  end
+
+  rescue_from ProvisionerClient::Unconfirmed do
+    refuse("provisioner_unconfirmed", 502)
+  end
+
   def create
-    settings = BrokerSettings.current
+    lease = SandboxLaunch.new(BrokerSettings.current).call(@launch)
+    report(lease, "launch")
+  end
+
+  def lifecycle
+    operation = request.path_parameters.fetch(:operation)
+    lease = WorkspaceOperation.new(BrokerSettings.current).call(@launch, @lease, operation)
+    report(lease, operation)
+  end
+
+  def show
+    result = @lease.inspect_placement!(BrokerSettings.current)
+    result.delete("workspace_ready")
+    if @lease.status == "expired"
+      render json: {sandbox_id: @lease.sandbox_id, status: "expired"}
+    elsif result["status"] == "suspended" && @lease.status == "archiving"
+      render json: result
+    else
+      raise ProvisionerClient::Unconfirmed unless result["status"] == @lease.status
+      render json: result
+    end
+  end
+
+  private
+
+  def report(lease, operation)
+    Rails.logger.info("sandbox #{operation} operation_id=#{lease.operation_id} session_id=#{lease.session_id} status=#{lease.status}")
+    raise ProvisionerClient::Unconfirmed if lease.status == "archiving"
+    render json: {sandbox_id: lease.sandbox_id, status: lease.status}
+  end
+
+  def load_launch
     return refuse("invalid_request", 400) unless request.media_type == "application/json" && request.query_string.empty?
 
     body = request.body.read(MAX_BODY_BYTES + 1)
     return refuse("invalid_request", 400) if body.nil? || body.bytesize > MAX_BODY_BYTES
     payload = CompactJws.parse_json(body)
     return refuse("invalid_request", 400) unless payload.is_a?(Hash) && payload.keys == ["launch"] && payload["launch"].is_a?(String)
-
-    lease = SandboxLaunch.new(settings).call(payload.fetch("launch"))
-    Rails.logger.info("sandbox launch operation_id=#{lease.operation_id} status=#{lease.status}")
-    render json: {sandbox_id: lease.sandbox_id, status: lease.status}
+    @launch = payload.fetch("launch")
   rescue JSON::ParserError
     refuse("invalid_request", 400)
-  rescue LaunchAuthorization::Invalid
-    refuse("launch_not_authorized", 403)
-  rescue SandboxLaunch::CapacityExhausted
-    refuse("capacity_exhausted", 409)
-  rescue SandboxLaunch::OperationConflict
-    refuse("operation_conflict", 409)
-  rescue ProvisionerClient::Unconfirmed
-    refuse("provisioner_unconfirmed", 502)
   end
 
-  def show
+  def load_sandbox
     settings = BrokerSettings.current
-    lease = SandboxLease.find_by(sandbox_id: request.path_parameters.fetch(:id),
-      project: settings.project, compartment: settings.compartment,
-      policy_revision: settings.policy_revision, repository: settings.repository)
-    return refuse("unknown_sandbox", 404) unless lease
-    return refuse("provisioner_unconfirmed", 502) unless lease.placed_on?(settings)
-
-    result = ProvisionerClient.new(settings).inspect_sandbox(lease)
-    if result.fetch("status") == "exited"
-      SandboxLease.where(operation_id: lease.operation_id, status: %w[reserved running])
-        .update_all(status: "exited", signed_lease: nil, updated_at: Time.now)
-    elsif lease.expires_at <= Time.now.to_i || lease.status == "expired"
-      result = {"sandbox_id" => lease.sandbox_id, "status" => "expired"}
-    end
-    render json: result
-  rescue ProvisionerClient::Unconfirmed
-    refuse("provisioner_unconfirmed", 502)
+    @lease = SandboxLease.authorized(settings).find_by(sandbox_id: request.path_parameters.fetch(:id))
+    return refuse("unknown_sandbox", 404) unless @lease
+    raise ProvisionerClient::Unconfirmed unless @lease.placed_on?(settings)
   end
-
-  private
 
   def authenticate_dispatcher
     response.headers["Cache-Control"] = "no-store"
