@@ -30,9 +30,9 @@ README.md	MCP tool use policies
 README.md	The ability to create 1-to-infinite subagents or collaborator agents with arbitrarily scalable compute backing them
 README.md	Isolation from secret values, such as API keys
 README.md	Tunnels out from the agents' sandbox, e.g. for preview environments
-README.md	In agent-plane, an agent is defined by it's **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:
-README.md	**Agents never see secrets**. Agents only get one secret: their own session identity. They present that identity to agent-planes LLM gateway, MCP proxy, or access broker in order to obtain additional privileges. Even then, the secret won't enter the LLM's sandbox or context: it's injected outside
-README.md	Claude Code, Codex, OpenCode or Pi running on your local laptop (as a "head", with all tool calls running inside an agent-plane worker's "hands")
+README.md	In agent-plane, an agent is defined by its **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:
+README.md	**Agents never see secrets**. Agents only get one secret: their own session identity. They present that identity to agent-plane's LLM gateway, MCP proxy, or access broker in order to obtain additional privileges. Even then, the secret won't enter the LLM's sandbox or context: it's injected outside
+README.md	Claude Code, Codex, OpenCode or Pi running on your local laptop (as a "head", with all tool calls running inside an agent-plane sandbox's "hands")
 README.md	ADEs like T3Code, bb, Orca, Herdr Paseo and Conductor
 README.md	Software factories like Fabro
 README.md	Messaging channels like Slack, Telegram, and Whatsapp

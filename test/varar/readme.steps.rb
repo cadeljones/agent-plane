@@ -37,7 +37,7 @@ module ReadmeSteps
       "DISP-TEMPLATE-CATALOG",
       spec: "README.md#deploy-an-agent-with-one-file",
       sentences: [
-        "In agent-plane, an agent is defined by it's **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:"
+        "In agent-plane, an agent is defined by its **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:"
       ]
     ),
     SpecRules.alias_rule(
@@ -49,7 +49,7 @@ module ReadmeSteps
       "CLI-AP-HARNESS-ZERO-FLAG",
       spec: "README.md#client-neutral",
       sentences: [
-        "Claude Code, Codex, OpenCode or Pi running on your local laptop (as a \"head\", with all tool calls running inside an agent-plane worker's \"hands\")"
+        "Claude Code, Codex, OpenCode or Pi running on your local laptop (as a \"head\", with all tool calls running inside an agent-plane sandbox's \"hands\")"
       ]
     ),
     SpecRules.alias_rule(
