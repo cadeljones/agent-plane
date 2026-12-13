@@ -86,6 +86,9 @@ class HarnessLaunch
       lease.assign_attributes(operation_id: claims.fetch("jti"), harness_id: SecureRandom.hex(16),
         launch_digest: digest, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
         status: "reserved", cpus: CPU, memory_mib: MEMORY, expires_at: now + claims.fetch("lease_seconds"))
+      route = @settings.inference[InferenceCall::ROUTES.fetch(lease.harness)]
+      lease.inference_digest = route&.digest
+      lease.request_limit = @settings.request_limit if route
       payload = lease.attributes.slice("session_id", "project", "compartment", "harness", "interface", "model_id",
         "sandbox_id", "cpus", "memory_mib").merge("aud" => lease.runtime_id, "sub" => lease.harness_id,
           "jti" => lease.operation_id, "iat" => now, "exp" => lease.expires_at, "sealed" => lease.sealed_tokens(@settings))
@@ -101,6 +104,10 @@ class HarnessLaunch
     if previous
       unless HarnessLease.authorized(@settings).exists?(id: previous.id) && previous.harness == claims["harness"] &&
           previous.model_id == claims["model_id"] && previous.sandbox_id.nil? == claims["sandbox_id"].nil?
+        raise LaunchAuthorization::Invalid
+      end
+      route = @settings.inference[InferenceCall::ROUTES.fetch(previous.harness)]
+      unless previous.inference_digest == route&.digest && (!route || previous.request_limit == @settings.request_limit)
         raise LaunchAuthorization::Invalid
       end
       unless previous.harness_id == claims["resume_from"] && previous.expires_at <= now &&

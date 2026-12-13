@@ -1,5 +1,8 @@
 Rails.application.routes.draw do
   scope "/v1", format: false do
+    post "inference/exchange", to: "inference#exchange"
+    post "inference/chat/completions", to: "inference#chat"
+    post "inference/messages", to: "inference#messages"
     resources :harnesses, only: %i[create show], constraints: {id: /[a-f0-9]{32}/} do
       post :suspend, on: :member
     end

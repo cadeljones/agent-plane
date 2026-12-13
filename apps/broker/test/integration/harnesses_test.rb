@@ -18,6 +18,219 @@ class HarnessesTest < PlacementsTest
     File.unlink(@host.path)
   end
 
+  test "model grants require both identities and are bound to one call and the live session budget" do
+    lease = start_inference
+    assert_raises(ArgumentError) { BrokerSettings.new(@env.merge("BROKER_GATEWAY_TOKEN" => "x" * 64)) }
+    request = proof(lease)
+    exchange(request, token: @env.fetch("BROKER_DISPATCHER_TOKEN"))
+    assert_error 401, "unauthorized"
+    [request.merge(model: "other"), request.merge(route: "messages"), request.merge(harness_id: SecureRandom.hex(16)),
+     proof(lease, issued: Time.now.to_i - 35), proof(lease, issued: Time.now.to_i + 5),
+     proof(lease, purpose: "pane"), request.merge(extra: "extra")].each do |forgery|
+      exchange(forgery)
+      assert_error 403, "inference_not_authorized"
+    end
+    assert_empty InferenceCall.all
+    exchange(request)
+    assert_response :ok
+    ticket = response.parsed_body.fetch("ticket")
+    assert_equal [@session_id, 1, 2], response.parsed_body.values_at("session_id", "request_number", "request_limit")
+    refute_includes InferenceCall.sole.attributes.to_s, ticket
+    exchange(request)
+    assert_error 403, "inference_not_authorized"
+    invoke(ticket, model: "other")
+    assert_error 403, "inference_not_authorized"
+    invoke(ticket, route: "messages")
+    assert_error 403, "inference_not_authorized"
+    assert_nil InferenceCall.sole.forwarded_at
+    call = InferenceCall.consume!(BrokerSettings.current, "chat/completions", ticket, "local/model")
+    assert_not_nil call.reload.forwarded_at
+    invoke(ticket)
+    assert_error 403, "inference_not_authorized"
+
+    exchange(proof(lease))
+    assert_response :ok
+    ticket = response.parsed_body.fetch("ticket")
+    exchange(proof(lease))
+    assert_error 429, "session_budget_exhausted"
+    travel 16.seconds
+    invoke(ticket)
+    assert_error 403, "inference_not_authorized"
+    travel 301.seconds
+    provider_status("running")
+    place(hosted("resume_from" => lease.harness_id))
+    assert_response :ok
+    exchange(proof(HarnessLease.order(:id).last))
+    assert_error 429, "session_budget_exhausted"
+    exchange(proof(lease))
+    assert_error 403, "inference_not_authorized"
+  end
+
+  test "a single stream forwards validated events and records actual usage without disclosing identities" do
+    lease = start_inference
+    content = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n" \
+      "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
+    with_model(lease, content) do |ticket, peer|
+      invoke(ticket)
+      assert_response :ok
+      assert_equal content.gsub("\r\n", "\n"), response.body
+      body = peer.value
+      assert_equal "upstream-model", body.fetch("model")
+      assert_equal [3, 4, "completed"], InferenceCall.sole.values_at(:input_tokens, :output_tokens, :outcome)
+    end
+  end
+
+  test "an authorized provider can pause across a lease check without starving the socket" do
+    lease = start_inference
+    lease.update!(expires_at: Time.now.to_i + 7)
+    checks = 0
+    count = ->(*) { checks += 1 }
+    content = "data: {\"choices\":[{}]}\n\ndata: [DONE]\n\n"
+    with_model(lease, content, before_headers: -> { sleep 2.4 }) do |ticket, peer|
+      ActiveSupport::Notifications.subscribed(count, "sql.active_record") { invoke(ticket) }
+      assert_response :ok
+      assert_equal content, response.body
+      assert_operator checks, :<, 80
+      assert peer.value
+    end
+  end
+
+  test "canceling a pending TCP connect closes the underlying socket" do
+    connection = InferenceStream::Connection.new(URI("https://model.invalid"), addresses: [HTTPX::Resolver::Entry.new("127.0.0.1")])
+    client, peer = Socket.pair(:UNIX, :STREAM, 0)
+    connection.io.instance_variable_set(:@io, client)
+    connection.force_close(true)
+    assert client.closed?
+    assert_nil peer.read_nonblock(1, exception: false)
+  ensure
+    client&.close
+    peer&.close
+  end
+
+  test "periodic lease checks do not postpone the TLS handshake deadline" do
+    lease = start_inference
+    server = TCPServer.new("127.0.0.1", 0)
+    ticket = model_ticket(lease, server, "https")
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    Timeout.timeout(9) { invoke(ticket) }
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_error 502, "inference_unavailable"
+    assert_in_delta 5, elapsed, 1.5
+    assert_equal "upstream_error", InferenceCall.sole.outcome
+    socket = server.accept_nonblock
+    assert_not_empty Timeout.timeout(1) { socket.read }
+  ensure
+    socket&.close
+    server&.close
+  end
+
+  test "revocation while waiting for provider headers does not become an upstream failure" do
+    lease = start_inference
+    with_model(lease, nil, before_headers: -> { lease.update!(status: "stopping") }) do |ticket, peer|
+      invoke(ticket)
+      assert_error 502, "inference_unavailable"
+      assert peer.value
+      assert_equal "revoked", InferenceCall.sole.outcome
+    end
+  end
+
+  test "a provider failure, including an empty stream, closes without disclosing or retrying" do
+    lease = start_inference
+    ["", "data: {\"error\":{\"message\":\"private provider detail\"}}\n\ndata: [DONE]\n\n"].each do |payload|
+      with_model(lease, payload, stalled: !payload.empty?) do |ticket, peer|
+        invoke(ticket)
+        assert_error 502, "inference_unavailable"
+        assert_equal "upstream_error", InferenceCall.order(:id).last.outcome
+        assert peer.value
+      end
+    end
+  end
+
+  test "suspending during an idle provider stream closes the connection before another event" do
+    lease = start_inference
+    with_model(lease, "data: {\"choices\":[{}]}\n\n", stalled: true) do |ticket, peer|
+      stream = InferenceStream.reserve(BrokerSettings.current, "chat/completions", ticket, "local/model")
+      begin
+        assert stream.open({"stream" => true, "messages" => []})
+        provider_status("suspended")
+        stop(lease)
+        assert_response :ok
+        assert peer.value
+        assert_raises(IOError) { stream.each { flunk "revoked data was delivered" } }
+        assert_equal "revoked", InferenceCall.sole.outcome
+      ensure
+        stream.close
+      end
+    end
+  end
+
+  test "disconnecting after the first event immediately releases provider and stream capacity" do
+    lease = start_inference
+    with_model(lease, "data: {\"choices\":[{}]}\n\n", stalled: true) do |ticket, peer|
+      stream = InferenceStream.reserve(BrokerSettings.current, "chat/completions", ticket, "local/model")
+      assert stream.open({"stream" => true, "messages" => []})
+      assert_raises(Errno::EPIPE) { stream.each { raise Errno::EPIPE } }
+      assert peer.value
+      assert_equal "interrupted", InferenceCall.sole.outcome
+      assert_empty InferenceStream::SLOTS
+    ensure
+      stream&.close
+    end
+  end
+
+  test "tickets are rechecked after waiting for the SQLite writer" do
+    lease = start_inference
+    exchange(proof(lease))
+    ticket = response.parsed_body.fetch("ticket")
+    db = SQLite3::Database.new(ActiveRecord::Base.connection_db_config.database)
+    db.execute("BEGIN IMMEDIATE")
+    worker = Thread.new do
+      InferenceCall.consume!(BrokerSettings.current, "chat/completions", ticket, "local/model")
+    rescue InferenceCall::Forbidden
+      :denied
+    end
+    sleep 0.15
+    travel 16.seconds
+    db.execute("ROLLBACK")
+    assert_equal :denied, worker.value
+    assert_nil InferenceCall.sole.forwarded_at
+  ensure
+    db&.close
+    worker&.join
+  end
+
+  test "premature EOF and cross-protocol terminal events cannot indicate success" do
+    parser = InferenceEvents.new("chat/completions")
+    parser.feed("data: {\"choices\":[{}]}\n\n") { }
+    refute parser.complete?
+    assert_raises(InferenceStream::Interrupted) { parser.feed("data: {\"type\":\"message_stop\"}\n\n") { } }
+    parser = InferenceEvents.new("messages")
+    assert_raises(JSON::ParserError) { parser.feed("data: [DONE]\n\n") { } }
+  end
+
+  test "a model ticket does not survive gateway rotation, provider substitution or suspension" do
+    lease = start_inference
+    exchange(proof(lease))
+    ticket = response.parsed_body.fetch("ticket")
+    ["BROKER_GATEWAY_TOKEN", "BROKER_PI_UPSTREAM_MODEL", "BROKER_PI_UPSTREAM_URL"].each do |key|
+      old = @env.fetch(key)
+      @env[key] = key.end_with?("URL") ? "https://elsewhere.invalid/v1/chat/completions" : SecureRandom.hex(32)
+      configure
+      invoke(ticket)
+      assert_error 403, "inference_not_authorized"
+      @env[key] = old
+    end
+    configure
+    provider_status("suspended")
+    stop(lease)
+    assert_response :ok
+    invoke(ticket)
+    assert_error 403, "inference_not_authorized"
+    exchange(proof(lease))
+    assert_error 403, "inference_not_authorized"
+    assert_nil InferenceCall.sole.forwarded_at
+  end
+
   test "separate encrypted identity, exact retry, confirmed suspension and fresh pane access" do
     token = hosted
     @provider.replies << ->(_) { [nil, nil] }
@@ -247,6 +460,71 @@ class HarnessesTest < PlacementsTest
   end
 
   private
+
+  def model_ticket(lease, server, scheme)
+    settings = BrokerSettings.current
+    route = settings.inference.fetch("chat/completions").dup
+    route.instance_variable_set(:@url, "#{scheme}://127.0.0.1:#{server.local_address.ip_port}/v1/chat/completions")
+    settings.instance_variable_set(:@inference, {"chat/completions" => route})
+    exchange(proof(lease))
+    response.parsed_body.fetch("ticket")
+  end
+
+  def with_model(lease, content, stalled: false, before_headers: nil)
+    server = TCPServer.new("127.0.0.1", 0)
+    ticket = model_ticket(lease, server, "http")
+    peer = Thread.new do
+      socket = server.accept
+      begin
+        head = +""
+        head << socket.gets until head.end_with?("\r\n\r\n")
+        raise "credential forwarded" if head.match?(/authorization:|x-agent-plane-ticket:/i)
+        data = JSON.parse(socket.read(Integer(head[/content-length: (\d+)/i, 1])))
+        before_headers&.call
+        if content
+          length = content.bytesize + (stalled ? 1024 : 0)
+          socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: #{length}\r\nConnection: close\r\n\r\n#{content}")
+        end
+        raise "provider socket not closed" unless socket.wait_readable(6) && socket.read(1).nil?
+        data
+      ensure
+        socket.close
+      end
+    end
+    Timeout.timeout(10) { yield ticket, peer }
+  ensure
+    server&.close
+    peer&.kill
+    peer&.join
+  end
+
+  def start_inference
+    @env.merge!("BROKER_GATEWAY_TOKEN" => SecureRandom.hex(32), "BROKER_SESSION_REQUEST_LIMIT" => "2",
+      "BROKER_PI_UPSTREAM_URL" => "https://model.invalid/v1/chat/completions", "BROKER_PI_UPSTREAM_MODEL" => "upstream-model")
+    configure
+    InferenceCall.delete_all
+    provider_status("running")
+    place(hosted)
+    assert_response :ok
+    HarnessLease.sole
+  end
+
+  def proof(lease, issued: Time.now.to_i, purpose: "model")
+    nonce = SecureRandom.hex(16)
+    msg = ["ap-model-request-v1", lease.harness_id, "chat/completions", "local/model", issued, nonce].join("\n")
+    key = lease.token(BrokerSettings.current, purpose)
+    signature = OpenSSL::HMAC.hexdigest("SHA256", key, msg)
+    {harness_id: lease.harness_id, route: "chat/completions", model: "local/model", proof: "v1.#{issued}.#{nonce}.#{signature}"}
+  end
+
+  def exchange(body, token: @env.fetch("BROKER_GATEWAY_TOKEN"))
+    post "/v1/inference/exchange", params: JSON.generate(body), headers: headers(token)
+  end
+
+  def invoke(ticket, route: "chat/completions", model: "local/model")
+    post "/v1/inference/#{route}", params: JSON.generate(model: model, stream: true, messages: []),
+      headers: headers(@env.fetch("BROKER_GATEWAY_TOKEN")).merge("X-Agent-Plane-Ticket" => ticket)
+  end
 
   def bindings
     payload(launch).slice("aud", "project", "compartment", "policy_revision", "repository", "iat", "exp")
