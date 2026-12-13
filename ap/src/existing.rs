@@ -94,7 +94,7 @@ impl TaskUser {
         let (cpu, memory) = match role {
             "runtime" => {
                 ensure!(
-                    task["Config"]["command"] == "/usr/bin/ssh",
+                    task["Config"]["command"] == Worker::ssh(),
                     "refusing compute under the Nomad deployment account"
                 );
                 (100, 128)

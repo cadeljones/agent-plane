@@ -242,7 +242,7 @@ fn guest_command(
         cmd.arg(engine::PREVIEW_CLI);
     }
     cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", engine::SYSTEM_PATH)
         .env("HOME", state)
         .env("SMOLVM_IMAGE_SEEDS", "0")
         .env("SMOLVM_BOOT_BINARY", job.join(engine::ENTRY))
