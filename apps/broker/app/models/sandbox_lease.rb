@@ -1,6 +1,6 @@
 class SandboxLease < ActiveRecord::Base
   ACTIVE = %w[reserved starting running].freeze
-  scope :active_at, ->(now) { where("expires_at > ?", now).where(status: ACTIVE) }
+  scope :active_at, ->(now) { where("expires_at > ?", now) }
 
   def self.authorized(settings)
     where(project: settings.project, compartment: settings.compartment,
@@ -17,21 +17,52 @@ class SandboxLease < ActiveRecord::Base
   end
 
   def successor?
-    SandboxLease.where(resume_from: sandbox_id).where.not(status: "exited").exists?
+    SandboxLease.where(resume_from: sandbox_id, absent_at: nil)
+      .where("status <> 'exited' OR workspace_ready IS NOT FALSE").exists?
   end
 
-  def confirm!(observed)
+  def reconcile_successor!(settings)
+    SandboxLease.expire_due!
+    successor = SandboxLease.where(resume_from: sandbox_id, status: "expired", absent_at: nil).first
+    return unless successor
+    raise ProvisionerClient::Unconfirmed unless successor.placed_on?(settings)
+
+    successor.inspect_placement!(settings)
+  end
+
+  def inspect_placement!(settings)
+    queried_at = Time.now.to_i
+    result = ProvisionerClient.new(settings).inspect_sandbox(self)
+    confirm!(result.fetch("status"), workspace_ready: result["workspace_ready"])
+    result
+  rescue ProvisionerClient::Absent
+    raise ProvisionerClient::Unconfirmed unless workspace_id && expires_at <= queried_at && !confirmed_at
+    SandboxLease.where(operation_id: operation_id, confirmed_at: nil, status: %w[reserved expired])
+      .update_all(status: "expired", signed_lease: nil, absent_at: Time.now, updated_at: Time.now)
+    reload
+    raise ProvisionerClient::Unconfirmed unless absent_at
+    {"sandbox_id" => sandbox_id, "status" => "expired"}
+  end
+
+  def confirm!(observed, workspace_ready: nil)
     eligible = case observed
     when "starting" then %w[reserved]
     when "running" then %w[reserved starting]
-    when "suspended", "exited" then ACTIVE + ["expired"]
+    when "suspended" then ACTIVE + ["expired"]
+    when "exited" then ACTIVE + %w[expired exited]
     when "archived" then %w[archiving]
     else raise ProvisionerClient::Unconfirmed
     end
     SandboxLease.transaction do
       SandboxLease.expire_due!
-      SandboxLease.where(operation_id: operation_id, status: eligible)
-        .update_all(status: observed, signed_lease: nil, updated_at: Time.now)
+      candidates = SandboxLease.where(operation_id: operation_id, status: eligible, absent_at: nil)
+      changes = {status: observed, signed_lease: nil, confirmed_at: Time.now, updated_at: Time.now}
+      if workspace_id && observed == "exited"
+        raise ProvisionerClient::Unconfirmed unless [true, false].include?(workspace_ready)
+        candidates = candidates.where(workspace_ready: [nil, workspace_ready])
+        changes[:workspace_ready] = workspace_ready
+      end
+      candidates.update_all(changes)
       reload
     end
   end

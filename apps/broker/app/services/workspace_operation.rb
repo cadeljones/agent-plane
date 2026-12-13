@@ -24,6 +24,7 @@ class WorkspaceOperation
 
     if action == "archive"
       return lease if lease.status == "archived"
+      lease.reconcile_successor!(@settings)
       reserve_archive!(lease)
     else
       return lease if lease.status == "suspended"

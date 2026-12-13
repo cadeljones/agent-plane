@@ -4,6 +4,7 @@ class ProvisionerClient
   MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
   class Unconfirmed < StandardError; end
+  class Absent < Unconfirmed; end
 
   def initialize(settings)
     uri = settings.provisioner_uri
@@ -18,7 +19,9 @@ class ProvisionerClient
   end
 
   def start_sandbox(lease)
-    perform(:post, @endpoint, lease, 4096, json: {lease: lease.signed_lease}).fetch("status")
+    result = perform(:post, @endpoint, lease, 4096, json: {lease: lease.signed_lease})
+    raise Unconfirmed if result["status"] == "archived"
+    result
   end
 
   def lifecycle(lease, action, grant)
@@ -36,7 +39,7 @@ class ProvisionerClient
     unless result["exit_code"].is_a?(Integer) && result["stdout"].is_a?(String) && result["stderr"].is_a?(String)
       raise Unconfirmed
     end
-    result.slice("sandbox_id", "status", "exit_code", "stdout", "stderr")
+    result.slice("sandbox_id", "status", "exit_code", "stdout", "stderr", "workspace_ready")
   end
 
   private
@@ -46,7 +49,11 @@ class ProvisionerClient
       timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
       headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Connection" => "close"})
     reply = session.request(method, url, **options)
-    raise Unconfirmed if reply.is_a?(HTTPX::ErrorResponse) || reply.status != 200
+    raise Unconfirmed if reply.is_a?(HTTPX::ErrorResponse)
+    if method == :get && reply.status == 404 && (reply.to_s.empty? || CompactJws.parse_json(reply.to_s) == {"error" => "unknown_sandbox"})
+      raise Absent
+    end
+    raise Unconfirmed unless reply.status == 200
 
     result = CompactJws.parse_json(reply.to_s)
     allowed = lease.workspace_id ? %w[starting running suspended archived exited] : %w[running exited]

@@ -224,7 +224,7 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "confirmed command exit releases capacity without allowing another execution" do
+  test "command exit is cached but capacity is held until lease expiry" do
     freeze_time do
       token = launch({"cpus" => 2, "lease_seconds" => 3})
       @provider.replies << ->(request) { ["200 OK", JSON.generate(sandbox_id: payload(request.body.fetch("lease")).fetch("sub"), status: "exited")] }
@@ -233,8 +233,7 @@ class SandboxesTest < ActionDispatch::IntegrationTest
       assert_equal "exited", response.parsed_body.fetch("status")
       @provider.requests.pop(true)
       submit(launch)
-      assert_response :ok
-      @provider.requests.pop(true)
+      assert_error 409, "capacity_exhausted"
       travel 3.seconds
       submit(token)
       assert_response :ok
@@ -356,7 +355,7 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     get "/v1/sandboxes/#{id}", headers: headers
     assert_response :ok
     @provider.requests.pop(true)
-    assert_empty SandboxLease.active_at(Time.now.to_i)
+    assert_equal [id], SandboxLease.active_at(Time.now.to_i).pluck(:sandbox_id)
     submit(workspace_launch(SecureRandom.hex(16), id))
     assert_error 403, "launch_not_authorized"
     @env["BROKER_RUNTIME_ID"] = "another"
@@ -373,12 +372,98 @@ class SandboxesTest < ActionDispatch::IntegrationTest
     refute_equal lease["workspace"]["token_sha256"], wake["workspace"]["token_sha256"]
     lifecycle(id, "archive", session)
     assert_error 409, "operation_conflict"
-    submit(workspace_launch(session, id))
-    assert_error 409, "operation_conflict"
+    submit(launch)
+    assert_error 409, "capacity_exhausted"
     submit(token)
     assert_response :ok
     assert_equal "suspended", response.parsed_body.fetch("status")
     assert @provider.requests.empty?
+  end
+
+  test "an expired undelivered wake is retired only after the pinned service confirms absence" do
+    freeze_time do
+      session = SecureRandom.hex(16)
+      submit(workspace_launch(session))
+      id = response.parsed_body.fetch("sandbox_id")
+      @provider.replies << ->(_) { reply(id, "suspended") }
+      lifecycle(id, "suspend", session)
+      assert_response :ok
+      interrupted = workspace_launch(session, id)
+      @provider.replies << ->(_) { [nil, nil] }
+      submit(interrupted)
+      assert_error 502, "provisioner_unconfirmed"
+      missing = SandboxLease.find_by!(resume_from: id)
+      @provider.replies << ->(_) { ["404 Not Found", JSON.generate(error: "unknown_sandbox")] }
+      get "/v1/sandboxes/#{missing.sandbox_id}", headers: headers
+      assert_error 502, "provisioner_unconfirmed"
+      assert_nil missing.reload.absent_at
+
+      travel 301.seconds
+      @provider.replies << ->(_) { ["503 Unavailable", ""] }
+      submit(workspace_launch(session, id))
+      assert_error 502, "provisioner_unconfirmed"
+      assert_nil missing.reload.absent_at
+      @provider.replies << lambda do |req|
+        assert_equal ["GET", "/v1/sandboxes/#{missing.sandbox_id}"], [req.method, req.path]
+        ["404 Not Found", JSON.generate(error: "unknown_sandbox")]
+      end
+      submit(workspace_launch(session, id))
+      assert_response :ok
+      refute_equal missing.sandbox_id, response.parsed_body.fetch("sandbox_id")
+      assert_not_nil missing.reload.absent_at
+      submit(interrupted)
+      assert_response :ok
+      assert_equal "expired", response.parsed_body.fetch("status")
+    end
+  end
+
+  test "a stopped ready workspace remains the recovery point after a failed wake" do
+    session = SecureRandom.hex(16)
+    submit(workspace_launch(session))
+    id = response.parsed_body.fetch("sandbox_id")
+    result = {sandbox_id: id, status: "exited", exit_code: 125, stdout: "", stderr: "supervisor lost"}
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(result)] }
+    get "/v1/sandboxes/#{id}", headers: headers
+    assert_error 502, "provisioner_unconfirmed"
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(result.merge(workspace_ready: true))] }
+    get "/v1/sandboxes/#{id}", headers: headers
+    assert_response :ok
+    refute response.parsed_body.key?("workspace_ready")
+    @provider.replies << lambda do |req|
+      failed = payload(req.body.fetch("lease")).fetch("sub")
+      ["200 OK", JSON.generate(sandbox_id: failed, status: "exited", workspace_ready: false)]
+    end
+    submit(workspace_launch(session, id))
+    assert_response :ok
+    failed = response.parsed_body.fetch("sandbox_id")
+    travel 301.seconds
+    submit(workspace_launch(session, failed))
+    assert_error 409, "operation_conflict"
+    submit(workspace_launch(session, id))
+    assert_response :ok
+    assert_equal "running", response.parsed_body.fetch("status")
+  end
+
+  test "an expired wake that reached the runtime still owns its disk" do
+    freeze_time do
+      session = SecureRandom.hex(16)
+      submit(workspace_launch(session))
+      id = response.parsed_body.fetch("sandbox_id")
+      @provider.replies << ->(_) { reply(id, "suspended") }
+      lifecycle(id, "suspend", session)
+      submit(workspace_launch(session, id))
+      next_id = response.parsed_body.fetch("sandbox_id")
+      travel 301.seconds
+      @provider.replies << ->(_) { ["404 Not Found", ""] }
+      lifecycle(id, "archive", session)
+      assert_error 502, "provisioner_unconfirmed"
+      @provider.replies << ->(_) { reply(next_id, "suspended") }
+      lifecycle(id, "archive", session)
+      assert_error 409, "operation_conflict"
+      assert_equal "suspended", SandboxLease.find_by!(sandbox_id: next_id).status
+      submit(workspace_launch(session, next_id))
+      assert_response :ok
+    end
   end
 
   test "an ambiguous archive cannot race a wake and a fresh grant can retry it" do

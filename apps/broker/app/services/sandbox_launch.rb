@@ -10,6 +10,14 @@ class SandboxLaunch
 
   def call(token)
     launch = LaunchAuthorization.new(token, @settings)
+    unless SandboxLease.exists?(operation_id: launch.operation_id)
+      launch.authorize!(@settings, Time.now.to_i)
+      if launch.resume_from
+        prior = SandboxLease.authorized(@settings).find_by(session_id: launch.session_id, sandbox_id: launch.resume_from)
+        raise LaunchAuthorization::Invalid unless prior&.placed_on?(@settings)
+        prior.reconcile_successor!(@settings)
+      end
+    end
     lease = reserve(launch)
     return lease unless lease.status == "reserved"
 
@@ -19,8 +27,8 @@ class SandboxLaunch
       return lease.reload
     end
 
-    status = ProvisionerClient.new(@settings).start_sandbox(lease)
-    lease.confirm!(status)
+    result = ProvisionerClient.new(@settings).start_sandbox(lease)
+    lease.confirm!(result.fetch("status"), workspace_ready: result["workspace_ready"])
   end
 
   private
@@ -35,7 +43,8 @@ class SandboxLaunch
     prior = SandboxLease.authorized(@settings).find_by(session_id: launch.session_id, sandbox_id: launch.resume_from,
       cpus: launch.cpus, memory_mib: launch.memory_mib)
     raise LaunchAuthorization::Invalid unless prior&.placed_on?(@settings)
-    raise OperationConflict unless prior.status == "suspended" && !prior.successor?
+    recoverable = prior.status == "suspended" || (prior.status == "exited" && prior.workspace_ready)
+    raise OperationConflict unless recoverable && !prior.successor?
 
     prior.workspace_id
   end

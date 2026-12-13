@@ -34,8 +34,8 @@ class SandboxesController < ActionController::API
   end
 
   def show
-    result = ProvisionerClient.new(BrokerSettings.current).inspect_sandbox(@lease)
-    @lease.confirm!(result.fetch("status"))
+    result = @lease.inspect_placement!(BrokerSettings.current)
+    result.delete("workspace_ready")
     if @lease.status == "expired"
       render json: {sandbox_id: @lease.sandbox_id, status: "expired"}
     elsif result["status"] == "suspended" && @lease.status == "archiving"
@@ -50,6 +50,7 @@ class SandboxesController < ActionController::API
 
   def report(lease, operation)
     Rails.logger.info("sandbox #{operation} operation_id=#{lease.operation_id} session_id=#{lease.session_id} status=#{lease.status}")
+    raise ProvisionerClient::Unconfirmed if lease.status == "archiving"
     render json: {sandbox_id: lease.sandbox_id, status: lease.status}
   end
 
