@@ -142,13 +142,22 @@ impl Hosted {
     }
 
     pub fn install_runtime(&self, bundle: &Path, dir: &Path) -> Result<()> {
+        let names = self.models.configured().map(|(name, _)| name);
+        Self::copy_assets(bundle, &dir.join("runtime/harnesses"), names)?;
+        self.write_key(&dir.join(RUNTIME_HOST_KEY))
+    }
+
+    fn copy_assets(
+        bundle: &Path,
+        dest: &Path,
+        names: impl Iterator<Item = &'static str>,
+    ) -> Result<()> {
         let source = bundle.join("harnesses");
         for path in [&source, &source.join("boot")] {
             let meta = fs::symlink_metadata(path)
                 .with_context(|| format!("opening bundle directory {}", path.display()))?;
             ensure!(meta.is_dir(), "invalid bundle directory {}", path.display());
         }
-        let dest = dir.join("runtime/harnesses");
         fs::create_dir_all(dest.join("boot"))?;
         let copy = |name: &str, mode| {
             crate::services::copy_bundle_file(
@@ -159,10 +168,65 @@ impl Hosted {
             )
         };
         copy("boot/ap-harness-guest", 0o700)?;
-        for (harness, _) in self.models.configured() {
+        for harness in names {
             copy(&format!("{harness}.tar"), 0o600)?;
         }
-        self.write_key(&dir.join(RUNTIME_HOST_KEY))
+        Ok(())
+    }
+
+    pub fn upgrade_runtime_assets(bundle: &Path, dir: &Path) -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        let runtime = dir.join("runtime");
+        let installed = runtime.join("harnesses");
+        let boot = installed.join("boot");
+        for path in [&installed, &boot] {
+            ensure!(
+                fs::symlink_metadata(path)
+                    .context("hosted harnesses are not installed")?
+                    .is_dir(),
+                "invalid installed harness directory"
+            );
+        }
+        for entry in fs::read_dir(&boot)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_name() == "ap-harness-guest" && entry.file_type()?.is_file(),
+                "unexpected entry in installed harness boot directory"
+            );
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&installed)? {
+            let entry = entry?;
+            if entry.file_name() == "boot" {
+                continue;
+            }
+            ensure!(
+                entry.file_type()?.is_file(),
+                "invalid installed harness file"
+            );
+            match entry.file_name().to_str() {
+                Some("host.key") => (),
+                Some("pi.tar") => names.push("pi"),
+                Some("claude.tar") => names.push("claude"),
+                _ => anyhow::bail!("unexpected entry in installed harness directory"),
+            }
+        }
+        ensure!(!names.is_empty(), "no installed harness images");
+        let stage = tempfile::tempdir_in(&runtime)?;
+        Self::copy_assets(bundle, stage.path(), names.into_iter())?;
+        fs::hard_link(installed.join("host.key"), stage.path().join("host.key"))?;
+        File::open(stage.path().join("boot"))?.sync_all()?;
+        File::open(stage.path())?.sync_all()?;
+        renameat_with(CWD, stage.path(), CWD, &installed, RenameFlags::EXCHANGE)
+            .context("atomically replacing the harness images and guest")?;
+        File::open(runtime)?
+            .sync_all()
+            .context("harnesses replaced but directory sync failed")?;
+        stage
+            .close()
+            .context("harnesses replaced but old assets could not be removed")?;
+        Ok(())
     }
 
     fn write_key(&self, path: &Path) -> Result<()> {
