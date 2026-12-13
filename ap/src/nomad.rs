@@ -1,5 +1,7 @@
 use crate::{
-    checked_output, command, run,
+    checked_output, command,
+    inference::ProviderKey,
+    run,
     services::Services,
     worker::{Enrollment, Worker},
 };
@@ -140,9 +142,13 @@ impl Appliance {
     }
 
     pub fn start(&self) -> Result<()> {
+        let services = Services::load(&self.root)?;
+        if let Some(services) = &services {
+            services.check_compute_isolation()?;
+        }
         let (process, node) = self.start_node()?;
         self.print_running(process.pid, &node);
-        if let Some(services) = Services::load(&self.root)? {
+        if let Some(services) = services {
             services.start(self, node.id)?;
         }
         Ok(())
@@ -230,7 +236,13 @@ impl Appliance {
         Services::worker(&self.root, bundle, enrollment)?.start(self, node.id)
     }
 
-    pub fn deploy(&self, bundle: &Path, repo: &str, worker: Option<Worker>) -> Result<()> {
+    pub fn deploy(
+        &self,
+        bundle: &Path,
+        repo: &str,
+        worker: Option<Worker>,
+        keys: &[ProviderKey],
+    ) -> Result<()> {
         ensure!(
             self.active_process()?.is_some(),
             "start the appliance first"
@@ -242,7 +254,7 @@ impl Appliance {
             "services already installed; use ap start"
         );
         self.prepare_deployment(&node)?;
-        Services::install(&self.root, bundle, repo, worker)?.start(self, node.id)
+        Services::install(&self.root, bundle, repo, worker, keys)?.start(self, node.id)
     }
 
     fn prepare_deployment(&self, node: &Node) -> Result<()> {

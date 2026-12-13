@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -12,6 +12,47 @@ use std::{
 const MANIFEST: &str = "inference.json";
 pub const GATEWAY_TOKEN: &str = "model/config/gateway.token";
 pub const GATEWAY_SOCKET: &str = "runtime/gateway.sock";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderKey {
+    url: String,
+    model: String,
+    api_key: String,
+}
+
+impl ProviderKey {
+    pub fn receive() -> Result<Vec<Self>> {
+        let input = io::stdin().lock();
+        ensure!(!input.is_terminal(), "pipe provider keys over stdin");
+        Self::read(input)
+    }
+
+    pub fn read(input: impl Read) -> Result<Vec<Self>> {
+        let mut bytes = Vec::new();
+        input.take(16385).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 16384, "provider key input too large");
+        let keys: Vec<Self> = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid provider key input"))?;
+        ensure!(
+            (1..=2).contains(&keys.len()),
+            "expected one or two provider keys"
+        );
+        for key in &keys {
+            let token = key.api_key.trim_end_matches('=');
+            ensure!(
+                (24..=4096).contains(&key.api_key.len())
+                    && key.api_key.len() - token.len() <= 2
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._~+/-".contains(&b))
+                    && !key.api_key.starts_with("sk-ant-oat"),
+                "invalid provider API key"
+            );
+        }
+        Ok(keys)
+    }
+}
 
 pub struct Inference {
     manifest: Manifest,
@@ -148,6 +189,30 @@ impl Inference {
                 .eq(models.configured().map(|(name, _)| name)),
             "inference.json routes must exactly match hosted.json harnesses"
         );
+        Ok(())
+    }
+
+    pub fn install_keys(&self, dir: &Path, broker: &mut Value, keys: &[ProviderKey]) -> Result<()> {
+        for key in keys {
+            let (name, _, _) = self
+                .manifest
+                .routes()
+                .find(|(_, _, route)| route.url == key.url && route.model == key.model)
+                .context("provider key does not match an inference route")?;
+            let filename = format!("{name}.key.json");
+            let data = serde_json::to_vec(key)?;
+            ensure!(data.len() <= 8192, "provider key file too large");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .mode(0o600)
+                .create_new(true)
+                .open(dir.join(&filename))
+                .context("creating unique provider key file")?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            broker[format!("BROKER_{}_UPSTREAM_API_KEY_FILE", name.to_ascii_uppercase())] =
+                format!("/config/{filename}").into();
+        }
         Ok(())
     }
 

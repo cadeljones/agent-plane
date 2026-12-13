@@ -59,13 +59,15 @@ fn install_rejects_invalid_hosted_model_manifests() {
         json!({"pi":"a".repeat(201)}).to_string(),
     ] {
         put(&bundle, "hosted.json", &invalid);
-        let err = Services::install(&root, &bundle, REPO, None).err().unwrap();
+        let err = Services::install(&root, &bundle, REPO, None, &[])
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("hosted.json"), "{err:#}");
         assert!(!root.join("services").exists());
     }
     fs::remove_file(bundle.join("hosted.json")).unwrap();
     symlink("missing.json", bundle.join("hosted.json")).unwrap();
-    assert!(Services::install(&root, &bundle, REPO, None).is_err());
+    assert!(Services::install(&root, &bundle, REPO, None, &[]).is_err());
 }
 
 #[test]
@@ -90,7 +92,7 @@ fn install_shares_a_unique_host_key_only_with_local_broker_and_runtime() {
         let home = tempfile::tempdir_in(lab.path()).unwrap();
         let root = home.path().join("cluster");
         fs::create_dir(&root).unwrap();
-        let services = Services::install(&root, &bundle, REPO, None).unwrap();
+        let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
         let spec = services.job("dispatcher", Uuid::new_v4());
         let dir = services.dir;
         let enabled = !models["pi"].is_null();
@@ -169,7 +171,7 @@ fn worker_installs_required_remote_assets_and_refuses_enrollment_changes() {
         "known_hosts":"/hosts","ap":"/bin/ap","home":"/home/worker/plane","bundle":"/release"
     }))
     .unwrap();
-    let services = Services::install(&cluster, &bundle, REPO, Some(worker)).unwrap();
+    let services = Services::install(&cluster, &bundle, REPO, Some(worker), &[]).unwrap();
     assert!(!services.dir.join("ap-runtime").exists());
     assert!(!services.dir.join("runtime/harnesses").exists());
     let enrollment = Enrollment::load(&services.dir, BROKER_HOST_KEY).unwrap();
@@ -285,6 +287,79 @@ fn worker_target() -> Worker {
 }
 
 #[test]
+fn deployment_binds_private_provider_keys_without_exporting_them_to_workers_or_jobs() {
+    let lab = lab();
+    let root = lab.path().join("cluster");
+    let bundle = lab.path().join("bundle");
+    fs::create_dir(&root).unwrap();
+    inference_bundle(&bundle);
+    let secret = token();
+    let key = json!({"url":PI_URL,"model":"upstream-model","api_key":secret});
+    for invalid in [
+        json!([]),
+        json!([{"api_key":secret}]),
+        json!([{"url":PI_URL,"model":"upstream-model","api_key":format!("sk-ant-oat-{secret}")}]),
+        json!([{"url":PI_URL,"model":"upstream-model","api_key":format!("{secret}\ninvalid")}]),
+    ] {
+        let error = ProviderKey::read(invalid.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert!(!format!("{error:?}").contains(&secret));
+    }
+    for invalid in [
+        json!([key, key]),
+        json!([{"url":CLAUDE_URL,"model":"upstream-model","api_key":secret}]),
+        json!([{"url":PI_URL,"model":"different","api_key":secret}]),
+    ] {
+        let keys = ProviderKey::read(invalid.to_string().as_bytes()).unwrap();
+        assert!(Services::install(&root, &bundle, REPO, Some(worker_target()), &keys).is_err());
+        assert!(!root.join("services").exists());
+    }
+    let keys = ProviderKey::read(json!([key]).to_string().as_bytes()).unwrap();
+    let error = Services::install(&root, &bundle, REPO, None, &keys)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("--worker"));
+    assert!(!root.join("services").exists());
+    let services = Services::install(&root, &bundle, REPO, Some(worker_target()), &keys).unwrap();
+    let dir = &services.dir;
+    let path = dir.join("broker/config/pi.key.json");
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+        key
+    );
+    assert_eq!(
+        settings(dir, "broker")["BROKER_PI_UPSTREAM_API_KEY_FILE"],
+        "/config/pi.key.json"
+    );
+    for role in services.roles() {
+        assert!(
+            !services
+                .job(role, Uuid::nil())
+                .to_string()
+                .contains(&secret)
+        );
+    }
+    for role in ["broker", "dispatcher", "provisioner"] {
+        assert!(!settings(dir, role).to_string().contains(&secret));
+    }
+    let enrollment = Enrollment::load(dir, BROKER_HOST_KEY).unwrap();
+    assert!(
+        !serde_json::to_string(&enrollment)
+            .unwrap()
+            .contains(&secret)
+    );
+    for path in [
+        dir.join("client.json"),
+        dir.join("inference.json"),
+        dir.join("hosted.json"),
+    ] {
+        assert!(!fs::read_to_string(path).unwrap().contains(&secret));
+    }
+}
+
+#[test]
 fn inference_requires_exactly_the_hosted_harnesses_and_a_regular_model_archive() {
     let lab = lab();
     let bundle = lab.path().join("bundle");
@@ -301,7 +376,9 @@ fn inference_requires_exactly_the_hosted_harnesses_and_a_regular_model_archive()
         } else {
             fs::remove_file(bundle.join("hosted.json")).unwrap();
         }
-        let error = Services::install(&root, &bundle, REPO, None).err().unwrap();
+        let error = Services::install(&root, &bundle, REPO, None, &[])
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("hosted.json"), "{error:#}");
         assert!(!root.join("services").exists());
     }
@@ -313,7 +390,9 @@ fn inference_requires_exactly_the_hosted_harnesses_and_a_regular_model_archive()
             Some(bytes) => put(&bundle, "model.tar", bytes),
             None => (),
         }
-        let error = Services::install(&root, &bundle, REPO, None).err().unwrap();
+        let error = Services::install(&root, &bundle, REPO, None, &[])
+            .err()
+            .unwrap();
         assert!(
             error.to_string().contains("bundle file model.tar"),
             "{error:#}"
@@ -325,7 +404,7 @@ fn inference_requires_exactly_the_hosted_harnesses_and_a_regular_model_archive()
     }
     fs::remove_file(bundle.join("inference.json")).unwrap();
     symlink("missing.json", bundle.join("inference.json")).unwrap();
-    assert!(Services::install(&root, &bundle, REPO, None).is_err());
+    assert!(Services::install(&root, &bundle, REPO, None, &[]).is_err());
     assert!(!root.join("services").exists());
 }
 
@@ -450,7 +529,7 @@ fn inference_isolates_gateway_mounts_credentials_and_broker_egress_across_reload
             }
         }
         put(&bundle, "inference.json", &manifest.to_string());
-        let installed = Services::install(&root, &bundle, REPO, None).unwrap();
+        let installed = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
         let services = Services::load(&root).unwrap().unwrap();
         let dir = &services.dir;
         let broker = settings(dir, "broker");
@@ -551,7 +630,7 @@ fn inference_adds_only_the_gateway_reverse_forward_to_remote_workers() {
         if !enabled {
             fs::remove_file(bundle.join("inference.json")).unwrap();
         }
-        Services::install(&root, &bundle, REPO, Some(worker_target())).unwrap();
+        Services::install(&root, &bundle, REPO, Some(worker_target()), &[]).unwrap();
         let services = Services::load(&root).unwrap().unwrap();
         let dir = &services.dir;
         let config = job_config(&services, "runtime");
@@ -621,7 +700,7 @@ fn inference_rejects_paths_incompatible_with_private_socket_forwarding() {
     let escaped = lab.path().join("back\\slash").join("cluster");
     for (root, reason) in [(&long, "model gateway socket"), (&escaped, "backslashes")] {
         fs::create_dir_all(root).unwrap();
-        let error = Services::install(root, &bundle, REPO, Some(worker_target()))
+        let error = Services::install(root, &bundle, REPO, Some(worker_target()), &[])
             .err()
             .unwrap();
         assert!(error.to_string().contains(reason), "{error:#}");
@@ -650,7 +729,7 @@ fn upgrade_model_replaces_only_the_archive_and_requires_inference_to_be_enabled(
             fs::remove_file(bundle.join("inference.json")).unwrap();
         }
         let appliance = Appliance::open(root.clone()).unwrap();
-        let services = Services::install(&root, &bundle, REPO, None).unwrap();
+        let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
         let dir = &services.dir;
         let broker = settings(dir, "broker");
         if enabled {
@@ -701,7 +780,7 @@ fn model_readiness_checks_authenticated_and_unsigned_get_health() {
     let root = lab.path().join("cluster");
     fs::create_dir(&root).unwrap();
     inference_bundle(&bundle);
-    let services = Services::install(&root, &bundle, REPO, None).unwrap();
+    let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
     for (statuses, success) in [
         (vec![204, 401], true),
         (vec![204, 204], false),
