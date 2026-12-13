@@ -124,6 +124,80 @@ class HarnessesTest < PlacementsTest
     assert_empty SandboxLease.all
   end
 
+  test "a failed first placement allows fresh demand but never reuses a consumed proof to start another disk" do
+    provider_status("running")
+    place(hosted("workspace_seconds" => 30))
+    harness = HarnessLease.sole
+    key = decrypt(payload(@provider.requests.pop(true).body.fetch("lease"))).fetch("demand_key")
+    issued = Time.now.to_i
+    @provider.replies << lambda do |request|
+      id = payload(request.body.fetch("lease")).fetch("sub")
+      ["200 OK", JSON.generate(sandbox_id: id, status: "exited", workspace_ready: false)]
+    end
+    demand(harness, key, issued: issued)
+    assert_response :ok
+    failed = response.parsed_body
+    assert_equal "exited", failed.fetch("status")
+    @provider.requests.pop(true)
+    demand(harness, key, issued: issued)
+    assert_response :ok
+    assert_equal failed, response.parsed_body
+    travel 31.seconds
+    demand(harness, key)
+    assert_response :ok
+    assert_nil response.parsed_body.fetch("resume_from")
+    refute_equal failed.fetch("sandbox_id"), response.parsed_body.fetch("sandbox_id")
+    assert_equal 2, SandboxLease.count
+  end
+
+  test "a proof which found a live workspace cannot undo a later suspend" do
+    @env.merge!("BROKER_MAX_MEMORY_MIB" => "4096", "BROKER_MAX_CPUS" => "4")
+    configure
+    provider_status("running")
+    place(hosted("workspace_seconds" => 90))
+    harness = HarnessLease.sole
+    key = decrypt(payload(@provider.requests.pop(true).body.fetch("lease"))).fetch("demand_key")
+    demand(harness, key)
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    issued = Time.now.to_i
+    demand(harness, key, after: id, issued: issued)
+    assert_response :ok
+    @provider.replies << ->(_) { reply(id, "suspended") }
+    lifecycle(id, "suspend", @session_id)
+    assert_response :ok
+    @provider.requests.pop(true)
+    travel 5.seconds
+    demand(harness, key, after: id, issued: issued)
+    assert_response :ok
+    assert_equal "suspended", response.parsed_body.fetch("status")
+    assert @provider.requests.empty?
+    demand(harness, key, after: id)
+    assert_response :ok
+    assert_equal id, response.parsed_body.fetch("resume_from")
+  end
+
+  test "replacement can reconcile a previously unconfirmed first placement" do
+    provider_status("running")
+    place(hosted("lease_seconds" => 30, "workspace_seconds" => 90))
+    original = HarnessLease.sole
+    key = decrypt(payload(@provider.requests.pop(true).body.fetch("lease"))).fetch("demand_key")
+    @provider.replies << ->(_) { ["502 Bad Gateway", "{}"] }
+    demand(original, key)
+    assert_error 502, "provisioner_unconfirmed"
+    prior = @provider.requests.pop(true)
+    travel 31.seconds
+    provider_status("running")
+    place(hosted("resume_from" => original.harness_id, "workspace_seconds" => 90))
+    assert_response :ok
+    sealed = decrypt(payload(@provider.requests.pop(true).body.fetch("lease")))
+    demand(HarnessLease.last, sealed.fetch("demand_key"))
+    assert_response :ok
+    assert_equal sealed.fetch("current_sandbox"), response.parsed_body.fetch("sandbox_id")
+    assert_equal prior.body, @provider.requests.pop(true).body
+    assert_equal 1, SandboxLease.count
+  end
+
   test "a snapshot build cannot be attached to a hosted session" do
     submit(CompactJws.sign(snapshot_claims, @operator))
     assert_response :ok

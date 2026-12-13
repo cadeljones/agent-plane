@@ -142,6 +142,25 @@ class NomadDispatchTest < PlacementsTest
     assert_equal 1, SandboxLease.count
   end
 
+  test "an overlapping queued response accepts the same confirmed on-demand placement" do
+    token = CompactJws.sign(payload(harness_launch).merge("workspace_seconds" => 120), @operator, type: "ap-host+jwt")
+    @provider.replies << ->(req) { ["200 OK", JSON.generate(harness_id: placement_id(req), status: "running")] }
+    place_harness(token)
+    assert_response :ok
+    @provider.requests.pop(true)
+    harness = HarnessLease.sole
+    key = harness.token(BrokerSettings.current, "demand")
+    @provider.replies << lambda do |req|
+      id = placement_id(req)
+      SandboxLease.find_by!(sandbox_id: id).confirm!("starting")
+      ["202 Accepted", JSON.generate(sandbox_id: id, status: "queued")]
+    end
+    demand(harness, key)
+    assert_response :ok
+    assert_equal [SandboxLease.sole.sandbox_id, "starting"], response.parsed_body.values_at("sandbox_id", "status")
+    assert @nomad.requests.empty?
+  end
+
   test "sandbox profiles are enforced for command, snapshot and workspace before reservation" do
     command = payload(launch)
     [command, snapshot_claims, command.except("command").merge("workspace" => {"session_id" => SecureRandom.hex(16), "resume_from" => nil})].each do |claims|

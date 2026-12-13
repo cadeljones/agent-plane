@@ -19,26 +19,18 @@ class WorkspaceDemand
       now = Time.now.to_i
       authorize!(now)
       SandboxLease.expire_due!(now)
-      replay = SandboxLease.find_by(session_id: @harness.session_id, launch_digest: @digest)
-      next replay if replay && (replay.absent_at || replay.workspace_ready == false)
-      current = SandboxLease.current_workspace(@harness.session_id)
-      if current
-        unless current.placed_on?(@settings) && SandboxLease.authorized(@settings).exists?(current.id)
-          raise LaunchAuthorization::Invalid
-        end
-        raise SandboxLaunch::OperationConflict if %w[archiving archived].include?(current.status)
-        next current if @after != current.sandbox_id || SandboxLease::ACTIVE.include?(current.status)
-        unless current.status == "suspended" || (current.status == "exited" && current.workspace_ready)
-          next current
-        end
-      elsif @after != "new" || SandboxLease.exists?(session_id: @harness.session_id)
-        raise SandboxLaunch::OperationConflict
-      end
-      reserve(current, now)
+      selected = WorkspaceReceipt.resolve(@digest, @issued.to_i) { select_workspace(now) }
+      check_scope!(selected)
+      selected
     end
     if lease.status == "reserved"
-      raise SandboxLaunch::OperationConflict unless lease.bound_harness_id == @harness.harness_id
-      SandboxLaunch.new(@settings).start(lease)
+      begin
+        SandboxLaunch.new(@settings).start(lease)
+      rescue ProvisionerClient::Unconfirmed
+        lease.reload
+        raise unless lease.confirmed_at && %w[starting running].include?(lease.status) && lease.expires_at > Time.now.to_i
+        lease
+      end
     elsif %w[starting expired].include?(lease.status) && !lease.absent_at
       lease.inspect_placement!(@settings)
       lease
@@ -48,6 +40,27 @@ class WorkspaceDemand
   end
 
   private
+
+  def select_workspace(now)
+    current = SandboxLease.current_workspace(@harness.session_id)
+    unless current
+      raise SandboxLaunch::OperationConflict unless @after == "new"
+      return reserve(nil, now)
+    end
+
+    check_scope!(current)
+    return current unless @after == current.sandbox_id
+    return current unless current.status == "suspended" || (current.status == "exited" && current.workspace_ready)
+    reserve(current, now)
+  end
+
+  def check_scope!(lease)
+    unless lease.session_id == @harness.session_id && lease.placed_on?(@settings) &&
+        SandboxLease.authorized(@settings).exists?(lease.id)
+      raise LaunchAuthorization::Invalid
+    end
+    raise SandboxLaunch::OperationConflict if %w[archiving archived].include?(lease.status)
+  end
 
   def authorize!(now)
     @harness.reload
