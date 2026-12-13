@@ -91,7 +91,21 @@ fn install_shares_a_unique_host_key_only_with_local_broker_and_runtime() {
         let root = home.path().join("cluster");
         fs::create_dir(&root).unwrap();
         let services = Services::install(&root, &bundle, REPO, None).unwrap();
+        let spec = services.job(3, Uuid::new_v4());
         let dir = services.dir;
+        let enabled = !models["pi"].is_null();
+        assert_eq!(spec.to_string().contains("/tmp/panes.sock"), enabled);
+        assert_eq!(
+            settings(&dir, "dispatcher")["DISPATCHER_PANE_SOCKET"] == "/tmp/panes.sock",
+            enabled
+        );
+        let client: Value =
+            serde_json::from_slice(&fs::read(dir.join("client.json")).unwrap()).unwrap();
+        if enabled {
+            assert_eq!(client["models"], models);
+        } else {
+            assert!(client.get("models").is_none());
+        }
         let broker_key = dir.join(BROKER_HOST_KEY);
         let runtime_key = dir.join(RUNTIME_HOST_KEY);
         let broker = settings(&dir, "broker");

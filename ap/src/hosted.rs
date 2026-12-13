@@ -12,7 +12,7 @@ pub const RUNTIME_HOST_KEY: &str = "runtime/harnesses/host.key";
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Models {
+pub struct Models {
     #[serde(
         default,
         deserialize_with = "model",
@@ -69,7 +69,7 @@ impl Models {
         Ok(Some(models))
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.configured().next().is_some(),
             "hosted.json must configure at least one model"
@@ -81,7 +81,7 @@ impl Models {
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Hosted {
-    models: Models,
+    pub models: Models,
     host_key: String,
 }
 

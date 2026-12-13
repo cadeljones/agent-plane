@@ -225,13 +225,14 @@ impl Services {
         let revision = Uuid::new_v4().to_string();
         fs::write(stage.join("operator.token"), &operator_token)?;
         fs::write(runtime.join("provisioner.token"), &provisioner_token)?;
-        write(
-            &stage.join("client.json"),
-            json!({
+        let mut client_settings = json!({
                 "dispatcher_url":format!("unix://{}",socket.display()),
                 "broker_id":audience,"project":repo,"compartment":"personal","policy_revision":revision,"repository":repo
-            }),
-        )?;
+        });
+        if let Some(hosted) = &hosted {
+            client_settings["models"] = json!(hosted.models);
+        }
+        write(&stage.join("client.json"), client_settings)?;
         write(
             &runtime.join("runtime.json"),
             json!({
@@ -258,15 +259,16 @@ impl Services {
             hosted.configure_broker(stage, &mut broker_settings)?;
         }
         write(&broker.join("settings.json"), broker_settings)?;
-        write(
-            &dispatcher.join("settings.json"),
-            json!({
+        let mut dispatcher_settings = json!({
                 "SECRET_KEY_BASE":token(),"DISPATCHER_DATA_DIR":"/data","DISPATCHER_OPERATOR_TOKEN":operator_token,
                 "DISPATCHER_OPERATOR_PUBLIC_KEY_FILE":"/config/operator.pem","DISPATCHER_BROKER_TOKEN":dispatcher_token,
                 "DISPATCHER_BROKER_ID":audience,"DISPATCHER_BROKER_URL":"unix:///tmp/broker.sock",
                 "DISPATCHER_PROJECT":repo,"DISPATCHER_COMPARTMENT":"personal","DISPATCHER_REPOSITORY":repo,"DISPATCHER_POLICY_REVISION":revision
-            }),
-        )?;
+        });
+        if hosted.is_some() {
+            dispatcher_settings["DISPATCHER_PANE_SOCKET"] = "/tmp/panes.sock".into();
+        }
+        write(&dispatcher.join("settings.json"), dispatcher_settings)?;
         fs::rename(stage, &dir)?;
         Ok(Self { dir, placement })
     }
@@ -290,15 +292,42 @@ impl Services {
             }
         } else {
             let dep = ROLES[index - 1];
-            json!({"command":dir.parent().unwrap().join("runtime/smolvm"),"args":[
-                "machine","run","--state-dir",dir.join("machines"),"--image",dir.join(format!("{role}.tar")),
-                "--cpus","1","--mem","512","--storage","2","--overlay","2",
-                "--volume",format!("{}/config:/config:ro",dir.join(role).display()),
-                "--volume",format!("{}/data:/data:rw",dir.join(role).display()),
-                "--mount-socket",format!("{}:/tmp/{dep}.sock",self.socket(dep).display()),
-                "--expose-socket",format!("/tmp/http.sock:{}",self.socket(role).display()),
-                "--","ruby","-e",BOOT
-            ]})
+            let mut args = json!([
+                "machine",
+                "run",
+                "--state-dir",
+                dir.join("machines"),
+                "--image",
+                dir.join(format!("{role}.tar")),
+                "--cpus",
+                "1",
+                "--mem",
+                "512",
+                "--storage",
+                "2",
+                "--overlay",
+                "2",
+                "--volume",
+                format!("{}/config:/config:ro", dir.join(role).display()),
+                "--volume",
+                format!("{}/data:/data:rw", dir.join(role).display()),
+                "--mount-socket",
+                format!("{}:/tmp/{dep}.sock", self.socket(dep).display()),
+                "--expose-socket",
+                format!("/tmp/http.sock:{}", self.socket(role).display())
+            ]);
+            let args = args.as_array_mut().unwrap();
+            if role == "dispatcher" && dir.join(crate::hosted::BROKER_HOST_KEY).is_file() {
+                args.extend([
+                    json!("--mount-socket"),
+                    json!(format!(
+                        "{}:/tmp/panes.sock",
+                        self.socket("runtime").display()
+                    )),
+                ]);
+            }
+            args.extend(["--", "ruby", "-e", BOOT].map(Value::from));
+            json!({"command":dir.parent().unwrap().join("runtime/smolvm"),"args":args})
         };
         json!({"ID":id,"Name":id,"Type":"service","Datacenters":["dc1"],
         "Constraints":[{"LTarget":"${node.unique.id}","Operand":"=","RTarget":node}],
