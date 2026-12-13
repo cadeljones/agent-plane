@@ -1,3 +1,5 @@
+mod container;
+
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, io, net::UdpSocket, os::fd::AsRawFd, process::ExitCode, ptr, time::Duration};
 use tokio::{
@@ -17,7 +19,7 @@ fn check(rc: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn isolate(uid: u32) -> Result<()> {
+fn isolate_vm(uid: u32) -> Result<()> {
     unsafe {
         check(libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS))
             .context("isolating guest namespaces")?;
@@ -121,8 +123,13 @@ async fn serve(mut command: Command, wait_for_editor: bool) -> Result<ExitCode> 
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
-    ensure!(args.len() == 2, "expected harness and interface");
-    let (uid, binary, argv): (_, _, &[&str]) = match (args[0].as_str(), args[1].as_str()) {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let (in_container, harness, interface) = match args.as_slice() {
+        ["container", harness, interface] => (true, *harness, *interface),
+        ["vm", harness, interface] | [harness, interface] => (false, *harness, *interface),
+        _ => bail!("expected [vm|container] harness interface"),
+    };
+    let (vm_uid, binary, argv): (_, _, &[&str]) = match (harness, interface) {
         ("pi", "tui" | "rpc") => (1000, "/usr/local/bin/node", &["/app/launch.mjs"]),
         ("claude", "tui" | "stream-json") => (
             65532,
@@ -131,11 +138,17 @@ fn main() -> Result<ExitCode> {
         ),
         _ => bail!("unsupported hosted harness interface"),
     };
-    isolate(uid)?;
     let mut command = Command::new(binary);
-    command.args(argv).arg(&args[1]);
+    if in_container {
+        container::check().context("validating hosted harness container")?;
+        unsafe { libc::umask(0o077) };
+        command.current_dir("/");
+    } else {
+        isolate_vm(vm_uid)?;
+    }
+    command.args(argv).arg(interface);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve(command, args[0] == "pi" && args[1] == "tui"))
+        .block_on(serve(command, harness == "pi" && interface == "tui"))
 }
