@@ -1,0 +1,89 @@
+require "openssl"
+require "uri"
+
+class BrokerSettings
+  GITHUB_OWNER = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\z/
+  GITHUB_REPO = /\A[A-Za-z0-9_.-]{1,100}\z/
+  CPU_RANGE = 1..4
+  MEMORY_RANGE = 256..4096
+  LEASE_RANGE = 1..3600
+  TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
+
+  attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
+    :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
+    :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key
+
+  def initialize(env)
+    @broker_id = required(env, "BROKER_ID")
+    @project = required(env, "BROKER_PROJECT")
+    @compartment = required(env, "BROKER_COMPARTMENT")
+    @policy_revision = required(env, "BROKER_POLICY_REVISION")
+    @repository = required(env, "BROKER_REPOSITORY")
+    owner, repo = @repository.split("/", 2)
+    unless owner.bytesize <= 39 && GITHUB_OWNER.match?(owner) && GITHUB_REPO.match?(repo) && !%w[. ..].include?(repo)
+      raise ArgumentError, "BROKER_REPOSITORY must be a public GitHub owner/repo"
+    end
+
+    @max_cpus = bound(env, "BROKER_MAX_CPUS", CPU_RANGE)
+    @max_memory_mib = bound(env, "BROKER_MAX_MEMORY_MIB", MEMORY_RANGE)
+    @max_lease_seconds = bound(env, "BROKER_MAX_LEASE_SECONDS", LEASE_RANGE)
+    @dispatcher_token = service_token(env, "BROKER_DISPATCHER_TOKEN")
+    @provisioner_token = service_token(env, "BROKER_PROVISIONER_TOKEN")
+    raise ArgumentError, "Service tokens must differ" if @dispatcher_token == @provisioner_token
+
+    @provisioner_uri = provisioner_uri_for(required(env, "BROKER_PROVISIONER_URL")).freeze
+    @runtime_id = required(env, "BROKER_RUNTIME_ID")
+    @operator_key = read_key(env, "BROKER_OPERATOR_PUBLIC_KEY_FILE", private_key: false)
+    @lease_key = read_key(env, "BROKER_LEASE_PRIVATE_KEY_FILE", private_key: true)
+    raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
+  end
+
+  def self.current
+    Rails.application.config.x.broker.settings ||= new(ENV)
+  end
+
+  private
+
+  def required(env, name)
+    value = env.fetch(name)
+    raise ArgumentError, "#{name} cannot be blank" if value.strip.empty?
+    value.dup.freeze
+  end
+
+  def bound(env, name, range)
+    value = Integer(required(env, name), 10, exception: false)
+    raise ArgumentError, "#{name} must be in #{range}" unless range.cover?(value)
+    value
+  end
+
+  def service_token(env, name)
+    value = required(env, name)
+    raise ArgumentError, "#{name} must be a bearer token of at least 32 characters" unless TOKEN.match?(value) && value.bytesize >= 32
+    value
+  end
+
+  def provisioner_uri_for(origin)
+    uri = URI.parse(origin)
+    if uri.scheme == "unix"
+      raise ArgumentError, "Invalid Provisioner socket" unless origin.match?(%r{\Aunix:///[a-zA-Z0-9._/-]+\z}) && uri.path.start_with?("/") && uri.host.to_s.empty?
+      return uri
+    end
+    secure = uri.is_a?(URI::HTTPS) || (uri.is_a?(URI::HTTP) && %w[127.0.0.1 ::1].include?(uri.hostname))
+    unless secure && uri.host.present? && ["", "/"].include?(uri.path) && !uri.userinfo && !uri.query && !uri.fragment
+      raise ArgumentError, "BROKER_PROVISIONER_URL must be an HTTPS or loopback HTTP origin"
+    end
+    uri.path = "/v1/sandboxes"
+    uri
+  end
+
+  def read_key(env, name, private_key:)
+    pem = File.read(required(env, name)).strip
+    marker = private_key ? "PRIVATE KEY" : "PUBLIC KEY"
+    unless pem.start_with?("-----BEGIN #{marker}-----\n") && pem.end_with?("\n-----END #{marker}-----")
+      raise ArgumentError, "#{name} must contain a PEM #{marker}"
+    end
+    key = OpenSSL::PKey.read(pem)
+    raise ArgumentError, "#{name} must contain an Ed25519 #{marker}" unless key.oid == "ED25519"
+    key
+  end
+end

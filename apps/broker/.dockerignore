@@ -1,0 +1,10 @@
+.bundle
+.git
+log
+storage
+test
+tmp
+vendor
+.env*
+*.pem
+*.key
