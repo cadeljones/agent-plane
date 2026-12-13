@@ -9,6 +9,11 @@ class HarnessesController < PlacementsController
     report(HarnessLaunch.new(settings).suspend(@lease, @launch))
   end
 
+  def workspace
+    lease = WorkspaceDemand.new(settings, @lease, @launch).call
+    render json: lease.slice(:operation_id, :sandbox_id, :resume_from, :status)
+  end
+
   def show
     if HarnessLease::ACTIVE.include?(@lease.status)
       @lease.confirm!(ProvisionerClient.new(settings).inspect_harness(@lease))

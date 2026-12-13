@@ -325,7 +325,7 @@ fn remote_preview_enrolls_only_runtime_identity_and_keeps_inference_forwarding()
     let config = job_config(&services, "runtime");
     assert_eq!(
         flag_values(&config, "-R"),
-        [GATEWAY_SOCKET, PREVIEW_SOCKET].map(|socket| {
+        [GATEWAY_SOCKET, PREVIEW_SOCKET, "dispatcher.sock"].map(|socket| {
             format!(
                 "/home/worker/plane/cluster/services/{socket}:{}/{socket}",
                 dir.display()

@@ -18,6 +18,186 @@ class HarnessesTest < PlacementsTest
     File.unlink(@host.path)
   end
 
+  test "first workspace demand places one independently charged sandbox and requires fresh proof to wake it" do
+    provider_status("running")
+    place(hosted("workspace_seconds" => 90))
+    assert_response :ok
+    lease = HarnessLease.sole
+    grant = payload(@provider.requests.pop(true).body.fetch("lease"))
+    tokens = decrypt(grant)
+    assert_nil grant.fetch("sandbox_id")
+    assert_empty SandboxLease.all
+    assert_not_includes tokens, "workspace_token"
+    key = tokens.fetch("demand_key")
+    refute_includes response.body, key
+
+    [tokens.fetch("pane_token"), tokens.fetch("model_token"), tokens.fetch("tool_token")].each do |wrong|
+      demand(lease, wrong)
+      assert_error 403, "launch_not_authorized"
+    end
+    demand(lease, key, issued: Time.now.to_i - 31)
+    assert_error 403, "launch_not_authorized"
+    assert_empty SandboxLease.all
+    assert @provider.requests.empty?
+
+    demand(lease, key)
+    assert_response :ok
+    first = response.parsed_body
+    id = first.fetch("sandbox_id")
+    assert_equal %w[operation_id resume_from sandbox_id status], first.keys.sort
+    assert_equal ["running", nil], first.values_at("status", "resume_from")
+    sandbox = payload(@provider.requests.pop(true).body.fetch("lease"))
+    assert_equal [1, 512, 90], [sandbox["cpus"], sandbox["memory_mib"], sandbox["exp"] - sandbox["iat"]]
+    assert_equal @session_id, sandbox.dig("workspace", "session_id")
+    assert_equal id, sandbox.dig("workspace", "id")
+    assert_equal Digest::SHA256.hexdigest(handoff(tokens, id)), sandbox.dig("workspace", "token_sha256")
+    demand(lease, key)
+    assert_response :ok
+    assert_equal first, response.parsed_body
+    assert @provider.requests.empty?
+
+    @provider.replies << ->(_) { reply(id, "suspended") }
+    lifecycle(id, "suspend", @session_id)
+    assert_response :ok
+    @provider.requests.pop(true)
+    demand(lease, key)
+    assert_equal "suspended", response.parsed_body.fetch("status")
+    demand(lease, key, after: id)
+    assert_error 409, "capacity_exhausted"
+    assert @provider.requests.empty?
+    travel 91.seconds
+    demand(lease, key, after: id)
+    assert_response :ok
+    replacement = response.parsed_body
+    refute_equal id, replacement.fetch("sandbox_id")
+    wake = payload(@provider.requests.pop(true).body.fetch("lease"))
+    assert_equal [id, id], wake.fetch("workspace").values_at("id", "resume_from")
+    demand(lease, key, after: id)
+    assert_equal replacement, response.parsed_body
+    assert_equal 2, SandboxLease.count
+    provider_status("suspended")
+    stop(lease)
+    assert_response :ok
+    demand(lease, key)
+    assert_error 403, "launch_not_authorized"
+  end
+
+  test "a replacement inherits only the current workspace token and cannot silently change workspace policy" do
+    provider_status("running")
+    place(hosted("workspace_seconds" => 300, "lease_seconds" => 30))
+    assert_response :ok
+    first = HarnessLease.sole
+    original = decrypt(payload(@provider.requests.pop(true).body.fetch("lease")))
+    demand(first, original.fetch("demand_key"))
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    travel 31.seconds
+    demand(first, original.fetch("demand_key"))
+    assert_error 403, "launch_not_authorized"
+    place(hosted("resume_from" => first.harness_id))
+    assert_error 403, "launch_not_authorized"
+    provider_status("running")
+    place(hosted("resume_from" => first.harness_id, "workspace_seconds" => 300))
+    assert_response :ok
+    replacement = decrypt(payload(@provider.requests.pop(true).body.fetch("lease")))
+    assert_equal id, replacement.fetch("current_sandbox")
+    assert_equal handoff(original, id), replacement.fetch("workspace_token")
+    refute_equal original.fetch("demand_key"), replacement.fetch("demand_key")
+    demand(HarnessLease.last, original.fetch("demand_key"))
+    assert_error 403, "launch_not_authorized"
+    assert @provider.requests.empty?
+  end
+
+  test "on-demand placement is opt-in and cannot be combined with an existing binding" do
+    [nil, false, 0, 3601, "60"].each do |seconds|
+      place(hosted("workspace_seconds" => seconds))
+      assert_error 403, "launch_not_authorized"
+    end
+    place(hosted("workspace_seconds" => 60, "sandbox_id" => SecureRandom.hex(16)))
+    assert_error 403, "launch_not_authorized"
+    provider_status("running")
+    place(hosted)
+    assert_response :ok
+    lease = HarnessLease.sole
+    demand(lease, lease.token(BrokerSettings.current, "demand"))
+    assert_error 403, "launch_not_authorized"
+    assert_empty SandboxLease.all
+  end
+
+  test "a failed first placement allows fresh demand but never reuses a consumed proof to start another disk" do
+    provider_status("running")
+    place(hosted("workspace_seconds" => 30))
+    harness = HarnessLease.sole
+    key = decrypt(payload(@provider.requests.pop(true).body.fetch("lease"))).fetch("demand_key")
+    issued = Time.now.to_i
+    @provider.replies << lambda do |request|
+      id = payload(request.body.fetch("lease")).fetch("sub")
+      ["200 OK", JSON.generate(sandbox_id: id, status: "exited", workspace_ready: false)]
+    end
+    demand(harness, key, issued: issued)
+    assert_response :ok
+    failed = response.parsed_body
+    assert_equal "exited", failed.fetch("status")
+    @provider.requests.pop(true)
+    demand(harness, key, issued: issued)
+    assert_response :ok
+    assert_equal failed, response.parsed_body
+    travel 31.seconds
+    demand(harness, key)
+    assert_response :ok
+    assert_nil response.parsed_body.fetch("resume_from")
+    refute_equal failed.fetch("sandbox_id"), response.parsed_body.fetch("sandbox_id")
+    assert_equal 2, SandboxLease.count
+  end
+
+  test "a proof which found a live workspace cannot undo a later suspend" do
+    @env.merge!("BROKER_MAX_MEMORY_MIB" => "4096", "BROKER_MAX_CPUS" => "4")
+    configure
+    provider_status("running")
+    place(hosted("workspace_seconds" => 90))
+    harness = HarnessLease.sole
+    key = decrypt(payload(@provider.requests.pop(true).body.fetch("lease"))).fetch("demand_key")
+    demand(harness, key)
+    id = response.parsed_body.fetch("sandbox_id")
+    @provider.requests.pop(true)
+    issued = Time.now.to_i
+    demand(harness, key, after: id, issued: issued)
+    assert_response :ok
+    @provider.replies << ->(_) { reply(id, "suspended") }
+    lifecycle(id, "suspend", @session_id)
+    assert_response :ok
+    @provider.requests.pop(true)
+    travel 5.seconds
+    demand(harness, key, after: id, issued: issued)
+    assert_response :ok
+    assert_equal "suspended", response.parsed_body.fetch("status")
+    assert @provider.requests.empty?
+    demand(harness, key, after: id)
+    assert_response :ok
+    assert_equal id, response.parsed_body.fetch("resume_from")
+  end
+
+  test "replacement can reconcile a previously unconfirmed first placement" do
+    provider_status("running")
+    place(hosted("lease_seconds" => 30, "workspace_seconds" => 90))
+    original = HarnessLease.sole
+    key = decrypt(payload(@provider.requests.pop(true).body.fetch("lease"))).fetch("demand_key")
+    @provider.replies << ->(_) { ["502 Bad Gateway", "{}"] }
+    demand(original, key)
+    assert_error 502, "provisioner_unconfirmed"
+    prior = @provider.requests.pop(true)
+    travel 31.seconds
+    provider_status("running")
+    place(hosted("resume_from" => original.harness_id, "workspace_seconds" => 90))
+    assert_response :ok
+    sealed = decrypt(payload(@provider.requests.pop(true).body.fetch("lease")))
+    demand(HarnessLease.last, sealed.fetch("demand_key"))
+    assert_response :ok
+    assert_equal sealed.fetch("current_sandbox"), response.parsed_body.fetch("sandbox_id")
+    assert_equal prior.body, @provider.requests.pop(true).body
+    assert_equal 1, SandboxLease.count
+  end
+
   test "a snapshot build cannot be attached to a hosted session" do
     submit(CompactJws.sign(snapshot_claims, @operator))
     assert_response :ok
@@ -616,6 +796,11 @@ class HarnessesTest < PlacementsTest
   def bindings
     payload(launch).slice("aud", "project", "compartment", "policy_revision", "repository", "iat", "exp")
       .merge("session_id" => @session_id)
+  end
+
+  def handoff(tokens, id)
+    mac = OpenSSL::HMAC.digest("SHA512", tokens.fetch("handoff_key"), "ap-workspace-v1:#{id}")
+    Base64.urlsafe_encode64(mac, padding: false)
   end
 
   def hosted(overrides = {})

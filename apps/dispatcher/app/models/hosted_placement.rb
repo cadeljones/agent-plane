@@ -28,7 +28,7 @@ class HostedPlacement < ActiveRecord::Base
         raise Conflict unless existing == previous
       elsif previous
         unless previous.harness == attributes["harness"] && previous.model_id == attributes["model_id"] &&
-            previous.sandbox_id.nil? == attributes["sandbox_id"].nil?
+            previous.sandbox_id.nil? == attributes["sandbox_id"].nil? && previous.workspace_seconds == attributes["workspace_seconds"]
           raise OperatorJws::Invalid
         end
         raise Conflict unless previous.harness_id == attributes["resume_from"] && TERMINAL_STATUSES.include?(previous.status)
@@ -45,7 +45,7 @@ class HostedPlacement < ActiveRecord::Base
 
   def record_result!(result)
     with_lock do
-      latest = self.class.confirmed.where(broker_id: broker_id, session_id: session_id).order(:id).last
+      latest = latest_confirmed
       raise Conflict unless harness_id ? latest == self : latest&.harness_id == resume_from
 
       returned_id, returned_status = result.values_at("harness_id", "status")
@@ -61,6 +61,27 @@ class HostedPlacement < ActiveRecord::Base
   end
 
   def metadata
-    slice(*METADATA_FIELDS)
+    result = slice(*METADATA_FIELDS)
+    result["workspace_seconds"] = workspace_seconds unless workspace_seconds.nil?
+    result
+  end
+
+  def workspace_demand_allowed?(bindings)
+    harness_id && status == "running" && sandbox_id.nil? && workspace_seconds&.between?(1, 3600) &&
+      slice(*SCOPE_FIELDS) == bindings && latest_confirmed == self
+  end
+
+  def record_workspace_demand!(result, bindings)
+    with_lock do
+      raise Conflict unless workspace_demand_allowed?(bindings)
+
+      SandboxOperation.record_demand!(result, bindings.merge("session_id" => session_id))
+    end
+  end
+
+  private
+
+  def latest_confirmed
+    self.class.confirmed.where(broker_id: broker_id, session_id: session_id).order(:id).last
   end
 end

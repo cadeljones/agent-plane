@@ -1,0 +1,86 @@
+class WorkspaceDemand
+  PROOF = /\Av1\.(\d{1,12})\.(new|[0-9a-f]{32})\.([0-9a-f]{64})\z/
+
+  def initialize(settings, harness, proof)
+    @settings = settings
+    @harness = harness
+    match = PROOF.match(proof)
+    raise LaunchAuthorization::Invalid unless match
+    @digest = Digest::SHA256.hexdigest(proof)
+    @issued, @after, signature = match.captures
+    message = ["ap-workspace-demand-v1", harness.harness_id, @after, @issued].join("\n")
+    expected = OpenSSL::HMAC.hexdigest("SHA256", harness.token(settings, "demand"), message)
+    raise LaunchAuthorization::Invalid unless ActiveSupport::SecurityUtils.secure_compare(signature, expected)
+  end
+
+  def call
+    lease = SandboxLease.transaction do
+      SandboxLease.with_connection(&:materialize_transactions)
+      now = Time.now.to_i
+      authorize!(now)
+      SandboxLease.expire_due!(now)
+      selected = WorkspaceReceipt.resolve(@digest, @issued.to_i) { select_workspace(now) }
+      check_scope!(selected)
+      selected
+    end
+    if lease.status == "reserved"
+      begin
+        SandboxLaunch.new(@settings).start(lease)
+      rescue ProvisionerClient::Unconfirmed
+        lease.reload
+        raise unless lease.confirmed_at && %w[starting running].include?(lease.status) && lease.expires_at > Time.now.to_i
+        lease
+      end
+    elsif %w[starting expired].include?(lease.status) && !lease.absent_at
+      lease.inspect_placement!(@settings)
+      lease
+    else
+      lease
+    end
+  end
+
+  private
+
+  def select_workspace(now)
+    current = SandboxLease.current_workspace(@harness.session_id)
+    unless current
+      raise SandboxLaunch::OperationConflict unless @after == "new"
+      return reserve(nil, now)
+    end
+
+    check_scope!(current)
+    return current unless @after == current.sandbox_id
+    return current unless current.status == "suspended" || (current.status == "exited" && current.workspace_ready)
+    reserve(current, now)
+  end
+
+  def check_scope!(lease)
+    unless lease.session_id == @harness.session_id && lease.placed_on?(@settings) &&
+        SandboxLease.authorized(@settings).exists?(lease.id)
+      raise LaunchAuthorization::Invalid
+    end
+    raise SandboxLaunch::OperationConflict if %w[archiving archived].include?(lease.status)
+  end
+
+  def authorize!(now)
+    @harness.reload
+    unless @harness.status == "running" && @harness.expires_at > now && @issued.to_i.between?(now - 25, now + 2) &&
+        @harness.workspace_seconds&.between?(1, @settings.max_lease_seconds) &&
+        HarnessLease.authorized(@settings).exists?(@harness.id) && @settings.models[@harness.harness] == @harness.model_id
+      raise LaunchAuthorization::Invalid
+    end
+  end
+
+  def reserve(prior, now)
+    cpus, memory = NomadDispatch::SANDBOX_PROFILE
+    ComputeCapacity.check!(@settings, now, cpus, memory)
+    id = SecureRandom.hex(16)
+    lease = SandboxLease.new(@harness.attributes.slice("project", "compartment", "repository", "policy_revision",
+      "runtime_id", "provisioner_url", "session_id"))
+    lease.assign_attributes(bound_harness_id: @harness.harness_id, workspace_id: prior&.workspace_id || id,
+      resume_from: prior&.sandbox_id, sandbox_id: id, operation_id: SecureRandom.hex(16),
+      launch_digest: @digest,
+      cpus: cpus, memory_mib: memory, status: "reserved", expires_at: now + @harness.workspace_seconds)
+    lease.sign!(@settings, now, nil)
+  end
+end

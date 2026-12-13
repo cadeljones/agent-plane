@@ -1,6 +1,7 @@
 class HarnessLaunch
   INTERFACES = {"pi" => %w[tui rpc], "claude" => %w[tui stream-json]}.freeze
   CLAIMS = %w[aud compartment exp harness iat interface jti lease_seconds model_id policy_revision project repository resume_from sandbox_id session_id].freeze
+  ON_DEMAND = (CLAIMS + %w[workspace_seconds]).sort.freeze
   SUSPEND = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
   CPU = 1
   MEMORY = 1536
@@ -11,13 +12,20 @@ class HarnessLaunch
   end
 
   def call(token)
-    claims = verify(token, "ap-host+jwt", CLAIMS, 300)
+    claims = verify(token, "ap-host+jwt", [CLAIMS, ON_DEMAND], 300)
     harness, interface, model = claims.values_at("harness", "interface", "model_id")
     seconds = claims["lease_seconds"]
     unless INTERFACES[harness]&.include?(interface) && model && @settings.models[harness] == model &&
         id?(claims["jti"]) && %w[resume_from sandbox_id].all? { |key| claims[key].nil? || id?(claims[key]) } &&
         seconds.is_a?(Integer) && seconds.between?(1, @settings.max_lease_seconds)
       raise LaunchAuthorization::Invalid
+    end
+
+    if claims.key?("workspace_seconds")
+      duration = claims["workspace_seconds"]
+      unless claims["sandbox_id"].nil? && duration.is_a?(Integer) && duration.between?(1, @settings.max_lease_seconds)
+        raise LaunchAuthorization::Invalid
+      end
     end
 
     lease = reserve(claims, Digest::SHA256.hexdigest(token))
@@ -31,7 +39,7 @@ class HarnessLaunch
   end
 
   def suspend(lease, token)
-    claims = verify(token, "ap-host-suspend+jwt", SUSPEND, 60)
+    claims = verify(token, "ap-host-suspend+jwt", [SUSPEND], 60)
     now = Time.now.to_i
     unless claims["sub"] == lease.harness_id && claims["session_id"] == lease.session_id &&
         claims["iat"] <= now && now < claims["exp"]
@@ -56,7 +64,7 @@ class HarnessLaunch
 
   def verify(token, type, keys, window)
     claims = CompactJws.verify(token, @settings.operator_key, type: type)
-    unless claims.is_a?(Hash) && claims.keys.sort == keys && id?(claims["session_id"]) &&
+    unless claims.is_a?(Hash) && keys.include?(claims.keys.sort) && id?(claims["session_id"]) &&
         claims.values_at("aud", "project", "compartment", "policy_revision", "repository") ==
           [@settings.broker_id, @settings.project, @settings.compartment, @settings.policy_revision, @settings.repository] &&
         claims["iat"].is_a?(Integer) && claims["exp"].is_a?(Integer) && (1..window).cover?(claims["exp"] - claims["iat"])
@@ -82,7 +90,7 @@ class HarnessLaunch
       check_session!(claims, now)
       ComputeCapacity.check!(@settings, now, CPU, MEMORY)
       lease = HarnessLease.new(claims.slice("project", "compartment", "repository", "policy_revision", "harness",
-        "interface", "session_id", "model_id", "sandbox_id"))
+        "interface", "session_id", "model_id", "sandbox_id", "workspace_seconds"))
       lease.assign_attributes(operation_id: claims.fetch("jti"), harness_id: SecureRandom.hex(16),
         launch_digest: digest, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
         status: "reserved", cpus: CPU, memory_mib: MEMORY, expires_at: now + claims.fetch("lease_seconds"))
@@ -103,7 +111,8 @@ class HarnessLaunch
     previous = HarnessLease.where(session_id: session).order(:id).last
     if previous
       unless HarnessLease.authorized(@settings).exists?(id: previous.id) && previous.harness == claims["harness"] &&
-          previous.model_id == claims["model_id"] && previous.sandbox_id.nil? == claims["sandbox_id"].nil?
+          previous.model_id == claims["model_id"] && previous.sandbox_id.nil? == claims["sandbox_id"].nil? &&
+          previous.workspace_seconds == claims["workspace_seconds"]
         raise LaunchAuthorization::Invalid
       end
       route = @settings.inference[InferenceCall::ROUTES.fetch(previous.harness)]
@@ -114,7 +123,7 @@ class HarnessLaunch
           %w[suspended exited expired].include?(previous.status)
         raise SandboxLaunch::OperationConflict
       end
-    elsif claims["resume_from"]
+    elsif claims["resume_from"] || (claims["workspace_seconds"] && SandboxLease.exists?(session_id: session))
       raise LaunchAuthorization::Invalid
     end
     return unless claims["sandbox_id"]

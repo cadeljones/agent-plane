@@ -727,7 +727,7 @@ fn inference_isolates_gateway_mounts_credentials_and_broker_egress_across_reload
 }
 
 #[test]
-fn inference_adds_only_the_gateway_reverse_forward_to_remote_workers() {
+fn hosted_workers_forward_dispatcher_and_only_configured_gateways() {
     let lab = lab();
     let bundle = lab.path().join("bundle");
     inference_bundle(&bundle);
@@ -758,12 +758,16 @@ fn inference_adds_only_the_gateway_reverse_forward_to_remote_workers() {
             "/home/worker/plane/cluster/services/runtime/gateway.sock:{}/runtime/gateway.sock",
             dir.display()
         );
+        let dispatcher = format!(
+            "/home/worker/plane/cluster/services/dispatcher.sock:{}/dispatcher.sock",
+            dir.display()
+        );
         assert_eq!(
             flag_values(&config, "-R"),
             if enabled {
-                vec![expected.as_str()]
+                vec![expected.as_str(), dispatcher.as_str()]
             } else {
-                vec![]
+                vec![dispatcher.as_str()]
             }
         );
         assert!(

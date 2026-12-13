@@ -21,6 +21,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "standalone/demand.rs"]
+mod demand;
 #[path = "standalone/nomad.rs"]
 mod nomad;
 #[path = "standalone/preview.rs"]
@@ -371,7 +373,7 @@ fn harness_server(vm: PathBuf, max_cpus: u32) -> Server {
 }
 
 fn configured_harness(vm: PathBuf, max_cpus: u32, nomad: bool) -> Server {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir_in(vm.parent().unwrap()).unwrap();
     fs::create_dir_all(dir.path().join("harnesses/boot")).unwrap();
     fs::write(dir.path().join("harnesses/host.key"), "23".repeat(32)).unwrap();
     fs::write(dir.path().join("harnesses/pi.tar"), "fixture").unwrap();
@@ -403,15 +405,24 @@ fn harness_launch_bound(server: &Server, n: u32, sandbox: Option<&str>) -> Value
 }
 
 fn harness_body(server: &Server, n: u32, sandbox: Option<&str>) -> String {
+    hosted_body(server, n, sandbox, false)
+}
+
+fn hosted_body(server: &Server, n: u32, sandbox: Option<&str>, lazy: bool) -> String {
     let id = if n == 1 {
         ID.to_owned()
     } else {
         format!("{n:032x}")
     };
-    let identity = json!({"generation":1,"pane_token":URL_SAFE_NO_PAD.encode([1;64]),
+    let mut identity = json!({"generation":1,"pane_token":URL_SAFE_NO_PAD.encode([1;64]),
         "model_token":URL_SAFE_NO_PAD.encode([2;64]),"tool_token":sandbox.map(|_| URL_SAFE_NO_PAD.encode([3;64])),
         "workspace_token":sandbox.map(|_| URL_SAFE_NO_PAD.encode([4;64])),
         "handoff_key":sandbox.map(|_| URL_SAFE_NO_PAD.encode([5;64]))});
+    if lazy {
+        identity["demand_key"] = json!(URL_SAFE_NO_PAD.encode([6; 64]));
+        identity["tool_token"] = json!(URL_SAFE_NO_PAD.encode([3; 64]));
+        identity["handoff_key"] = json!(URL_SAFE_NO_PAD.encode([5; 64]));
+    }
     let nonce = [n as u8; 12];
     let encrypted = Aes256Gcm::new(&[0x23; 32].into())
         .encrypt(
@@ -425,8 +436,8 @@ fn harness_body(server: &Server, n: u32, sandbox: Option<&str>) -> String {
     let now = claims()["iat"].as_u64().unwrap();
     let grant = server.sign_as("ap-harness+jwt", &json!({"aud":"lab","sub":id,
         "jti":format!("{:032x}", 200+n),"iat":now,"exp":now+60,
-        "session_id":sandbox.map_or_else(|| format!("{:032x}", 100+n), |_| "cccccccccccccccccccccccccccccccc".into()),
-        "project":if sandbox.is_some() { "octocat" } else { "example" },"compartment":"lab","harness":"pi","interface":"rpc","model_id":"fixture",
+        "session_id":if lazy || sandbox.is_some() { "cccccccccccccccccccccccccccccccc".to_string() } else {format!("{:032x}", 100+n)},
+        "project":if lazy || sandbox.is_some() { "octocat" } else { "example" },"compartment":"lab","harness":"pi","interface":"rpc","model_id":"fixture",
         "sandbox_id":sandbox,"cpus":1,"memory_mib":1536,"sealed":URL_SAFE_NO_PAD.encode([nonce.as_slice(), &encrypted].concat())}));
     json!({"lease":grant}).to_string()
 }

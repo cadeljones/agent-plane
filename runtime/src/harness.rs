@@ -1,3 +1,4 @@
+mod demand;
 pub(crate) mod pane;
 mod relay;
 
@@ -69,6 +70,8 @@ struct Bootstrap {
     tool_token: Option<String>,
     workspace_token: Option<String>,
     handoff_key: Option<String>,
+    demand_key: Option<String>,
+    current_sandbox: Option<String>,
 }
 
 impl Grant {
@@ -130,27 +133,33 @@ impl Grant {
             .map_err(|_| anyhow::anyhow!("invalid bootstrap"))?;
         let identity: Bootstrap =
             serde_json::from_slice(&clear).context("invalid bootstrap fields")?;
-        let bound = self.sandbox_id.is_some();
+        let lazy = identity.demand_key.is_some();
+        let bound = self.sandbox_id.is_some() || lazy;
+        let original = self.sandbox_id.is_some() || identity.current_sandbox.is_some();
         let mut tokens = vec![&identity.pane_token, &identity.model_token];
         tokens.extend(identity.tool_token.iter());
         tokens.extend(identity.workspace_token.iter());
         tokens.extend(identity.handoff_key.iter());
+        tokens.extend(identity.demand_key.iter());
         ensure!(
             identity.generation > 0
                 && identity.tool_token.is_some() == bound
-                && identity.workspace_token.is_some() == bound
+                && (!lazy || self.sandbox_id.is_none())
+                && identity
+                    .current_sandbox
+                    .as_deref()
+                    .is_none_or(|id| lazy && valid_id(id))
+                && identity.workspace_token.is_some() == original
                 && identity.handoff_key.is_some() == bound
                 && tokens
                     .iter()
                     .all(|s| s.len() == 86 && URL_SAFE_NO_PAD.decode(s).is_ok()),
             "invalid session credentials"
         );
+        let count = tokens.len();
         tokens.sort_unstable();
         tokens.dedup();
-        ensure!(
-            tokens.len() == if bound { 5 } else { 2 },
-            "overlapping session credentials"
-        );
+        ensure!(tokens.len() == count, "overlapping session credentials");
         Ok(identity)
     }
 
@@ -270,7 +279,8 @@ struct Transcript {
     data: engine::State,
 }
 
-async fn acquire(job: &Path, grant: &Grant, generation: u64) -> Result<PathBuf> {
+async fn acquire(job: &Path, grant: &Grant, identity: &Bootstrap) -> Result<PathBuf> {
+    let generation = identity.generation;
     let sessions = env::current_dir()?.join("sessions");
     let root = engine::open_directory(&sessions)?;
     loop {
@@ -292,7 +302,7 @@ async fn acquire(job: &Path, grant: &Grant, generation: u64) -> Result<PathBuf> 
         compartment: grant.compartment.clone(),
         harness: grant.harness.clone(),
         model_id: grant.model_id.clone(),
-        sandbox: grant.sandbox_id.is_some(),
+        sandbox: identity.tool_token.is_some(),
     };
     let data = dir.join("data");
     match engine::open_directory(&dir) {
@@ -391,7 +401,7 @@ async fn run(
             result?;
             return Ok(Completion::suspended());
         }
-        data = acquire(job, grant, identity.generation) => data?,
+        data = acquire(job, grant, &identity) => data?,
     };
     let settings = home.join("config");
     fs::create_dir(&settings)?;
@@ -400,7 +410,7 @@ async fn run(
     } else {
         "http://127.0.0.1:18267"
     };
-    let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":grant.sandbox_id.is_some(),"model_id":grant.model_id,"model_url":model_url});
+    let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":identity.tool_token.is_some(),"model_id":grant.model_id,"model_url":model_url});
     fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
     let mut vm = machine::command(job, &config.smolvm);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
@@ -447,30 +457,20 @@ async fn run(
             sockets.path().display()
         ),
     ]);
-    let model = relay::model(&mut vm, sockets.path(), job, grant, identity.model_token)?;
-    let tools = match (
-        grant.sandbox_id.as_ref(),
-        identity.workspace_token,
-        identity.tool_token,
-        identity.handoff_key,
-    ) {
-        (Some(id), Some(workspace_token), Some(tool_token), Some(handoff_key)) => {
-            let binding =
-                workspace::bind(id, &grant.session_id, &grant.project, &grant.compartment)?;
-            fs::write(settings.join("session.token"), &tool_token)?;
-            Some(relay::tools(
-                &mut vm,
-                sockets.path(),
-                job,
-                binding,
-                workspace_token,
-                tool_token,
-                handoff_key,
-            )?)
-        }
-        (None, None, None, None) => None,
-        _ => bail!("invalid sandbox binding"),
+    let tools = if let Some(token) = &identity.tool_token {
+        let workspace = demand::Workspace::new(grant, &identity)?;
+        fs::write(settings.join("session.token"), token)?;
+        Some(relay::tools(
+            &mut vm,
+            sockets.path(),
+            job,
+            workspace,
+            token.clone(),
+        )?)
+    } else {
+        None
     };
+    let model = relay::model(&mut vm, sockets.path(), job, grant, identity.model_token)?;
     if job.join("suspend").try_exists()? {
         return Ok(Completion::suspended());
     }
