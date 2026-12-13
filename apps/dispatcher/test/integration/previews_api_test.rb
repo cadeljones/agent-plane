@@ -127,7 +127,124 @@ class PreviewsApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "discovery requires the operator bearer, lowercase path ids, and no query" do
+    with_broker(unix: true) do
+      get discovery_path
+      assert_response :unauthorized
+      assert_equal "Bearer", response.headers["WWW-Authenticate"]
+      get discovery_path, headers: {"Authorization" => "Bearer #{BROKER_TOKEN}"}
+      assert_response :unauthorized
+      get "#{discovery_path}?sandbox_id=#{SANDBOX_ID}", headers: AUTH
+      assert_response :bad_request
+      assert_equal({"error" => "invalid_request"}, response.parsed_body)
+
+      [["A" * 32, SANDBOX_ID], [SESSION, "A" * 32], [SESSION[1..], SANDBOX_ID], [SESSION, "2" * 33]].each do |ids|
+        get discovery_path(*ids), headers: AUTH
+        assert_response :not_found
+      end
+
+      get discovery_path, headers: AUTH
+      assert_response :ok
+      assert_equal({"session_id" => SESSION, "sandbox_id" => SANDBOX_ID, "previews" => []}, response.parsed_body)
+      assert_empty @broker_requests
+    end
+  end
+
+  test "discovery only recognizes confirmed running workspaces in the current placement" do
+    with_broker(unix: true) do
+      record_preview(ID, expires_at: @result.fetch("expires_at"))
+      mismatches = {owner: "other", broker_id: "other", project: "other", repository: "other/repo",
+        compartment: "other", policy_revision: "other", session_id: ID, sandbox_id: nil}
+      mismatches.each do |field, value|
+        previous = @workspace[field]
+        @workspace.update!(field => value)
+        assert_unknown_sandbox
+        @workspace.update!(field => previous)
+      end
+      %w[starting suspended expired exited archived].each do |status|
+        @workspace.update!(status: status)
+        assert_unknown_sandbox
+      end
+      @workspace.update!(status: "running", session_id: nil)
+      assert_unknown_sandbox
+      @workspace.update!(session_id: SESSION)
+      assert_unknown_sandbox(discovery_path(SESSION, ID))
+      assert_empty @broker_requests
+    end
+  end
+
+  test "discovery returns only unexpired confirmed receipts for the exact sandbox without mutating records" do
+    with_broker(unix: true) do
+      freeze_time
+      now = Time.now.to_i
+      later_id = "a" * 32
+      record_preview(later_id, port: 8080, expires_at: now + 90)
+      record_preview(ID, expires_at: now + 30)
+      record_preview("5" * 32, expires_at: now - 1)
+      record_preview("6" * 32, expires_at: now)
+      record_preview("7" * 32, expires_at: now + 120, revoked_at: Time.now)
+      record_preview("8" * 32)
+      other = SandboxOperation.create!(@workspace.attributes.except("id").merge(
+        operation_id: "9" * 32, sandbox_id: "b" * 32, status: "suspended"))
+      record_preview("c" * 32, workspace: other, expires_at: now + 120)
+      preview_records = PreviewOperation.order(:id).map(&:attributes)
+      workspace_records = SandboxOperation.order(:id).map(&:attributes)
+
+      get discovery_path, headers: AUTH
+      assert_response :ok
+      assert_equal "application/json", response.media_type
+      assert_equal "no-store", response.headers["Cache-Control"]
+      expected = {"session_id" => SESSION, "sandbox_id" => SANDBOX_ID, "previews" => [
+        {"preview_id" => ID, "port" => 3000, "expires_at" => now + 30},
+        {"preview_id" => later_id, "port" => 8080, "expires_at" => now + 90}
+      ]}
+      assert expected.eql?(response.parsed_body)
+      assert_unknown_sandbox(discovery_path(SESSION, other.sandbox_id))
+
+      travel 90.seconds
+      get discovery_path, headers: AUTH
+      assert_response :ok
+      assert_equal expected.merge("previews" => []), response.parsed_body
+      assert_equal preview_records, PreviewOperation.order(:id).map(&:attributes)
+      assert_equal workspace_records, SandboxOperation.order(:id).map(&:attributes)
+      assert_empty @broker_requests
+    end
+  end
+
+  test "discovery accepts eight eligible receipts and fails closed instead of truncating overflow" do
+    with_broker(unix: true) do
+      expiry = @result.fetch("expires_at")
+      other = SandboxOperation.create!(@workspace.attributes.except("id").merge(operation_id: "9" * 32, sandbox_id: "b" * 32))
+      record_preview("c" * 32, workspace: other, expires_at: expiry)
+      8.times { |number| record_preview(format("%032x", number), expires_at: expiry) }
+
+      get discovery_path, headers: AUTH
+      assert_response :ok
+      assert_equal 8, response.parsed_body.fetch("previews").size
+
+      record_preview(ID, expires_at: expiry)
+      get discovery_path, headers: AUTH
+      assert_response :bad_gateway
+      assert_equal({"error" => "broker_unconfirmed"}, response.parsed_body)
+      assert_empty @broker_requests
+    end
+  end
+
   private
+
+  def discovery_path(session_id = SESSION, sandbox_id = SANDBOX_ID)
+    "/v1/workspaces/#{session_id}/#{sandbox_id}/previews"
+  end
+
+  def assert_unknown_sandbox(path = discovery_path)
+    get path, headers: AUTH
+    assert_response :not_found
+    assert_equal({"error" => "unknown_sandbox"}, response.parsed_body)
+  end
+
+  def record_preview(preview_id, workspace: @workspace, port: 3000, **receipt)
+    PreviewOperation.create!(sandbox_operation: workspace, preview_id: preview_id, port: port, launch_digest: "digest", **receipt)
+  end
 
   def token(changes = {})
     sign(@claims.merge(changes), header: {alg: "EdDSA", typ: "ap-preview-request+jwt"})
