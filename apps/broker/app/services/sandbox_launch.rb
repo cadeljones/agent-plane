@@ -22,7 +22,10 @@ class SandboxLaunch
         end
       end
     end
-    lease = reserve(launch)
+    start(reserve(launch))
+  end
+
+  def start(lease)
     return lease unless lease.status == "reserved"
 
     raise ProvisionerClient::Unconfirmed unless lease.placed_on?(@settings)
@@ -39,7 +42,7 @@ class SandboxLaunch
 
   def bound_harness(launch, now)
     HarnessLease.authorized(@settings).where(session_id: launch.session_id, status: HarnessLease::ACTIVE)
-      .where.not(sandbox_id: nil).where("expires_at > ?", now).sole
+      .where("sandbox_id IS NOT NULL OR workspace_seconds IS NOT NULL").where("expires_at > ?", now).sole
   rescue ActiveRecord::RecordNotFound
     nil
   end
@@ -48,6 +51,7 @@ class SandboxLaunch
     return unless launch.session_id
     unless launch.resume_from
       raise OperationConflict if SandboxLease.exists?(session_id: launch.session_id)
+      raise OperationConflict if HarnessLease.where(session_id: launch.session_id).where.not(workspace_seconds: nil).exists?
       return sandbox_id
     end
 
@@ -81,16 +85,15 @@ class SandboxLaunch
         raise OperationConflict if harness && harness.status != "running"
         bound_harness_id = harness&.harness_id
       end
-      SandboxLease.create!(
+      SandboxLease.new(
         bound_harness_id: bound_harness_id,
         session_id: launch.session_id, workspace_id: workspace_id, resume_from: launch.resume_from,
         snapshot_build: launch.snapshot_build?,
         operation_id: launch.operation_id, sandbox_id: sandbox_id, launch_digest: launch.digest,
         project: @settings.project, compartment: @settings.compartment, policy_revision: @settings.policy_revision,
         repository: @settings.repository, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
-        cpus: launch.cpus, memory_mib: launch.memory_mib, status: "reserved", expires_at: now + launch.lease_seconds,
-        signed_lease: CompactJws.sign(launch.lease_claims(@settings, sandbox_id, workspace_id, now, bound_harness_id), @settings.lease_key)
-      )
+        cpus: launch.cpus, memory_mib: launch.memory_mib, status: "reserved", expires_at: now + launch.lease_seconds
+      ).sign!(@settings, now, launch.command)
     end
   end
 end

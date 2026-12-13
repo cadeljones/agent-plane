@@ -105,6 +105,43 @@ class NomadDispatchTest < PlacementsTest
     assert @nomad.requests.empty?
   end
 
+  test "on-demand harness retries ambiguous sandbox dispatch with the same reservation and never sends a tool" do
+    token = CompactJws.sign(payload(harness_launch).merge("workspace_seconds" => 120), @operator, type: "ap-host+jwt")
+    queue_placement("harness_id")
+    place_harness(token)
+    assert_response :ok
+    harness = HarnessLease.sole
+    assert_scoped_dispatch("ap-harness", harness.harness_id, @provider.requests.pop(true))
+    assert_empty SandboxLease.all
+    key = harness.token(BrokerSettings.current, "demand")
+    demand(harness, key)
+    assert_error 403, "launch_not_authorized"
+    @provider.replies << ->(_) { ["200 OK", JSON.generate(harness_id: harness.harness_id, status: "running")] }
+    get "/v1/harnesses/#{harness.harness_id}", headers: headers
+    assert_response :ok
+    @provider.requests.pop(true)
+    @nomad.replies << ->(_) { ["502 Bad Gateway", "{}"] }
+    queue_placement("sandbox_id")
+    demand(harness, key)
+    assert_error 502, "provisioner_unconfirmed"
+    id = SandboxLease.sole.sandbox_id
+    first = @provider.requests.pop(true)
+    assert_scoped_dispatch("ap-sandbox", id, first)
+    queue_placement("sandbox_id")
+    demand(harness, key)
+    assert_response :ok
+    assert_equal [id, "starting"], response.parsed_body.values_at("sandbox_id", "status")
+    retry_request = @provider.requests.pop(true)
+    assert_equal first.body, retry_request.body
+    assert_scoped_dispatch("ap-sandbox", id, retry_request)
+    @provider.replies << ->(_) { reply(id, "running") }
+    demand(harness, key)
+    assert_equal "running", response.parsed_body.fetch("status")
+    assert_equal "GET", @provider.requests.pop(true).method
+    assert @nomad.requests.empty?
+    assert_equal 1, SandboxLease.count
+  end
+
   test "sandbox profiles are enforced for command, snapshot and workspace before reservation" do
     command = payload(launch)
     [command, snapshot_claims, command.except("command").merge("workspace" => {"session_id" => SecureRandom.hex(16), "resume_from" => nil})].each do |claims|

@@ -7,6 +7,30 @@ class SandboxLease < ActiveRecord::Base
       policy_revision: settings.policy_revision, repository: settings.repository)
   end
 
+  def sign!(settings, now, command)
+    claims = {"aud" => runtime_id, "jti" => operation_id, "sub" => sandbox_id, "iat" => now, "exp" => expires_at,
+      "repository" => repository, "cpus" => cpus, "memory_mib" => memory_mib}
+    if workspace_id
+      token = settings.workspace_token(session_id, sandbox_id, bound_harness_id)
+      claims["workspace"] = {"session_id" => session_id, "resume_from" => resume_from, "id" => workspace_id,
+        "project" => project, "compartment" => compartment, "token_sha256" => Digest::SHA256.hexdigest(token)}
+    else
+      claims["command"] = command if command
+      claims["snapshot"] = {"project" => project, "compartment" => compartment, "build" => snapshot_build?}
+    end
+    self.signed_lease = CompactJws.sign(claims, settings.lease_key)
+    save!
+    self
+  end
+
+  def self.current_workspace(session)
+    history = where(session_id: session)
+    retained = history.where(absent_at: nil).where("status <> 'exited' OR workspace_ready IS NOT FALSE")
+    retained.where.not(sandbox_id: retained.where.not(resume_from: nil).select(:resume_from)).sole
+  rescue ActiveRecord::RecordNotFound
+    nil
+  end
+
   def placed_on?(settings)
     runtime_id == settings.runtime_id && provisioner_url == settings.provisioner_uri.to_s
   end
