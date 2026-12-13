@@ -895,6 +895,12 @@ fn cancel_requires_command_specific_authority_and_preserves_completed_output() {
     };
     post("wrong", "ap-cancel+jwt", &valid, 401);
     post(TOKEN, "ap-suspend+jwt", &valid, 403);
+    post(
+        TOKEN,
+        "ap-cancel+jwt",
+        &json!(["lab", ID, now, now + 30]),
+        403,
+    );
     for (key, val) in [
         ("aud", json!("other")),
         ("sub", json!(format!("{:032x}", 2))),
