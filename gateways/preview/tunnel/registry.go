@@ -214,7 +214,9 @@ func (r *Registry) register(raw net.Conn, releaseHandshake func()) {
 	if err != nil {
 		return
 	}
-	claims, err := verifyLease(lease, r.config.BrokerPublicKey, r.config.HostID, time.Now())
+	claims, err := verifyCurrent(handshakeCtx, func(now time.Time) (leaseClaims, error) {
+		return verifyLease(lease, r.config.BrokerPublicKey, r.config.HostID, now)
+	})
 	if err != nil {
 		return
 	}
@@ -326,7 +328,9 @@ func (r *Registry) pulse(ctx context.Context, lease string, claims leaseClaims) 
 		return "", routeExpiry{}, err
 	}
 	now := time.Now()
-	wall, err := verifyPulse(pulse, r.config.BrokerPublicKey, r.config.HostID, lease, claims, now)
+	wall, err := verifyCurrent(ctx, func(at time.Time) (time.Time, error) {
+		return verifyPulse(pulse, r.config.BrokerPublicKey, r.config.HostID, lease, claims, at)
+	})
 	if err != nil {
 		return "", routeExpiry{}, err
 	}

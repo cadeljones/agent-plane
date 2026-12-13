@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -39,11 +40,10 @@ func verifyLease(token string, key ed25519.PublicKey, host string, now time.Time
 		"project": &project, "compartment": &compartment, "port": &port,
 		"audience": &audience, "iat": &iat, "exp": &exp,
 	}) || aud != host || audience != "operator" || !validID(id) || !validID(placement) || !validID(session) ||
-		!validScope(project) || !validScope(compartment) || port < 1024 || port > 65535 ||
-		!validLifetime(now, iat, exp, 3600) {
+		!validScope(project) || !validScope(compartment) || port < 1024 || port > 65535 {
 		return leaseClaims{}, errInvalidToken
 	}
-	return leaseClaims{ID: id, Issued: iat, Expires: exp}, nil
+	return leaseClaims{ID: id, Issued: iat, Expires: exp}, lifetime(now, iat, exp, 3600)
 }
 
 func verifyPulse(token string, key ed25519.PublicKey, host, lease string, claims leaseClaims, now time.Time) (time.Time, error) {
@@ -57,14 +57,40 @@ func verifyPulse(token string, key ed25519.PublicKey, host, lease string, claims
 	if !fields.into(map[string]any{
 		"aud": &aud, "sub": &id, "lease_sha256": &digest, "iat": &iat, "exp": &exp,
 	}) || aud != host || id != claims.ID || digest != hex.EncodeToString(hash[:]) ||
-		iat < claims.Issued || exp > claims.Expires || !validLifetime(now, iat, exp, 15) {
+		iat < claims.Issued || exp > claims.Expires {
 		return time.Time{}, errInvalidToken
 	}
-	return time.Unix(exp, 0), nil
+	return time.Unix(exp, 0), lifetime(now, iat, exp, 15)
 }
 
-func validLifetime(now time.Time, iat, exp, max int64) bool {
-	return iat >= 0 && iat <= now.Unix() && now.Unix() < exp && exp-iat <= max
+type pendingIssue int64
+
+func (pendingIssue) Error() string { return "preview token not yet valid" }
+
+func lifetime(now time.Time, iat, exp, max int64) error {
+	if iat < 0 || exp <= iat || exp-iat > max || now.Unix() >= exp || iat > now.Unix()+2 {
+		return errInvalidToken
+	}
+	if iat > now.Unix() {
+		return pendingIssue(iat)
+	}
+	return nil
+}
+
+func verifyCurrent[T any](ctx context.Context, verify func(time.Time) (T, error)) (T, error) {
+	value, err := verify(time.Now())
+	if issue, ok := err.(pendingIssue); ok {
+		select {
+		case <-ctx.Done():
+			return value, ctx.Err()
+		case <-time.After(time.Until(time.Unix(int64(issue), 0))):
+		}
+		value, err = verify(time.Now())
+	}
+	if ctx.Err() != nil {
+		return value, ctx.Err()
+	}
+	return value, err
 }
 
 func validID(id string) bool {
