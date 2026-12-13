@@ -103,7 +103,8 @@ class HarnessLaunch
           previous.model_id == claims["model_id"] && previous.sandbox_id.nil? == claims["sandbox_id"].nil?
         raise LaunchAuthorization::Invalid
       end
-      unless previous.harness_id == claims["resume_from"] && %w[suspended exited expired].include?(previous.status)
+      unless previous.harness_id == claims["resume_from"] && previous.expires_at <= now &&
+          %w[suspended exited expired].include?(previous.status)
         raise SandboxLaunch::OperationConflict
       end
     elsif claims["resume_from"]

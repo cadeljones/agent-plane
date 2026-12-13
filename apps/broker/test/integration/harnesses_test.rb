@@ -64,8 +64,12 @@ class HarnessesTest < PlacementsTest
     assert_response :ok
     assert_equal "suspended", response.parsed_body.fetch("status")
     @provider.requests.pop(true)
+    @env["BROKER_MAX_MEMORY_MIB"] = "4096"
+    configure
     place(hosted("resume_from" => lease.harness_id))
-    assert_error 409, "capacity_exhausted"
+    assert_error 409, "operation_conflict"
+    assert_equal 1, HarnessLease.count
+    assert @provider.requests.empty?
     travel 301.seconds
     provider_status("running")
     place(hosted("resume_from" => lease.harness_id, "interface" => "tui"))
@@ -95,6 +99,30 @@ class HarnessesTest < PlacementsTest
     assert_equal 4, secrets.except("generation").values.uniq.size
     refute_includes response.body, secrets.fetch("tool_token")
     assert_equal 1, SandboxLease.count
+  end
+
+  test "hosted scope limits are enforced before signing" do
+    %w[BROKER_PROJECT BROKER_COMPARTMENT].each do |name|
+      assert_raises(ArgumentError) { BrokerSettings.new(@env.merge(name => "x" * 257)) }
+      assert BrokerSettings.new(@env.merge(name => "x" * 256))
+    end
+  end
+
+  test "the expiration task removes sealed bootstrap material without releasing the operation ID" do
+    token = hosted
+    @provider.replies << ->(_) { [nil, nil] }
+    place(token)
+    assert_error 502, "provisioner_unconfirmed"
+    lease = HarnessLease.sole
+    assert_not_nil lease.signed_lease
+    travel 301.seconds
+    Rails.application.load_tasks unless Rake::Task.task_defined?("broker:expire_leases")
+    capture_io { Rake::Task["broker:expire_leases"].execute }
+    assert_nil lease.reload.signed_lease
+    place(token)
+    assert_response :ok
+    assert_equal({"harness_id" => lease.harness_id, "status" => "expired"}, response.parsed_body)
+    assert_equal 1, @provider.requests.size
   end
 
   test "refuses unauthorized routes, signatures and stale lifecycle authority" do
