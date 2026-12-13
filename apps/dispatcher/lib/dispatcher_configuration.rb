@@ -3,6 +3,7 @@ require "socket"
 require "uri"
 
 class DispatcherConfiguration
+  OPERATOR_OWNER = "operator".freeze
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
   REPOSITORY = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9_.-]{1,100}\z/
 
@@ -38,7 +39,7 @@ class DispatcherConfiguration
 
   def authenticate(authorization)
     candidate = /\ABearer (\S+)\z/i.match(authorization.to_s)&.[](1)
-    "operator" if candidate && ActiveSupport::SecurityUtils.secure_compare(@operator_token, candidate)
+    OPERATOR_OWNER if candidate && ActiveSupport::SecurityUtils.secure_compare(@operator_token, candidate)
   end
 
   private

@@ -1,5 +1,7 @@
 Rails.application.routes.draw do
   scope "/v1", format: false do
+    post "harnesses/:id/workspace", to: "workspace_demands#create", constraints: {id: /[0-9a-f]{32}/}
+
     get "workspaces", to: "sandboxes#workspaces"
     get "workspaces/:session_id/:sandbox_id/previews", to: "previews#index",
       constraints: {session_id: /[0-9a-f]{32}/, sandbox_id: /[0-9a-f]{32}/}
