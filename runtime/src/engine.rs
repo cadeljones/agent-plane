@@ -378,7 +378,7 @@ fn arm_timer(exp: u64) -> Result<()> {
         },
         it_value: libc::timeval {
             tv_sec: left.as_secs().try_into()?,
-            tv_usec: left.subsec_micros().try_into()?,
+            tv_usec: left.subsec_micros() as _,
         },
     };
     if unsafe {
