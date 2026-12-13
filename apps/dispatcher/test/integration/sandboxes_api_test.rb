@@ -303,20 +303,28 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "rejects workspace-only and starting statuses on standalone launch and inspect" do
+  test "standalone placements can start without accepting workspace states or regressing after launch" do
     with_broker do
       token = sign
-      %w[starting suspended archived].each do |status|
+      %w[suspended archived].each do |status|
         reply 200, sandbox(status)
         submit(token)
         assert_response :bad_gateway
         assert_nil SandboxOperation.sole.status
       end
-      reply 200, sandbox("running")
+      reply 200, sandbox("starting")
       submit(token)
       assert_response :ok
+      assert_equal sandbox("starting"), response.parsed_body
 
-      %w[starting suspended archived].each do |status|
+      %w[starting running starting].zip(%w[starting running running]) do |status, expected|
+        reply 200, sandbox(status)
+        get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+        assert_response :ok
+        assert_equal sandbox(expected), response.parsed_body
+      end
+      assert_equal "running", SandboxOperation.sole.status
+      %w[suspended archived].each do |status|
         reply 200, sandbox(status)
         get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
         assert_response :bad_gateway
