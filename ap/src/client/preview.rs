@@ -1,16 +1,14 @@
 use super::{
-    ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, REQUEST_LIMIT, valid_id,
+    ClientConfig, ClientHome, Dispatcher, LEASE_SECONDS, Object, REQUEST_LIMIT, read_ok_object,
+    valid_id,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signer;
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor, value::MapAccessDeserializer},
-};
+use serde::Deserialize;
 use serde_json::json;
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
@@ -93,48 +91,6 @@ struct Grant {
     expires_at: u64,
 }
 
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a preview object")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-
-        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
-    }
-}
-
-fn read_response<T: serde::de::DeserializeOwned>(
-    response: reqwest::Result<reqwest::blocking::Response>,
-) -> std::result::Result<T, DispatcherError> {
-    let response = response.map_err(DispatcherError::Request)?;
-    if response.status() != http::StatusCode::OK {
-        return Err(DispatcherError::Status(response.status()));
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| DispatcherError::Body)?;
-    if bytes.len() > 4096 {
-        return Err(DispatcherError::OversizedBody);
-    }
-    serde_json::from_slice::<Object<T>>(&bytes)
-        .map(|Object(value)| value)
-        .map_err(|_| DispatcherError::InvalidJson)
-}
-
 pub fn validate_preview_origin(raw: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(raw).context("invalid preview origin")?;
     let domain = url.domain().context("preview origin requires a DNS name")?;
@@ -174,7 +130,7 @@ fn list(home: &ClientHome, config: &ClientConfig, session: &str, sandbox: &str) 
     let base = preview_base(config)?;
     let dispatcher = Dispatcher::open(home, config)?;
     let path = format!("/v1/workspaces/{session}/{sandbox}/previews");
-    let listing: Listing = read_response(dispatcher.get(&path, REQUEST_LIMIT))
+    let listing: Listing = read_ok_object(dispatcher.get(&path, REQUEST_LIMIT))
         .map_err(|error| error.for_operation("preview list"))?;
     ensure!(
         listing.session_id == session
@@ -242,7 +198,7 @@ pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode
             )?;
             let response = dispatcher.post(PREVIEWS, json!({ "launch": launch }).to_string());
             let receipt: Connected =
-                read_response(response).map_err(|error| error.for_operation("preview"))?;
+                read_ok_object(response).map_err(|error| error.for_operation("preview"))?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             ensure!(
                 receipt.preview_id == id
@@ -270,7 +226,7 @@ pub fn preview(home: &Path, uid: u32, operation: Preview<'_>) -> Result<ExitCode
                 &format!("{PREVIEWS}/{id}/revoke"),
                 json!({ "launch": launch }).to_string(),
             );
-            let receipt: Revoked = read_response(response)
+            let receipt: Revoked = read_ok_object(response)
                 .map_err(|error| error.for_operation("preview revocation"))?;
             ensure!(
                 receipt.preview_id == id && receipt.status == "revoked",

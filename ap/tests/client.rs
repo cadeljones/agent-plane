@@ -10,6 +10,7 @@ use std::{
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt, symlink},
         net::UnixListener,
+        process::ExitStatusExt,
     },
     path::Path,
     process::{Child, Command, Output, Stdio},
@@ -85,6 +86,14 @@ impl Lab {
             &key.to_pkcs8_pem(Default::default()).unwrap(),
         );
         self.ap(&["run", "--github", REPO, "--", "exit 4"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn start_cancel(&self, id: &str) -> Child {
+        self.ap(&["cancel", id])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -207,8 +216,11 @@ fn write_private(path: &Path, value: &str) {
         .unwrap();
 }
 
-fn respond(mut stream: impl Write, status: &str, headers: &str, body: Value) {
-    let body = body.to_string();
+fn respond(stream: impl Write, status: &str, headers: &str, body: Value) {
+    respond_raw(stream, status, headers, &body.to_string());
+}
+
+fn respond_raw(mut stream: impl Write, status: &str, headers: &str, body: &str) {
     write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).unwrap();
 }
 
@@ -430,6 +442,232 @@ fn run_does_not_retry_a_failed_launch() {
             "Dispatcher launch returned HTTP 503"
         };
         failure(lab.finish_without_another_request(child), message);
+    }
+}
+
+#[test]
+fn run_sigint_does_not_request_cancellation() {
+    let lab = Lab::new();
+    let child = lab.start_run();
+    let (request, _) = lab.request("POST /v1/sandboxes");
+    respond(request, "200 OK", "", json!({"sandbox_id": ID}));
+    let (_request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+    assert_eq!(
+        unsafe { libc::kill(child.id().try_into().unwrap(), libc::SIGINT) },
+        0
+    );
+    let output = lab.finish_without_another_request(child);
+    assert_eq!(output.status.signal(), Some(libc::SIGINT));
+    assert_eq!(output.stderr, format!("Sandbox: {ID}\n").as_bytes());
+}
+
+#[test]
+fn cancel_usage_limits_cancellation_to_standalone_runs() {
+    let lab = Lab::new();
+    let help = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("cancel SANDBOX_ID"));
+    assert!(help.contains("only for a standalone ap run command"));
+    assert!(help.contains("ap sandbox SANDBOX_ID to check final status and output"));
+    for args in [vec!["cancel"], vec!["cancel", SESSION, ID]] {
+        let child = lab
+            .ap(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        failure(
+            lab.finish_without_another_request(child),
+            "cancel SANDBOX_ID",
+        );
+    }
+}
+
+#[test]
+fn cancel_signs_exact_standalone_claims_and_reports_only_the_received_status() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let lock = File::open(lab.home.path()).unwrap();
+    lock.try_lock().unwrap();
+    for status in ["running", "exited"] {
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let child = lab.start_cancel(ID);
+        let (request, body) = lab.request(&format!("POST /v1/sandboxes/{ID}/cancel"));
+        let envelope: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            envelope,
+            json!({"launch": envelope["launch"].as_str().unwrap()})
+        );
+        let claims = signed_claims(&body, &key, "ap-cancel+jwt");
+        let issued = claims["iat"].as_u64().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!((before - 2..=now - 2).contains(&issued));
+        assert_eq!(
+            claims,
+            json!({
+                "aud": "lab-broker", "project": "example", "compartment": "lab", "repository": REPO,
+                "policy_revision": "revision-1", "sub": ID, "iat": issued, "exp": issued + 60,
+            })
+        );
+        let mut receipt = json!({"sandbox_id": ID, "status": status}).to_string();
+        if status == "running" {
+            receipt.push_str(&" ".repeat(4096 - receipt.len()));
+        }
+        respond_raw(request, "200 OK", "", &receipt);
+        let output = lab.finish_without_another_request(child);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, format!(
+            "Cancellation request for sandbox {ID}; reported status: {status}.\nUse ap sandbox {ID} to check final status and output.\n"
+        ).as_bytes());
+    }
+    assert!(!lab.home.path().join("cluster").exists());
+}
+
+#[test]
+fn cancel_rejects_invalid_id_scope_and_signing_credentials_before_sending() {
+    let lab = Lab::new();
+    for id in ["..", "4547ABB6CB6945BE9AB06DDAB9CB5775"] {
+        failure(
+            lab.finish_without_another_request(lab.start_cancel(id)),
+            "sandbox ID must be 32 lowercase hexadecimal characters",
+        );
+    }
+    failure(
+        lab.finish_without_another_request(lab.start_cancel(ID)),
+        "opening operator-private.pem",
+    );
+    lab.signing_key();
+    let key_path = lab.home.path().join("operator-private.pem");
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+    failure(
+        lab.finish_without_another_request(lab.start_cancel(ID)),
+        "operator-private.pem must not be accessible to group or others",
+    );
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let config_path = lab.home.path().join("client.json");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    for (field, value, message) in [
+        (
+            "repository",
+            "not-a-repository",
+            "client.json repository must be a GitHub owner/repo",
+        ),
+        (
+            "broker_id",
+            " ",
+            "client.json launch bindings cannot be blank",
+        ),
+        (
+            "project",
+            " ",
+            "client.json launch bindings cannot be blank",
+        ),
+        (
+            "compartment",
+            " ",
+            "client.json launch bindings cannot be blank",
+        ),
+        (
+            "policy_revision",
+            " ",
+            "client.json launch bindings cannot be blank",
+        ),
+    ] {
+        let mut invalid = config.clone();
+        invalid[field] = json!(value);
+        fs::write(&config_path, invalid.to_string()).unwrap();
+        failure(
+            lab.finish_without_another_request(lab.start_cancel(ID)),
+            message,
+        );
+    }
+    fs::write(&config_path, config.to_string()).unwrap();
+    fs::set_permissions(lab.home.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    failure(
+        lab.finish_without_another_request(lab.start_cancel(ID)),
+        "client home must be a directory owned by the current user with mode 0700",
+    );
+}
+
+#[test]
+fn cancel_rejects_nonexact_receipts_without_polling_or_retrying() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let valid = json!({"sandbox_id": ID, "status": "running"}).to_string();
+    let oversized = format!("{valid}{}", " ".repeat(4097 - valid.len()));
+    let invalid_json = "response could not be read as valid JSON";
+    for (body, message) in [
+        (json!([ID, "running"]).to_string(), invalid_json),
+        (json!({"sandbox_id": ID}).to_string(), invalid_json),
+        (
+            json!({"sandbox_id": ID, "status": "starting"}).to_string(),
+            invalid_json,
+        ),
+        (
+            json!({"sandbox_id": ID, "status": {"running": null}}).to_string(),
+            invalid_json,
+        ),
+        (
+            json!({"sandbox_id": ID, "status": "exited", "stdout": "do not print"}).to_string(),
+            invalid_json,
+        ),
+        (
+            json!({"sandbox_id": SESSION, "status": "running"}).to_string(),
+            "mismatched sandbox ID",
+        ),
+        (
+            format!(r#"{{"sandbox_id":"{ID}","status":"running","status":"exited"}}"#),
+            invalid_json,
+        ),
+        (format!("{valid} {{}}"), invalid_json),
+        (oversized, "response is too large"),
+    ] {
+        let child = lab.start_cancel(ID);
+        let (request, _) = lab.request(&format!("POST /v1/sandboxes/{ID}/cancel"));
+        respond_raw(request, "200 OK", "", &body);
+        let output = lab.finish_without_another_request(child);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("ap sandbox {ID}")));
+        failure(output, message);
+    }
+}
+
+#[test]
+fn cancel_does_not_follow_redirects_or_retry_failed_submissions() {
+    let lab = Lab::new();
+    lab.signing_key();
+    for (status, message) in [
+        (Some("202 Accepted"), "returned HTTP 202"),
+        (Some("307 Temporary Redirect"), "returned HTTP 307"),
+        (Some("403 Forbidden"), "returned HTTP 403"),
+        (Some("503 Service Unavailable"), "returned HTTP 503"),
+        (None, "request failed"),
+    ] {
+        let child = lab.start_cancel(ID);
+        let (request, _) = lab.request(&format!("POST /v1/sandboxes/{ID}/cancel"));
+        if let Some(status) = status {
+            respond(
+                request,
+                status,
+                "Location: /unexpected\r\n",
+                json!({"sandbox_id": ID, "status": "running"}),
+            );
+        } else {
+            drop(request);
+        }
+        let output = lab.finish_without_another_request(child);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("ap sandbox {ID}")));
+        failure(output, message);
     }
 }
 

@@ -6,7 +6,10 @@ use http::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use reqwest::blocking::{Client, Response};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Value, json};
 use std::{
     error::Error as _,
@@ -36,6 +39,7 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_POLL_RETRIES: u8 = 5;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const SMALL_OBJECT_BYTES: u64 = 4 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +237,13 @@ impl LaunchReceipt {
         );
         Ok(self.sandbox_id)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelReceipt {
+    sandbox_id: String,
+    status: String,
 }
 
 #[derive(Deserialize)]
@@ -587,6 +598,38 @@ fn read_response<T: DeserializeOwned>(
     read_json(response, MAX_RESPONSE_BYTES)
 }
 
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+fn read_ok_object<T: DeserializeOwned>(
+    response: reqwest::Result<Response>,
+) -> std::result::Result<T, DispatcherError> {
+    let response = response.map_err(DispatcherError::Request)?;
+    if response.status() != StatusCode::OK {
+        return Err(DispatcherError::Status(response.status()));
+    }
+    read_json(response, SMALL_OBJECT_BYTES).map(|Object(value)| value)
+}
+
 fn read_json<T: DeserializeOwned>(
     response: Response,
     limit: u64,
@@ -689,6 +732,45 @@ pub fn run(home: &Path, uid: u32, repository: &str, command: &str) -> Result<Exi
         "unexpected standalone sandbox status"
     );
     report(&id, status)
+}
+
+pub fn cancel(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
+    ensure!(
+        valid_id(id),
+        "sandbox ID must be 32 lowercase hexadecimal characters"
+    );
+    let home = ClientHome::open(home, uid)?;
+    let config = home.config()?;
+    ensure!(
+        valid_repository(&config.repository),
+        "client.json repository must be a GitHub owner/repo"
+    );
+    let mut claims = config.bindings(60)?;
+    claims["sub"] = json!(id);
+    let dispatcher = Dispatcher::open(&home, &config)?;
+    let launch = home.sign(claims, "ap-cancel+jwt")?;
+    let response = dispatcher.post(
+        &format!("{SANDBOXES}/{id}/cancel"),
+        json!({ "launch": launch }).to_string(),
+    );
+    let inspect = format!("Use ap sandbox {id} to check final status and output.");
+    let status = read_ok_object(response)
+        .and_then(|receipt: CancelReceipt| {
+            if receipt.sandbox_id != id {
+                return Err(DispatcherError::MismatchedId);
+            }
+            match receipt.status.as_str() {
+                "running" | "exited" => Ok(receipt.status),
+                _ => Err(DispatcherError::InvalidJson),
+            }
+        })
+        .map_err(|error| error.for_operation("cancellation"))
+        .with_context(|| inspect.clone())?;
+    writeln!(
+        io::stdout().lock(),
+        "Cancellation request for sandbox {id}; reported status: {status}.\n{inspect}"
+    )?;
+    Ok(ExitCode::SUCCESS)
 }
 
 pub fn sandbox(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
