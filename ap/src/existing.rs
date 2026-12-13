@@ -16,8 +16,9 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod compute;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub const CONFIG: &str = "existing-nomad.json";
 
@@ -31,6 +32,12 @@ struct Target {
     cert_file: PathBuf,
     key_file: PathBuf,
     token_file: PathBuf,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "compute_target"
+    )]
+    compute: Option<compute::Compute>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -163,6 +170,12 @@ fn read(path: &Path, private: bool) -> Result<Vec<u8>> {
         "invalid Nomad file size"
     );
     Ok(bytes)
+}
+
+fn compute_target<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<compute::Compute>, D::Error> {
+    compute::Compute::deserialize(d).map(Some)
 }
 
 impl Target {
@@ -450,6 +463,7 @@ pub fn install(home: &Path, root: &Path, path: &Path) -> Result<()> {
         },
     )?;
     cluster.ready()?;
+    cluster.dispatch()?;
     ensure!(
         cfg!(target_os = "linux"),
         "existing Nomad deployment requires a Linux client"
@@ -499,8 +513,15 @@ pub fn manage(root: &Path, action: Action<'_>) -> Result<()> {
             } else {
                 Vec::new()
             };
-            Services::install(root, bundle, repo, Some(Worker::load(worker)?), &keys)?
-                .start(&cluster, node)
+            Services::install_control(
+                root,
+                bundle,
+                repo,
+                Some(Worker::load(worker)?),
+                &keys,
+                cluster.dispatch()?.as_ref(),
+            )?
+            .start(&cluster, node)
         }
         Action::Worker(_) => bail!("the Nomad deployment account cannot be a compute worker"),
         Action::Start => {

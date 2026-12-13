@@ -39,6 +39,67 @@ fn settings(dir: &Path, role: &str) -> Value {
 }
 
 #[test]
+fn nomad_dispatch_is_broker_only_and_the_worker_cannot_change_surfaces() {
+    let lab = lab();
+    let root = lab.path().join("cluster");
+    let remote = lab.path().join("remote");
+    let bundle = lab.path().join("bundle");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&remote).unwrap();
+    controls(&bundle);
+    runtime(&bundle);
+    let dispatch = crate::existing::tests::dispatch_fixture(lab.path());
+    assert!(Services::install_control(&root, &bundle, REPO, None, &[], Some(&dispatch)).is_err());
+    Services::install_control(
+        &root,
+        &bundle,
+        REPO,
+        Some(worker_target()),
+        &[],
+        Some(&dispatch),
+    )
+    .unwrap();
+    let services = Services::load(&root).unwrap().unwrap();
+    let dir = &services.dir;
+    let token = fs::read_to_string(lab.path().join("token")).unwrap();
+    assert_eq!(settings(dir, "provisioner")["PROVISIONER_SURFACE"], "nomad");
+    assert_eq!(
+        settings(dir, "broker")["BROKER_NOMAD_FILE"],
+        "/config/nomad.json"
+    );
+    let broker = dir.join("broker/config");
+    assert_eq!(mode(&broker.join("nomad-key.pem")), 0o600);
+    assert_eq!(mode(&broker.join("nomad.token")), 0o600);
+    assert_eq!(
+        fs::read_to_string(broker.join("nomad.token")).unwrap(),
+        token
+    );
+    for role in services.roles() {
+        let config = job_config(&services, role);
+        let hosts = flag_values(&config, "--allow-host");
+        if role == "broker" {
+            assert_eq!(hosts, ["nomad.test"]);
+        } else {
+            assert!(hosts.is_empty());
+        }
+        assert!(!config.to_string().contains(&token));
+        assert!(!config.to_string().contains("PRIVATE KEY"));
+    }
+    let mut enrollment = Enrollment::load(dir, BROKER_HOST_KEY).unwrap();
+    let wire = serde_json::to_string(&enrollment).unwrap();
+    assert!(enrollment.nomad);
+    assert!(!wire.contains(&token));
+    assert!(!wire.contains("nomad.test"));
+    let receive = || Enrollment::decode(wire.as_bytes()).unwrap();
+    assert!(Services::worker(&remote, &bundle, receive()).is_err());
+    put(&remote, crate::worker::RUNTIME_ONLY, "1");
+    let worker = Services::worker(&remote, &bundle, receive()).unwrap();
+    worker.verify_worker(&enrollment).unwrap();
+    enrollment.nomad = false;
+    assert!(worker.verify_worker(&enrollment).is_err());
+}
+
+#[test]
 fn compute_installs_and_pins_only_its_own_sandbox_archive() {
     use sha2::Digest;
     let lab = lab();

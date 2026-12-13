@@ -1,5 +1,6 @@
 use crate::{
     client,
+    existing::compute,
     hosted::{Hosted, Models, RUNTIME_HOST_KEY},
     inference::{GATEWAY_SOCKET, GATEWAY_TOKEN, Inference, ProviderKey},
     nomad::Jobs,
@@ -39,6 +40,7 @@ exec("bundle", "exec", "puma", "-C", "-", "-b", "unix:///tmp/http.sock")"#;
 pub struct Services {
     dir: PathBuf,
     placement: Placement,
+    nomad_host: Option<String>,
     inference: Option<Inference>,
     preview: Option<Preview>,
 }
@@ -80,9 +82,13 @@ fn configure_runtime(
     root: &Path,
     runtime: &Path,
     host_id: Uuid,
+    nomad: bool,
     bundle: Option<&Path>,
 ) -> Result<()> {
     let mut config = json!({"host_id":host_id, "smolvm":root.join("runtime/smolvm")});
+    if nomad {
+        config["nomad"] = json!(true);
+    }
     if let Some(bundle) = bundle {
         let name = "sandbox.tar";
         match fs::symlink_metadata(bundle.join(name)) {
@@ -160,7 +166,13 @@ impl Services {
         if preview.is_some() {
             Self::validate_preview_paths(&dir, &placement)?;
         }
+        let nomad_host = compute::installed_host(&dir)?;
+        ensure!(
+            nomad_host.is_none() || matches!(placement, Placement::Remote(_)),
+            "Nomad compute requires a remote worker"
+        );
         Ok(Some(Self {
+            nomad_host,
             dir,
             placement,
             inference,
@@ -255,7 +267,17 @@ impl Services {
         let runtime = stage.join("runtime");
         fs::create_dir(&runtime)?;
         stage_artifact(bundle, stage, "runtime")?;
-        configure_runtime(root, &runtime, enrollment.host_id, Some(bundle))?;
+        ensure!(
+            !enrollment.nomad || root.join(crate::worker::RUNTIME_ONLY).is_file(),
+            "Nomad compute requires a runtime-only worker"
+        );
+        configure_runtime(
+            root,
+            &runtime,
+            enrollment.host_id,
+            enrollment.nomad,
+            Some(bundle),
+        )?;
         fs::write(runtime.join("broker.pem"), enrollment.broker)?;
         fs::write(runtime.join("provisioner.token"), enrollment.token)?;
         if let Some(hosted) = enrollment.hosted {
@@ -271,6 +293,7 @@ impl Services {
         Ok(Self {
             dir,
             placement,
+            nomad_host: None,
             inference: None,
             preview: None,
         })
@@ -283,6 +306,21 @@ impl Services {
         worker: Option<Worker>,
         keys: &[ProviderKey],
     ) -> Result<Self> {
+        Self::install_control(root, bundle, repo, worker, keys, None)
+    }
+
+    pub fn install_control(
+        root: &Path,
+        bundle: &Path,
+        repo: &str,
+        worker: Option<Worker>,
+        keys: &[ProviderKey],
+        dispatch: Option<&compute::Dispatch>,
+    ) -> Result<Self> {
+        ensure!(
+            dispatch.is_none() || worker.is_some(),
+            "Nomad compute requires a remote worker"
+        );
         ensure!(client::valid_repository(repo), "invalid GitHub repository");
         let home = root.parent().context("missing appliance home")?;
         let dir = root.join("services");
@@ -387,16 +425,18 @@ impl Services {
             root,
             &runtime,
             host,
+            dispatch.is_some(),
             matches!(placement, Placement::Local).then_some(bundle),
         )?;
-        write(
-            &provisioner.join("settings.json"),
-            json!({
-                "SECRET_KEY_BASE":token(),"PROVISIONER_DATA_DIR":"/data","PROVISIONER_RUNTIME_ID":host,
-                "PROVISIONER_BROKER_TOKEN":broker_token,"PROVISIONER_RUNTIME_TOKEN":provisioner_token,
-                "PROVISIONER_LEASE_PUBLIC_KEY_FILE":"/config/broker.pem","PROVISIONER_RUNTIME_SOCKET":"/tmp/runtime.sock"
-            }),
-        )?;
+        let mut provisioner_settings = json!({
+            "SECRET_KEY_BASE":token(),"PROVISIONER_DATA_DIR":"/data","PROVISIONER_RUNTIME_ID":host,
+            "PROVISIONER_BROKER_TOKEN":broker_token,"PROVISIONER_RUNTIME_TOKEN":provisioner_token,
+            "PROVISIONER_LEASE_PUBLIC_KEY_FILE":"/config/broker.pem","PROVISIONER_RUNTIME_SOCKET":"/tmp/runtime.sock"
+        });
+        if dispatch.is_some() {
+            provisioner_settings["PROVISIONER_SURFACE"] = json!("nomad");
+        }
+        write(&provisioner.join("settings.json"), provisioner_settings)?;
         let mut broker_settings = json!({
             "SECRET_KEY_BASE":token(),"BROKER_DB_PATH":"/data/broker.sqlite3","BROKER_ID":audience,
             "BROKER_PROJECT":repo,"BROKER_COMPARTMENT":"personal","BROKER_REPOSITORY":repo,"BROKER_POLICY_REVISION":revision,
@@ -441,6 +481,9 @@ impl Services {
             preview.configure(stage, host, &preview_token)?;
             broker_settings["BROKER_PREVIEW_TOKEN"] = preview_token.into();
         }
+        if let Some(dispatch) = dispatch {
+            dispatch.install(&broker, &mut broker_settings)?;
+        }
         write(&broker.join("settings.json"), broker_settings)?;
         let mut dispatcher_settings = json!({
                 "SECRET_KEY_BASE":token(),"DISPATCHER_DATA_DIR":"/data","DISPATCHER_OPERATOR_TOKEN":operator_token,
@@ -452,8 +495,10 @@ impl Services {
             dispatcher_settings["DISPATCHER_PANE_SOCKET"] = "/tmp/panes.sock".into();
         }
         write(&dispatcher.join("settings.json"), dispatcher_settings)?;
+        let nomad_host = compute::installed_host(stage)?;
         fs::rename(stage, &dir)?;
         Ok(Self {
+            nomad_host,
             dir,
             placement,
             inference,
@@ -549,6 +594,17 @@ impl Services {
             {
                 for host in &inference.hosts {
                     args.extend([json!("--allow-host"), json!(host)]);
+                }
+            }
+            if role == "broker"
+                && let Some(host) = &self.nomad_host
+            {
+                match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                    Ok(ip) => args.extend([
+                        json!("--allow-cidr"),
+                        json!(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })),
+                    ]),
+                    Err(_) => args.extend([json!("--allow-host"), json!(host)]),
                 }
             }
             if role == "dispatcher" && dir.join(crate::hosted::BROKER_HOST_KEY).is_file() {

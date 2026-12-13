@@ -16,6 +16,7 @@ fn cluster() -> Cluster {
                 cert_file: "/cert".into(),
                 key_file: "/key".into(),
                 token_file: "/token".into(),
+                compute: None,
             },
             deployment: Uuid::new_v4(),
         },
@@ -33,6 +34,104 @@ fn cluster() -> Cluster {
         },
         node: json!({"Datacenter":"other","NodePool":"services"}),
     }
+}
+
+fn dispatch_target(dir: &Path, cluster: &mut Cluster) -> Value {
+    let target = &mut cluster.install.target;
+    for role in ["control", "dispatch"] {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["nomad.test".into()]).unwrap();
+        fs::write(dir.join(format!("{role}.pem")), cert.pem()).unwrap();
+        let key = dir.join(format!("{role}.key"));
+        fs::write(&key, signing_key.serialize_pem()).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    target.key_file = dir.join("control.key");
+    target.cert_file = dir.join("control.pem");
+    let token = dir.join("token");
+    fs::write(&token, Uuid::new_v4().to_string()).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    json!({"address":"https://nomad.test:4646","namespace":"placements","sandbox_job":"sandbox","harness_job":"harness",
+      "ca_file":target.cert_file,"cert_file":dir.join("dispatch.pem"),"key_file":dir.join("dispatch.key"),"token_file":token})
+}
+
+#[test]
+fn rejects_mixed_or_reused_dispatch_credentials_before_installation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut cluster = cluster();
+    let config = dispatch_target(dir, &mut cluster);
+    let prepare = |cluster: &mut Cluster, config: Value| {
+        cluster.install.target.compute = Some(serde_json::from_value(config).unwrap());
+        cluster.dispatch()
+    };
+    prepare(&mut cluster, config.clone()).unwrap();
+    for (key, value) in [
+        ("address", json!("https://100.96.0.1:20211")),
+        ("address", json!("https://100.96.0.2")),
+        ("address", json!("https://127.0.0.1")),
+        ("address", json!("https://[::1]")),
+        ("address", json!("https://localhost:4646")),
+        ("address", json!("https://nomad.test.")),
+        ("address", json!("https://bad_name.test")),
+        ("address", json!("https://[::ffff:c000:201]:4646")),
+        ("address", json!("https://[::c000:201]:4646")),
+        ("namespace", json!("private")),
+        ("harness_job", json!("sandbox")),
+        ("sandbox_job", json!("../job")),
+        ("ca_file", json!(dir.join("control.key"))),
+        ("key_file", json!(dir.join("control.key"))),
+        ("cert_file", json!(dir.join("control.pem"))),
+    ] {
+        let mut invalid = config.clone();
+        invalid[key] = value;
+        assert!(prepare(&mut cluster, invalid).is_err(), "{key}");
+    }
+    let mut mixed = config.clone();
+    fs::write(
+        dir.join("mixed"),
+        format!(
+            "{}{}",
+            fs::read_to_string(dir.join("control.pem")).unwrap(),
+            fs::read_to_string(dir.join("control.key")).unwrap()
+        ),
+    )
+    .unwrap();
+    mixed["ca_file"] = json!(dir.join("mixed"));
+    assert!(prepare(&mut cluster, mixed).is_err());
+    let token = fs::read(dir.join("token")).unwrap();
+    fs::write(dir.join("token"), cluster.token.to_string()).unwrap();
+    assert!(prepare(&mut cluster, config.clone()).is_err());
+    fs::write(dir.join("token"), token).unwrap();
+    let original = fs::read(dir.join("control.key")).unwrap();
+    fs::write(
+        dir.join("control.key"),
+        [
+            original.clone(),
+            fs::read(dir.join("dispatch.key")).unwrap(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert!(prepare(&mut cluster, config.clone()).is_err());
+    fs::write(dir.join("control.key"), original).unwrap();
+    for ext in ["key", "pem"] {
+        let bytes = fs::read_to_string(dir.join(format!("control.{ext}")))
+            .unwrap()
+            .replace('\n', "\r\n");
+        fs::write(dir.join(format!("dispatch.{ext}")), bytes).unwrap();
+        assert!(prepare(&mut cluster, config.clone()).is_err());
+    }
+    let mut raw = json!(cluster.install.target);
+    raw["compute"] = Value::Null;
+    assert!(serde_json::from_value::<Target>(raw).is_err());
+}
+
+pub(crate) fn dispatch_fixture(dir: &Path) -> compute::Dispatch {
+    let mut cluster = cluster();
+    let config = dispatch_target(dir, &mut cluster);
+    cluster.install.target.compute = Some(serde_json::from_value(config).unwrap());
+    cluster.dispatch().unwrap().unwrap()
 }
 
 fn serve(
