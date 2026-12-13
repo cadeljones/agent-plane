@@ -1,7 +1,8 @@
 use crate::{
     engine, internal,
-    lease::{self, Lease, valid_id},
+    lease::{self, valid_id},
     machine::Output,
+    workspace,
 };
 use anyhow::{Context, Result, ensure};
 use axum::http::StatusCode;
@@ -13,6 +14,7 @@ use std::{
     io,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -20,6 +22,7 @@ pub const MAX_CPUS: u32 = 8;
 pub const MAX_MEMORY_MIB: u32 = 16 * 1024;
 const PENDING_RESULT: &str = "pending-result";
 const RESULT: &str = "result";
+const SMOLVM_OWNER_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,15 +53,30 @@ impl Claim {
         Ok(claim)
     }
 
-    pub fn matches(&self, lease: &Lease, signed: &str) -> bool {
+    pub fn matches(&self, signed: &str) -> bool {
         let digest: [u8; 32] = Sha256::digest(signed.as_bytes()).into();
-        self.digest == digest && self.jti == lease.jti && self.exp == lease.exp
+        self.digest == digest
     }
 }
 
 struct Live {
     job: PathBuf,
     claim: Claim,
+}
+
+pub struct Allocation<'a> {
+    pub sub: &'a str,
+    pub jti: &'a str,
+    pub exp: u64,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    pub kind: Kind<'a>,
+}
+
+pub enum Kind<'a> {
+    Command,
+    Workspace(&'a str),
+    Harness(&'a str),
 }
 
 pub struct Reservations {
@@ -88,7 +106,39 @@ pub fn durable(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-fn read_result(job: &Path) -> Result<Option<Output>> {
+#[derive(Deserialize, Serialize)]
+pub struct Completion {
+    #[serde(flatten)]
+    pub output: Output,
+    #[serde(default)]
+    pub suspended: bool,
+}
+
+impl Completion {
+    pub fn exited(output: Output) -> Self {
+        Self {
+            output,
+            suspended: false,
+        }
+    }
+
+    pub fn suspended() -> Self {
+        Self {
+            output: Output {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            suspended: true,
+        }
+    }
+}
+
+pub fn supervisor_live(job: &Path) -> Result<bool> {
+    Ok(!unlocked(&File::open(job.join("active"))?)?)
+}
+
+pub fn read_result(job: &Path) -> Result<Option<Completion>> {
     match fs::read(job.join(RESULT)) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -97,30 +147,74 @@ fn read_result(job: &Path) -> Result<Option<Output>> {
 }
 
 pub fn ending(job: &Path) -> Result<bool> {
-    Ok(job.join(RESULT).try_exists()? || job.join(PENDING_RESULT).try_exists()?)
+    Ok(job.join(PENDING_RESULT).try_exists()? || job.join(RESULT).try_exists()?)
 }
 
-fn stage_result(job: &Path, output: &Output) -> Result<()> {
+fn stage_result(job: &Path, result: &Completion) -> Result<()> {
     let mut file = NamedTempFile::new_in(job)?;
-    serde_json::to_writer(&mut file, output)?;
+    serde_json::to_writer(&mut file, result)?;
     durable(file.as_file())?;
     file.persist_noclobber(job.join(PENDING_RESULT))?;
     durable(&File::open(job)?)?;
     Ok(())
 }
 
-pub fn finish(job: &Path, claim: &Claim, same_boot: bool, output: &Output) -> Result<bool> {
-    let Some(_gate) = engine::idle_gate(job, same_boot)? else {
+fn stage_completion(job: &Path, claim: &Claim, result: &Completion) -> Result<()> {
+    if result.suspended && lease::now()? >= claim.exp {
+        stage_result(
+            job,
+            &Completion::exited(Output::failure("compute lease expired")),
+        )
+    } else {
+        stage_result(job, result)
+    }
+}
+
+pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -> Result<bool> {
+    let Some(_gate) = engine::try_gate(job)? else {
         return Ok(false);
     };
     if job.join(RESULT).try_exists()? {
         return Ok(true);
     }
+    let workspace = job.join("workspace").try_exists()?;
+    let harness = job.join("harness").try_exists()?;
+    let harness_suspended = harness && job.join("suspend").try_exists()?;
     let pending = job.join(PENDING_RESULT);
-    if !pending.try_exists()? {
-        stage_result(job, output)?;
+    if harness_suspended && !pending.try_exists()? {
+        stage_completion(job, claim, &Completion::suspended())?;
     }
-    if same_boot && !engine::stop_cli(job)? {
+    if same_boot && harness {
+        if !engine::stop_harness_cli(job)? {
+            return Ok(false);
+        }
+        if engine::vm_live(job)? {
+            if harness_suspended
+                && pending
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .unwrap_or_default()
+                    >= SMOLVM_OWNER_SHUTDOWN_GRACE
+            {
+                engine::stop_harness_vmm(job)?;
+            }
+            return Ok(false);
+        }
+    }
+    if same_boot && !workspace && !harness && engine::vm_live(job)? {
+        return Ok(false);
+    }
+    if !pending.try_exists()? {
+        stage_completion(job, claim, result)?;
+    }
+    if same_boot
+        && !harness
+        && (!engine::stop_cli(job, workspace)? || (workspace && engine::vm_live(job)?))
+    {
+        return Ok(false);
+    }
+    if workspace && !workspace::cleanup(job)? {
         return Ok(false);
     }
     claim
@@ -132,14 +226,13 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, output: &Output) -> Re
     Ok(true)
 }
 
-pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Output>> {
-    if let Some(output) = read_result(job)? {
-        return Ok(Some(output));
+pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Completion>> {
+    if let Some(result) = read_result(job)? {
+        return Ok(Some(result));
     }
     let old_boot = claim.boot != boot;
     let expired = lease::now()? >= claim.exp;
-    let supervisor = File::open(job.join("active"))?;
-    if !old_boot && !expired && !unlocked(&supervisor)? && !ending(job)? {
+    if !old_boot && !expired && supervisor_live(job)? && !ending(job)? {
         return read_result(job);
     }
     let output = Output::failure(if old_boot {
@@ -149,7 +242,7 @@ pub fn reconcile(job: &Path, claim: &Claim, boot: &str) -> Result<Option<Output>
     } else {
         "sandbox supervisor lost"
     });
-    if finish(job, claim, !old_boot, &output)? {
+    if finish(job, claim, !old_boot, &Completion::exited(output))? {
         return read_result(job);
     }
     Ok(None)
@@ -196,15 +289,15 @@ impl Reservations {
 
     pub fn reserve(
         &mut self,
-        lease: &Lease,
+        lease: Allocation<'_>,
         signed: &str,
         max_cpus: u32,
         max_memory_mib: u32,
         supervisor: &Path,
     ) -> Result<Option<File>, StatusCode> {
-        let job = Path::new("jobs").join(&lease.sub);
+        let job = Path::new("jobs").join(lease.sub);
         let digest: [u8; 32] = Sha256::digest(signed.as_bytes()).into();
-        if let Some(existing) = self.operations.get(&lease.jti) {
+        if let Some(existing) = self.operations.get(lease.jti) {
             return if *existing == digest {
                 Ok(None)
             } else {
@@ -229,7 +322,7 @@ impl Reservations {
         }
         let pending = TempDir::new_in("pending").map_err(internal)?;
         let claim = Claim {
-            jti: lease.jti.clone(),
+            jti: lease.jti.to_owned(),
             digest,
             cpus: lease.cpus.into(),
             memory_mib: lease.memory_mib,
@@ -237,7 +330,8 @@ impl Reservations {
             exp: lease.exp,
             engine: engine::State::prepare(pending.path()).map_err(internal)?,
         };
-        let lock = prepare(pending.path(), &job, &claim, supervisor).map_err(internal)?;
+        let lock =
+            prepare(pending.path(), &job, &claim, supervisor, lease.kind).map_err(internal)?;
         self.operations.insert(claim.jti.clone(), digest);
         self.live.push(Live { job, claim });
         durable(&File::open("jobs").map_err(internal)?).map_err(internal)?;
@@ -245,10 +339,25 @@ impl Reservations {
     }
 }
 
-fn prepare(path: &Path, job: &Path, claim: &Claim, supervisor: &Path) -> Result<File> {
+fn prepare(
+    path: &Path,
+    job: &Path,
+    claim: &Claim,
+    supervisor: &Path,
+    kind: Kind<'_>,
+) -> Result<File> {
     let lock = File::create_new(path.join("active"))?;
     lock.try_lock()?;
     File::create_new(path.join("gate"))?;
+    let marker = match kind {
+        Kind::Workspace(id) => Some(("workspace", id)),
+        Kind::Harness(id) => Some(("harness", id)),
+        Kind::Command => None,
+    };
+    if let Some((name, id)) = marker {
+        fs::write(path.join(name), id)?;
+        durable(&File::open(path.join(name))?)?;
+    }
     let file = File::create_new(path.join("claim"))?;
     serde_json::to_writer(&file, claim)?;
     durable(&file)?;

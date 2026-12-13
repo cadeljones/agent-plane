@@ -1,9 +1,12 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, ErrorKind, Write},
     net::TcpListener,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt, symlink},
+        net::{UnixListener, UnixStream},
+    },
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -65,6 +68,72 @@ fn refuses_unsafe_homes_and_port_collisions_without_installing() {
     fs::write(home.join("unrelated"), "keep").unwrap();
     failure(ap(&home, &["install"]), "requires an empty appliance home");
     assert_eq!(fs::read_to_string(home.join("unrelated")).unwrap(), "keep");
+}
+
+#[test]
+fn worker_streamlocal_probe_keeps_a_stale_socket_until_cleanup_without_touching_the_gateway() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    failure(ap(home.path(), &["worker-streamlocal-probe"]), "mode 0700");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = home.path().join("cluster/services/runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let gateway = runtime.join("gateway.sock");
+    let _gateway_listener = UnixListener::bind(&gateway).unwrap();
+
+    for (replace_stale, unexpected_input) in [(true, false), (false, false), (false, true)] {
+        let mut probe = Command::new(env!("CARGO_BIN_EXE_ap"))
+            .arg("--home")
+            .arg(home.path())
+            .arg("worker-streamlocal-probe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut name = String::new();
+        BufReader::new(probe.stdout.take().unwrap())
+            .read_line(&mut name)
+            .unwrap();
+        assert!(name.starts_with(".ap-ssh-"));
+        let dir = home.path().join(name.trim_end());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let socket = dir.join("socket");
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        assert_eq!(
+            UnixStream::connect(&socket).unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        assert_eq!(
+            UnixListener::bind(&socket).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+
+        let _replacement = replace_stale.then(|| {
+            fs::remove_file(&socket).unwrap();
+            UnixListener::bind(&socket).unwrap()
+        });
+        if unexpected_input {
+            probe.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        }
+        let output = probe.wait_with_output().unwrap();
+        if unexpected_input {
+            failure(output, "unexpected probe input");
+        } else {
+            success(output);
+        }
+        assert!(!dir.exists());
+        UnixStream::connect(&gateway).unwrap();
+    }
 }
 
 #[test]

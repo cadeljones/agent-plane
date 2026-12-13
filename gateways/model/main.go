@@ -1,0 +1,371 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const (
+	maxRequest = 8 << 20
+	maxStream  = 16 << 20
+	bifrost    = "http://127.0.0.1:18080"
+	broker     = "http://localhost/v1/inference/"
+)
+
+var (
+	identity = regexp.MustCompile("^[0-9a-f]{32}$")
+	secret   = regexp.MustCompile("^[0-9a-f]{64}$")
+	proof    = regexp.MustCompile(`^v1\.[0-9]{1,12}\.[0-9a-f]{32}\.[0-9a-f]{64}$`)
+	modelID  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}$`)
+)
+
+type gateway struct {
+	token    string
+	upstream *http.Client
+	local    *http.Client
+	permits  chan struct{}
+	calls    sync.Map
+}
+
+type protocol struct {
+	route    string
+	provider string
+}
+
+type inferenceCall struct {
+	protocol  protocol
+	model     string
+	wireModel string
+	forwarded atomic.Bool
+	completed atomic.Bool
+}
+
+type exchange struct {
+	Ticket  string `json:"ticket"`
+	Session string `json:"session_id"`
+	Number  int64  `json:"request_number"`
+	Limit   int64  `json:"request_limit"`
+}
+
+func client(unix bool) *http.Client {
+	t := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384, DisableKeepAlives: true, ResponseHeaderTimeout: 120 * time.Second}
+	if unix {
+		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", "/tmp/broker.sock")
+		}
+	}
+	return &http.Client{Transport: t, Timeout: 245 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func post(ctx context.Context, c *http.Client, url string, data []byte, bearer string, headers map[string]string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return c.Do(req)
+}
+
+func refuse(w http.ResponseWriter, status int) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, http.StatusText(status), status)
+}
+
+func readRequest(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool) {
+	if r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.ForceQuery {
+		refuse(w, 400)
+		return nil, "", false
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequest))
+	decoder.UseNumber()
+	var request map[string]any
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF {
+		refuse(w, 400)
+		return nil, "", false
+	}
+	model, _ := request["model"].(string)
+	if !modelID.MatchString(model) || request["stream"] != true {
+		refuse(w, 400)
+		return nil, "", false
+	}
+	return request, model, true
+}
+
+func encodeRequest(w http.ResponseWriter, request map[string]any, model string) ([]byte, bool) {
+	request["model"] = model
+	data, err := json.Marshal(request)
+	if err != nil || len(data) > maxRequest {
+		refuse(w, 400)
+		return nil, false
+	}
+	return data, true
+}
+
+func hasRemoteContentSource(value any) bool {
+	switch value := value.(type) {
+	case []any:
+		for _, item := range value {
+			if hasRemoteContentSource(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range value {
+			switch strings.ToLower(key) {
+			case "file_url":
+				return true
+			case "source":
+				if source, ok := item.(map[string]any); ok {
+					for name, kind := range source {
+						if strings.EqualFold(name, "type") && kind == "url" {
+							return true
+						}
+					}
+				}
+			}
+			if hasRemoteContentSource(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func unsupportedRequest(request map[string]any) bool {
+	for key, value := range request {
+		field := strings.ToLower(key)
+		switch field {
+		case "fallbacks", "mcp_servers":
+			return true
+		case "model", "stream":
+			if key != field {
+				return true
+			}
+		case "messages", "system":
+			if hasRemoteContentSource(value) {
+				return true
+			}
+		}
+	}
+	_, ok := request["messages"].([]any)
+	return !ok
+}
+
+func bearer(r *http.Request) string {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 || !strings.HasPrefix(values[0], "Bearer ") {
+		return ""
+	}
+	return strings.TrimPrefix(values[0], "Bearer ")
+}
+
+func (g *gateway) authorize(ctx context.Context, id, route, model, signed string) (exchange, int) {
+	var grant exchange
+	data, err := json.Marshal(map[string]string{"harness_id": id, "route": route, "model": model, "proof": signed})
+	if err != nil {
+		return grant, 400
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	reply, err := post(ctx, g.upstream, broker+"exchange", data, g.token, nil)
+	if err != nil {
+		return grant, 502
+	}
+	defer reply.Body.Close()
+	if reply.StatusCode == 403 || reply.StatusCode == 429 {
+		return grant, reply.StatusCode
+	}
+	body, err := io.ReadAll(io.LimitReader(reply.Body, 4097))
+	if err != nil || len(body) > 4096 || reply.StatusCode != 200 || json.Unmarshal(body, &grant) != nil || !secret.MatchString(grant.Ticket) || !identity.MatchString(grant.Session) || grant.Number <= 0 || grant.Limit <= 0 {
+		return grant, 502
+	}
+	if grant.Number > grant.Limit {
+		return grant, 429
+	}
+	return grant, 200
+}
+
+func (g *gateway) ingress(p protocol) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		signed := bearer(r)
+		if !identity.MatchString(id) || !proof.MatchString(signed) {
+			refuse(w, 401)
+			return
+		}
+		select {
+		case g.permits <- struct{}{}:
+			defer func() { <-g.permits }()
+		default:
+			refuse(w, 429)
+			return
+		}
+		request, model, ok := readRequest(w, r)
+		if !ok {
+			return
+		}
+		wireModel := strings.TrimPrefix(model, p.provider+"/")
+		if !modelID.MatchString(wireModel) || unsupportedRequest(request) {
+			refuse(w, 400)
+			return
+		}
+		data, ok := encodeRequest(w, request, p.provider+"/"+wireModel)
+		if !ok {
+			return
+		}
+		grant, status := g.authorize(r.Context(), id, p.route, model, signed)
+		if status != 200 {
+			refuse(w, status)
+			return
+		}
+		call := &inferenceCall{protocol: p, model: model, wireModel: wireModel}
+		if _, exists := g.calls.LoadOrStore(grant.Ticket, call); exists {
+			refuse(w, 502)
+			return
+		}
+		defer g.calls.Delete(grant.Ticket)
+		log.Printf("session=%s request=%d limit=%d", grant.Session, grant.Number, grant.Limit)
+		headers := map[string]string{"X-Bf-Direct-Key": "true", "Accept": "text/event-stream"}
+		if p.route == "messages" {
+			headers["Anthropic-Version"] = "2023-06-01"
+		}
+		response, err := post(r.Context(), g.local, bifrost+"/"+p.provider+"/v1/"+p.route, data, grant.Ticket, headers)
+		stream(w, response, err, p, call.completed.Load)
+	}
+}
+
+func (g *gateway) egress(p protocol) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ticket := bearer(r)
+		if p.route == "messages" {
+			ticket = r.Header.Get("X-Api-Key")
+		}
+		if !secret.MatchString(ticket) {
+			refuse(w, 403)
+			return
+		}
+		entry, ok := g.calls.Load(ticket)
+		if !ok {
+			refuse(w, 403)
+			return
+		}
+		call := entry.(*inferenceCall)
+		request, model, ok := readRequest(w, r)
+		if !ok {
+			return
+		}
+		if call.protocol != p || call.wireModel != model || !call.forwarded.CompareAndSwap(false, true) {
+			refuse(w, 403)
+			return
+		}
+		data, ok := encodeRequest(w, request, call.model)
+		if !ok {
+			return
+		}
+		response, err := post(r.Context(), g.upstream, broker+p.route, data, g.token, map[string]string{"X-Agent-Plane-Ticket": ticket})
+		stream(w, response, err, p, func() bool {
+			call.completed.Store(true)
+			return true
+		})
+	}
+}
+
+func serve(listener net.Listener, mux *http.ServeMux) error {
+	server := http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 250 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16384}
+	return server.Serve(listener)
+}
+
+func run() error {
+	token, err := os.ReadFile("/config/gateway.token")
+	if err != nil {
+		return err
+	}
+	g := gateway{token: strings.TrimSuffix(string(token), "\n"), upstream: client(true), local: client(false), permits: make(chan struct{}, 16)}
+	if !secret.MatchString(g.token) {
+		return errors.New("invalid gateway token")
+	}
+	ingress, egress := http.NewServeMux(), http.NewServeMux()
+	for _, p := range []protocol{{"chat/completions", "openai"}, {"messages", "anthropic"}} {
+		ingress.HandleFunc("POST /v1/harnesses/{id}/"+p.route, g.ingress(p))
+		egress.HandleFunc("POST /v1/"+p.route, g.egress(p))
+	}
+	ingress.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(g.token), []byte(bearer(r))) != 1 {
+			refuse(w, 401)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "GET", bifrost+"/health", nil)
+		if err != nil {
+			refuse(w, 500)
+			return
+		}
+		res, err := g.local.Do(req)
+		if err != nil {
+			refuse(w, 503)
+			return
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 {
+			refuse(w, 503)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	back, err := net.Listen("tcp4", "127.0.0.1:18081")
+	if err != nil {
+		return err
+	}
+	defer back.Close()
+	front, err := net.Listen("unix", "/tmp/gateway.sock")
+	if err != nil {
+		return err
+	}
+	defer front.Close()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/app/main", "-app-dir", "/app/ap", "-host", "127.0.0.1", "-port", "18080", "-log-level", "error")
+	cmd.Env = []string{"HOME=/tmp", "GOMAXPROCS=1", "GOMEMLIMIT=256MiB"}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 3)
+	go func() { done <- cmd.Wait() }()
+	go func() { done <- serve(back, egress) }()
+	go func() { done <- serve(front, ingress) }()
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-done:
+		return fmt.Errorf("gateway component exited: %v", err)
+	}
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}

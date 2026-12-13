@@ -17,7 +17,7 @@ use std::{
     process::{Command, ExitCode, Output},
 };
 
-const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON] [--provider-keys-stdin]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n       ap [--home ABSOLUTE_PATH] workspace list|recover|abandon\n       ap [--home ABSOLUTE_PATH] workspace start --github owner/repo\n       ap [--home ABSOLUTE_PATH] workspace wake|suspend|archive SESSION_ID SANDBOX_ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nFor brokered inference, add inference.json and model.tar; its routes must match the harnesses in hosted.json.\nWith --provider-keys-stdin, pipe a JSON array of {url,model,api_key} records for the exact upstreams. No subscription tokens.\nInference with a remote worker requires sshd to allow both directions of Unix socket forwarding.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nClient commands use client.json and operator.token. Changes require operator-private.pem.\nWorkspace list shows recorded placements; sandbox checks live status. Archive deletes the suspended disk.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
+const USAGE: &str = "Usage: ap [--home ABSOLUTE_PATH] install [--port HTTP_PORT]\n       ap [--home ABSOLUTE_PATH] deploy --bundle DIRECTORY --github owner/repo [--worker SSH_CONFIG_JSON] [--provider-keys-stdin]\n       ap [--home ABSOLUTE_PATH] upgrade SERVICE --bundle DIRECTORY\n       ap [--home ABSOLUTE_PATH] start|status|stop\n       ap [--home ABSOLUTE_PATH] run --github owner/repo -- 'shell command'\n       ap [--home ABSOLUTE_PATH] sandbox ID\n       ap [--home ABSOLUTE_PATH] workspace list|recover|abandon\n       ap [--home ABSOLUTE_PATH] workspace start --github owner/repo\n       ap [--home ABSOLUTE_PATH] workspace wake|suspend|archive SESSION_ID SANDBOX_ID\n\nHome defaults to $HOME/.agent-plane-appliance and must be private to the current user.\n--worker selects a dedicated ap installation over SSH with pinned host keys.\nWorker JSON fields: host, port, user, identity, known_hosts, ap, home, bundle.\nThe identity and known_hosts paths are local. The ap, home and bundle paths are remote.\nDeploy executes a trusted local bundle containing ap-runtime, dispatcher.tar, broker.tar and provisioner.tar.\nFor brokered inference, add inference.json and model.tar; its routes must match the harnesses in hosted.json.\nWith --provider-keys-stdin, pipe a JSON array of {url,model,api_key} records for the exact upstreams. No subscription tokens.\nInference with a remote worker requires an updated worker ap and sshd with AllowStreamLocalForwarding yes and StreamLocalBindUnlink yes.\nSome OpenSSH versions also apply AllowTcpForwarding and PermitOpen to Unix socket forwarding.\nInstall uses three consecutive loopback ports (default: 14646-14648).\nInstall requires curl, unzip, tar, and shasum (Mac) or sha256sum (Linux).\nNomad runs in the background; use ap start after reboot.\nThe local Nomad token can submit host commands. Do not share it with workloads.\nClient commands use client.json and operator.token. Changes require operator-private.pem.\nWorkspace list shows recorded placements; sandbox checks live status. Archive deletes the suspended disk.\nDispatcher URLs may use HTTPS, literal loopback HTTP, or unix:///absolute/socket/path.\nRun waits for command output. Sandbox checks status once and returns any completed output.";
 
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -51,6 +51,7 @@ fn main() -> Result<ExitCode> {
         [verb, opt, bundle] if verb == "worker" && opt == "--bundle" => {
             Action::Worker(Path::new(bundle))
         }
+        [verb] if verb == worker::STREAMLOCAL_PROBE => Action::WorkerStreamlocalProbe,
         [verb, role, opt, bundle] if verb == "upgrade" && opt == "--bundle" => {
             Action::Upgrade(role, Path::new(bundle))
         }
@@ -81,6 +82,10 @@ fn main() -> Result<ExitCode> {
         Action::Run(repository, command) => return client::run(&home, uid, repository, command),
         Action::Sandbox(id) => return client::sandbox(&home, uid, id),
         Action::Workspace(operation) => return client::workspace(&home, uid, operation),
+        Action::WorkerStreamlocalProbe => {
+            worker::serve_streamlocal_probe(&private_home(&home, uid, false)?)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         _ => (),
     }
 
@@ -113,7 +118,10 @@ fn main() -> Result<ExitCode> {
         Action::Start => nomad::Appliance::open(root)?.start(),
         Action::Status => nomad::Appliance::open(root)?.status(),
         Action::Stop => nomad::Appliance::open(root)?.stop(),
-        Action::Run(..) | Action::Sandbox(_) | Action::Workspace(_) => unreachable!(),
+        Action::Run(..)
+        | Action::Sandbox(_)
+        | Action::Workspace(_)
+        | Action::WorkerStreamlocalProbe => unreachable!(),
     }?;
     Ok(ExitCode::SUCCESS)
 }
@@ -122,6 +130,7 @@ enum Action<'a> {
     Install(nomad::Ports),
     Deploy(&'a Path, &'a str, Option<&'a Path>, bool),
     Worker(&'a Path),
+    WorkerStreamlocalProbe,
     Upgrade(&'a str, &'a Path),
     Start,
     Status,
@@ -131,7 +140,7 @@ enum Action<'a> {
     Workspace(client::Workspace<'a>),
 }
 
-fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {
+fn private_home(home: &Path, uid: u32, install: bool) -> Result<PathBuf> {
     ensure!(
         home.is_absolute(),
         "appliance home must be an absolute path"
@@ -161,6 +170,11 @@ fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {
         meta.is_dir() && meta.mode() & 0o777 == 0o700 && meta.uid() == uid,
         "appliance home must be a directory owned by the current user with mode 0700"
     );
+    Ok(home)
+}
+
+fn lock_home(home: &Path, uid: u32, install: bool) -> Result<(PathBuf, File)> {
+    let home = private_home(home, uid, install)?;
     let lock = File::open(&home)?;
     match lock.try_lock() {
         Ok(()) => Ok((home, lock)),

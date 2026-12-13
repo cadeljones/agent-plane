@@ -512,6 +512,9 @@ impl Services {
             }
         }
         if let Placement::Remote(worker) = &self.placement {
+            if self.inference.is_some() {
+                worker.check_streamlocal_unlink(&self.dir)?;
+            }
             worker.enroll(&self.dir)?;
         }
         for &role in self.roles() {
