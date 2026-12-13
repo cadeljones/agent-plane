@@ -29,7 +29,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path as FsPath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -45,6 +45,41 @@ struct Config {
     smolvm: PathBuf,
     max_cpus: Option<u32>,
     max_memory_mib: Option<u32>,
+    sandbox_sha256: Option<String>,
+}
+
+impl Config {
+    fn sandbox_identity(&self) -> &str {
+        self.sandbox_sha256.as_deref().unwrap_or(machine::IMAGE)
+    }
+
+    fn sandbox_image(&self) -> Result<String> {
+        let path = env::current_dir()?.join("sandbox.tar");
+        let Some(expected) = &self.sandbox_sha256 else {
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(machine::IMAGE.into()),
+                Err(e) => return Err(e).context("checking sandbox.tar"),
+                Ok(_) => anyhow::bail!("sandbox.tar has no configured digest"),
+            }
+        };
+        let mut archive = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .context("opening sandbox.tar")?;
+        let meta = archive.metadata()?;
+        ensure!(meta.is_file() && meta.len() > 0, "invalid sandbox.tar");
+        let mut hash = Sha256::new();
+        io::copy(&mut archive, &mut hash)?;
+        ensure!(
+            &format!("{:x}", hash.finalize()) == expected,
+            "sandbox.tar digest mismatch"
+        );
+        Ok(path
+            .to_str()
+            .context("invalid sandbox image path")?
+            .to_owned())
+    }
 }
 
 struct Runtime {
@@ -157,7 +192,8 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
     let lease = Lease::verify(&body.lease, &runtime.key, &runtime.config.host_id)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
-    let scope = snapshot::scope(&lease, &runtime.key).map_err(internal)?;
+    let scope = snapshot::scope(&lease, &runtime.key, runtime.config.sandbox_identity())
+        .map_err(internal)?;
     let allocation = Allocation {
         sub: &lease.sub,
         jti: &lease.jti,
@@ -231,20 +267,20 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
         }
         let lease = Lease::verify(&signed, &key, &config.host_id).await?;
         ensure!(lease.sub == id, "lease does not match job");
-        if let Some(scope) = snapshot::scope(&lease, &key)? {
+        if let Some(scope) = snapshot::scope(&lease, &key, config.sandbox_identity())? {
             if let Some(space) = &lease.workspace {
-                workspace::run(&job, &config.smolvm, &lease, space, &scope).await?;
+                workspace::run(&job, &config, &lease, space, &scope).await?;
                 return Ok(Completion::suspended());
             }
             let base = snapshot::pin(&job, &engine::State::path(&job), &scope, &lease)?;
             if lease.command.is_none() || base.is_some() {
                 return Ok(Completion::exited(
-                    workspace::standalone(&job, &config.smolvm, &lease, &scope, base).await?,
+                    workspace::standalone(&job, &config, &lease, &scope, base).await?,
                 ));
             }
         }
         Ok(Completion::exited(
-            machine::run(&job, &config.smolvm, lease).await?,
+            machine::run(&job, &config, lease).await?,
         ))
     };
     let result = match start.await {
@@ -323,6 +359,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             "unexpected runtime directory at {dir}"
         );
     }
+    config.sandbox_image()?;
     engine::check_version(&config.smolvm)?;
     let boot = engine::boot_id()?;
     let executable = env::current_exe()?;

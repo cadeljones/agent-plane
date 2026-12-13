@@ -39,6 +39,46 @@ fn settings(dir: &Path, role: &str) -> Value {
 }
 
 #[test]
+fn compute_installs_and_pins_only_its_own_sandbox_archive() {
+    use sha2::Digest;
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    let local = lab.path().join("local/cluster");
+    let control = lab.path().join("control/cluster");
+    let remote = lab.path().join("worker");
+    for dir in [&local, &control, &remote] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    controls(&bundle);
+    runtime(&bundle);
+    let input = bundle.join("sandbox.tar");
+    symlink("ap-runtime", &input).unwrap();
+    assert!(Services::install(&local, &bundle, REPO, None, &[]).is_err());
+    assert!(!local.join("services").exists());
+    fs::remove_file(&input).unwrap();
+    put(&bundle, "sandbox.tar", "local");
+    let installed = Services::install(&local, &bundle, REPO, None, &[]).unwrap();
+    let controller =
+        Services::install(&control, &bundle, REPO, Some(worker_target()), &[]).unwrap();
+    assert!(!controller.dir.join("runtime/sandbox.tar").exists());
+    let enrollment = Enrollment::load(&controller.dir, BROKER_HOST_KEY).unwrap();
+    put(&bundle, "sandbox.tar", "worker");
+    let worker = Services::worker(&remote, &bundle, enrollment).unwrap();
+    for (services, expected) in [(&installed, "local"), (&worker, "worker")] {
+        let runtime = services.dir.join("runtime");
+        let archive = runtime.join("sandbox.tar");
+        assert_eq!(mode(&archive), 0o400);
+        assert_eq!(fs::read_to_string(archive).unwrap(), expected);
+        let config: Value =
+            serde_json::from_slice(&fs::read(runtime.join("runtime.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["sandbox_sha256"],
+            format!("{:x}", sha2::Sha256::digest(expected))
+        );
+    }
+}
+
+#[test]
 fn install_rejects_invalid_hosted_model_manifests() {
     let lab = lab();
     let bundle = lab.path().join("bundle");

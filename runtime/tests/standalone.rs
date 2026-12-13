@@ -212,6 +212,42 @@ fn claims() -> Value {
 }
 
 #[test]
+fn bundled_sandbox_uses_the_local_archive_and_rejects_substitution() {
+    use sha2::{Digest, Sha256};
+    let (_dir, vm) = engine(
+        r#"
+if test "$1:$2" = machine:run; then
+    printf '%s' "$4" >"$events/image"
+    cat >/dev/null
+    printf 'ap:guest-ready\n' >&2
+    exit 0
+fi
+exit 1
+"#,
+    );
+    let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let archive = base.path().canonicalize().unwrap().join("sandbox.tar");
+    fs::write(&archive, b"base").unwrap();
+    let config = json!({"host_id":"lab","smolvm":vm,"sandbox_sha256":format!("{:x}",Sha256::digest(b"base"))});
+    let server = Server::with_dir(config, base);
+    server.request(TOKEN, Some(&server.sign(&claims())), 200);
+    assert_eq!(server.wait()["exit_code"], 0);
+    assert_eq!(
+        fs::read_to_string(server.events.join("image")).unwrap(),
+        archive.to_str().unwrap()
+    );
+    fs::remove_file(server.events.join("image")).unwrap();
+    fs::write(&archive, b"fake").unwrap();
+    server.request(TOKEN, Some(&server.sign(&workload(2, 1, 512))), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+    assert!(!server.events.join("image").exists());
+    fs::remove_file(&archive).unwrap();
+    server.request(TOKEN, Some(&server.sign(&workload(3, 1, 512))), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 3))["exit_code"], 125);
+    assert!(!server.events.join("image").exists());
+}
+
+#[test]
 fn only_authenticated_broker_authorizations_for_this_host_can_start_work() {
     let (_dir, vm) = engine("exit 1");
     let server = Server::new(vm);

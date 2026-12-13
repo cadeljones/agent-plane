@@ -108,6 +108,7 @@ impl Placement {
 
 struct Guest {
     smolvm: PathBuf,
+    image: String,
     state: PathBuf,
     job: PathBuf,
     token: Option<String>,
@@ -306,7 +307,7 @@ impl Guest {
             "create",
             &[
                 "--image",
-                machine::IMAGE,
+                &self.image,
                 "--block-private",
                 "--allow-host",
                 "github.com",
@@ -740,14 +741,15 @@ fn checked_commit(output: Output) -> Result<String> {
 
 pub async fn standalone(
     job: &Path,
-    smolvm: &Path,
+    config: &crate::Config,
     lease: &Lease,
     scope: &str,
     base: Option<String>,
 ) -> Result<Output> {
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let guest = Guest {
-        smolvm: smolvm.to_owned(),
+        smolvm: config.smolvm.clone(),
+        image: config.sandbox_image()?,
         state: engine::State::path(job),
         job: job.to_owned(),
         token: None,
@@ -822,7 +824,7 @@ pub async fn standalone(
 
 pub async fn run(
     job: &Path,
-    smolvm: &Path,
+    config: &crate::Config,
     lease: &Lease,
     space: &Workspace,
     scope: &str,
@@ -830,7 +832,8 @@ pub async fn run(
     let state = acquire(job, lease, space)?;
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let guest = Arc::new(Guest {
-        smolvm: smolvm.to_owned(),
+        smolvm: config.smolvm.clone(),
+        image: config.sandbox_image()?,
         state,
         job: job.to_owned(),
         token: Some(space.token_sha256.clone()),

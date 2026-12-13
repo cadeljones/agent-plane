@@ -1,7 +1,7 @@
 use crate::{
     engine::{self, State},
     lease::{Lease, valid_id},
-    machine::{IMAGE, Output},
+    machine::Output,
     reservations::{durable, ending},
 };
 use anyhow::{Context, Result, ensure};
@@ -29,7 +29,7 @@ struct Image {
     directory: State,
 }
 
-pub fn scope(lease: &Lease, key: &VerifyingKey) -> Result<Option<String>> {
+pub fn scope(lease: &Lease, key: &VerifyingKey, image: &str) -> Result<Option<String>> {
     let (project, compartment) = if let Some(s) = &lease.snapshot {
         (&s.project, &s.compartment)
     } else if let Some(w) = &lease.workspace {
@@ -44,7 +44,7 @@ pub fn scope(lease: &Lease, key: &VerifyingKey) -> Result<Option<String>> {
         project,
         compartment,
         &lease.repository,
-        IMAGE,
+        image,
         std::env::consts::ARCH,
         std::env::consts::OS,
     ))?;
