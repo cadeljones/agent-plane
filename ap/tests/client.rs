@@ -522,6 +522,8 @@ fn preview_login_is_local_and_bound_to_the_exact_preview_origin_and_challenge() 
     for site in [
         "http://example.com",
         "http://localhost:8000/path",
+        "http://localhost:0",
+        "https://preview.example.com:0",
         "https://user@example.com",
         "https://example.com#other",
         "http://127.0.0.1:80",
@@ -587,6 +589,28 @@ fn preview_never_prints_an_unconfirmed_link_or_submits_again() {
                 .unwrap()
                 .contains(&format!("ap preview revoke {SESSION} {id}"))
         );
+    }
+}
+
+#[test]
+fn preview_revoke_requires_a_final_object_receipt() {
+    let lab = Lab::new();
+    lab.signing_key();
+    for (status, body) in [
+        ("202 Accepted", json!({"preview_id":ID,"status":"revoked"})),
+        ("200 OK", json!([ID, "revoked"])),
+    ] {
+        let child = lab
+            .ap(&["preview", "revoke", SESSION, ID])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (request, _) = lab.request(&format!("POST /v1/previews/{ID}/revoke"));
+        respond(request, status, "", body);
+        let output = lab.finish_without_another_request(child);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
     }
 }
 

@@ -1,11 +1,11 @@
-use super::{ClientConfig, ClientHome, Dispatcher, LEASE_SECONDS, read_response, valid_id};
+use super::{ClientConfig, ClientHome, Dispatcher, DispatcherError, LEASE_SECONDS, valid_id};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signer;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
@@ -66,6 +66,27 @@ struct Revoked {
     status: String,
 }
 
+fn read_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Result<reqwest::blocking::Response>,
+) -> std::result::Result<T, DispatcherError> {
+    let response = response.map_err(DispatcherError::Request)?;
+    if response.status() != http::StatusCode::OK {
+        return Err(DispatcherError::Status(response.status()));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| DispatcherError::Body)?;
+    if bytes.len() > 4096 {
+        return Err(DispatcherError::OversizedBody);
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(DispatcherError::InvalidJson);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| DispatcherError::InvalidJson)
+}
+
 fn origin(config: &ClientConfig, id: &str) -> Result<String> {
     let raw = config
         .preview_origin
@@ -77,6 +98,7 @@ fn origin(config: &ClientConfig, id: &str) -> Result<String> {
     let remote = url.scheme() == "https" && domain.contains('.') && !domain.ends_with(".localhost");
     ensure!(
         (local || remote)
+            && url.port() != Some(0)
             && raw == url.origin().ascii_serialization()
             && domain.len() <= 220
             && domain.split('.').all(|label| !label.is_empty()
