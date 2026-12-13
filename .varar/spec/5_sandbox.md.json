@@ -1,0 +1,45 @@
+{
+  "version": 3,
+  "oathPath": "spec/5_sandbox.md",
+  "sourceHash": "fnv1a:13a4a509",
+  "examples": [
+    {
+      "name": "Sandbox",
+      "status": "passed",
+      "lines": [
+        5,
+        7,
+        9,
+        11,
+        13
+      ]
+    },
+    {
+      "name": "Sandbox endpoint",
+      "status": "passed",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "name": "Sandbox identity",
+      "status": "passed",
+      "lines": [
+        21,
+        23,
+        24,
+        25,
+        27,
+        29
+      ]
+    },
+    {
+      "name": "Preview tunnels",
+      "status": "passed",
+      "lines": [
+        33,
+        35
+      ]
+    }
+  ]
+}

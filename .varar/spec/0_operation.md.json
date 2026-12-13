@@ -1,0 +1,46 @@
+{
+  "version": 3,
+  "oathPath": "spec/0_operation.md",
+  "sourceHash": "fnv1a:aee96305",
+  "examples": [
+    {
+      "name": "Single-machine installation",
+      "status": "passed",
+      "lines": [
+        7,
+        9,
+        11
+      ]
+    },
+    {
+      "name": "Adding routes and credentials",
+      "status": "passed",
+      "lines": [
+        15,
+        17,
+        19
+      ]
+    },
+    {
+      "name": "Existing Nomad cluster installation",
+      "status": "passed",
+      "lines": [
+        23,
+        25,
+        27,
+        29,
+        31
+      ]
+    },
+    {
+      "name": "Zero-downtime upgrades",
+      "status": "passed",
+      "lines": [
+        35,
+        37,
+        39,
+        41
+      ]
+    }
+  ]
+}

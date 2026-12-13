@@ -1,0 +1,598 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for spec/6_capabilities.md.
+# spec/6_capabilities.md itself stays untouched; status lives here.
+module CapabilitiesSteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "CAP-BROKER-MEDIATED-PROVIDERS",
+      spec: "spec/6_capabilities.md#capability-providers",
+      sentences: [
+        "The dispatcher requests operations through the broker, not a privileged provider API.",
+        "The broker checks the caller, action and scope, reserves capacity where required and forwards only the authorized operation to the provider.",
+        "Results and resource handles return to the dispatcher.",
+        "A handle identifies a resource; it is not authority to operate on it."
+      ],
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/sandbox_launch.rb",
+        "apps/broker/app/services/harness_launch.rb",
+        "apps/broker/app/services/compute_capacity.rb"
+      ],
+      note: "Dispatcher submits launch/placement operations to Broker, which reserves capacity and forwards signed leases to Provisioner."
+    ),
+    Rule.new(
+      id: "CAP-HOSTED-HARNESS-SERVICE-GRANT",
+      spec: "spec/6_capabilities.md#capability-providers",
+      sentences: [
+        "Starting or recovering a hosted harness uses the dispatcher's service grant bound to a verified hosted session, not a grant available to the agent.",
+        "It permits one current harness for that session, not arbitrary code execution."
+      ],
+      status: :implemented,
+      files: ["apps/dispatcher/app/services/hosted_launch.rb", "apps/broker/app/services/harness_launch.rb"],
+      note: "Hosted harness placement is authorized through Broker's HarnessLaunch service bound to the verified session."
+    ),
+    Rule.new(
+      id: "CAP-SANDBOX-COMPUTE-GRANT",
+      spec: "spec/6_capabilities.md#capability-providers",
+      sentences: [
+        "Starting or waking a session sandbox draws on the session's compute grant, even when the dispatcher arranges the initial allocation before the harness starts.",
+        "Standalone work uses its own verified launch."
+      ],
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/sandbox_launch.rb",
+        "apps/broker/app/services/workspace_demand.rb",
+        "apps/broker/app/services/compute_capacity.rb"
+      ],
+      note: "Session workspaces draw from session compute capacity; standalone ap run uses its own verified launch."
+    ),
+    Rule.new(
+      id: "CAP-CLEANUP-SERVICE-GRANTS",
+      spec: "spec/6_capabilities.md#capability-providers",
+      sentences: [
+        "Service grants for suspension, cancellation and cleanup are confined to the recorded resources.",
+        "They survive session closure for cleanup but cannot start work.",
+        "Retries cannot duplicate resources."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/sandbox_cancellation.rb", "apps/broker/app/services/compute_capacity.rb"],
+      note: "Cancellation operates on recorded operation IDs with idempotent capacity release."
+    ),
+    Rule.new(
+      id: "CAP-MCP-SANDBOX-COMPUTE-TOOL",
+      spec: "spec/6_capabilities.md#capability-providers",
+      sentences: [
+        "A session can also invoke the sandbox compute tool through the MCP gateway.",
+        "The broker reserves capacity and authorizes the allocation under the calling session, not the gateway.",
+        "It reports the operation and its outcome to the dispatcher for tracking."
+      ],
+      status: :someday,
+      note: "Deferred (Someday/Maybe): requesting additional sandboxes via MCP compute tool."
+    ),
+    Rule.new(
+      id: "CAP-PROVIDER-OWNERSHIP-AND-DIRECT-ENDPOINT",
+      spec: "spec/6_capabilities.md#capability-providers",
+      sentences: [
+        "The provider owns placement and reports resource state.",
+        "The broker owns authorization, not scheduling.",
+        "Tool calls to a running sandbox still go directly to its endpoint."
+      ],
+      status: :implemented,
+      files: ["apps/provisioner/app/services/signed_lease.rb", "runtime/src/workspace.rs"],
+      note: "Provisioner handles placement with Broker-signed leases; harnesses call sandbox endpoints directly."
+    ),
+    Rule.new(
+      id: "CAP-SESSION-IDENTITY",
+      spec: "spec/6_capabilities.md#identities",
+      sentences: [
+        "Each session has its own identity, and each sandbox has its own identity, which the access broker issues when the dispatcher opens them:",
+        "The session's identity, held by its harness.",
+        "It reaches only the gateways, endpoints and tools allowed by its grants and configuration."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/models/harness_lease.rb", "apps/broker/app/services/harness_launch.rb"],
+      note: "Broker issues per-session harness leases and per-sandbox tokens."
+    ),
+    Rule.new(
+      id: "CAP-SANDBOX-IDENTITY-GRANTS",
+      spec: "spec/6_capabilities.md#identities",
+      sentences: [
+        "A sandbox's identity, held by that sandbox (whether attached to a session or standalone).",
+        "It holds only the template's sandbox grants (or a narrower subset): the git remote, upstream APIs that tools in the sandbox call themselves, and dynamic secrets that tools in the sandbox use directly."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Per-sandbox identity exists; template sandbox grants, stand-ins, and dynamic secrets are todo."
+    ),
+    Rule.new(
+      id: "CAP-IDENTITY-SHORT-LIVED-TOKENS",
+      spec: "spec/6_capabilities.md#identities",
+      sentences: [
+        "An identity proves who is asking and permits nothing by itself; its grants do.",
+        "It is still a secret: whoever holds it can do whatever its grants allow until it is closed.",
+        "An identity lasts as long as its holder; the tokens it presents are short-lived and renewed."
+      ],
+      status: :todo,
+      note: "Needs short-lived renewable identity tokens across harnesses and sandboxes."
+    ),
+    Rule.new(
+      id: "CAP-NO-DEFAULT-CREDENTIALS",
+      spec: "spec/6_capabilities.md#identities",
+      sentences: [
+        "Neither the harness nor the sandbox holds a credential unless a grant discloses one.",
+        "A sandbox has the network access its template allows, unrestricted by default."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/inference_route.rb", "runtime/src/workspace.rs"],
+      note: "Upstream API credentials stay in apps/broker; sandboxes run with standard network access and no raw keys."
+    ),
+    Rule.new(
+      id: "CAP-GATEWAY-TOKEN-EXCHANGE",
+      spec: "spec/6_capabilities.md#identities",
+      sentences: [
+        "Services, such as the gateways, have identities too.",
+        "A token for an identity is valid only at the service it was issued for.",
+        "When a gateway acts for a session, it exchanges the session's token for a broker token naming both the session and the gateway, and the broker requires both to be allowed.",
+        "A gateway can act only for sessions currently calling it, and only until their tokens expire."
+      ],
+      status: :todo,
+      note: "Needs audience-bound service tokens and gateway-to-broker dual-principal token exchange."
+    ),
+    Rule.new(
+      id: "CAP-BROKER-HOLDS-CREDENTIALS",
+      spec: "spec/6_capabilities.md#access-broker",
+      sentences: [
+        "The access broker holds every credential, issues and closes identities, and keeps grants and access requests.",
+        "No credential is stored in a template, a catalog, or a repository."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/inference_route.rb", "apps/broker/app/models/harness_lease.rb"],
+      note: "Credentials live only in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-BROKER-CREDENTIAL-INJECTION",
+      spec: "spec/6_capabilities.md#access-broker",
+      sentences: [
+        "It uses credentials on an identity's behalf, within that identity's grants, by injecting them into upstream requests.",
+        "Traffic that does not go through the broker still reaches the network, without credentials."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/inference_route.rb", "apps/broker/app/services/inference_stream.rb"],
+      note: "InferenceRoute injects upstream API keys on egress and streams responses back without exposing secrets."
+    ),
+    Rule.new(
+      id: "CAP-IDENTITY-CLOSE-ONE-MINUTE",
+      spec: "spec/6_capabilities.md#access-broker",
+      sentences: [
+        "Closing an identity ends its access within one minute."
+      ],
+      status: :todo,
+      note: "Needs unified 1-minute identity revocation guarantee across all services."
+    ),
+    Rule.new(
+      id: "CAP-IMMUTABLE-AUDIT-LOG",
+      spec: "spec/6_capabilities.md#access-broker",
+      sentences: [
+        "The broker records every brokered request, refusal, access request, and decision in an append-only, hash-chained audit log attributed to the session that made it, which no compromised gateway or dispatcher can update or delete, and which never records raw credentials."
+      ],
+      status: :todo,
+      note: "Needs append-only, hash-chained AuditEntry table in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-HARDWARE-AUTH-AND-REVOCATION",
+      spec: "spec/6_capabilities.md#access-broker",
+      sentences: [
+        "Enrolling or revoking a hardware authenticator in the access broker requires a fresh hardware authenticator assertion directly in the broker.",
+        "Revoking an operator or device causes the dispatcher to end all running sessions started by that key and causes the broker to reject new launches and close all of its session and sandbox identities within one minute."
+      ],
+      status: :todo,
+      note: "Needs WebAuthn/FIDO2 authenticator enrollment and operator/device revocation teardown."
+    ),
+    Rule.new(
+      id: "CAP-SCOPED-GRANTS-AND-LIFETIME",
+      spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
+      sentences: [
+        "A grant names one capability and its scope as narrowly as the service allows, such as one repository, one MCP toolkit tool set, a read-only database role, or one inference provider.",
+        "It may expire.",
+        "A sandbox's grants end within one minute of that sandbox ending (or its session ending), and a session's grants end within one minute of the session ending.",
+        "When a harness or sandbox is replaced, its grants move to its new identity, including grants from approved access requests."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs granular per-capability grants, 1-minute revocation, and grant transfer across identity replacement."
+    ),
+    Rule.new(
+      id: "CAP-SANDBOX-STAND-INS",
+      spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
+      sentences: [
+        "For credentialed access a grant is normally brokered: the credential stays with the access broker.",
+        "A brokered sandbox grant may name an environment variable; the sandbox then gets a stand-in there, such as `GH_TOKEN`, so tools such as `git` and `gh` work unchanged.",
+        "The sandbox's upstream traffic for that capability passes through the broker, which verifies the active sandbox identity, swaps the stand-in for the real credential on egress, and records the request.",
+        "A stand-in grant does not invent a custom HTTP action vocabulary or path parser in the broker: the upstream credential's own scope is its limit."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs brokered sandbox stand-in proxy for git/gh and upstream APIs."
+    ),
+    Rule.new(
+      id: "CAP-MINTED-DOWNSCOPED-CREDENTIALS",
+      spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
+      sentences: [
+        "**Minted downscoped credentials:** For providers that support ephemeral downscoped minting (such as a GitHub App or AWS STS role), a template may declare the provider's own native permission block (for example, GitHub `repositories` and `permissions: { contents: write, pull_requests: write }`).",
+        "At sandbox launch, the broker mints a short-lived token scoped strictly to that native block and the project's compartment, hides it behind a stand-in, and revokes it within one minute of sandbox termination."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs ephemeral GitHub App / AWS STS downscoped minting and revocation in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-SCOPED-STATIC-CREDENTIALS-INTROSPECTION",
+      spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
+      sentences: [
+        "**Scoped static credentials with introspection:** For providers offering scoped static tokens (such as fine-grained GitHub PATs, JMAP tokens, Sentry, or Datadog), the operator registers a narrowly scoped credential in the broker.",
+        "`ap doctor` calls optional provider introspection endpoints to flag expired, missing, or over-privileged scopes, and `ap credential plan <template>` outputs the minimal provider-native permission block required by a template."
+      ],
+      status: :todo,
+      note: "Needs broker static credential registration, ap doctor scope introspection, and ap credential plan."
+    ),
+    Rule.new(
+      id: "CAP-UNSCOPED-TOKENS-MCP-ONLY",
+      spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
+      sentences: [
+        "**Unscoped personal tokens (MCP-only):** Capabilities whose upstream service offers only all-or-nothing personal tokens with no upstream scoping are refused as sandbox stand-ins and must be exposed only through the MCP gateway, where native MCP tool names bound every call."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs broker refusal of unscoped personal tokens as sandbox stand-ins."
+    ),
+    Rule.new(
+      id: "CAP-DYNAMIC-AND-STATIC-SECRETS",
+      spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
+      sentences: [
+        "A grant may instead disclose a dynamic secret, such as a database login the broker creates for the session and deletes when the grant ends.",
+        "Only an operator, working directly in the broker, discloses a static credential."
+      ],
+      status: :todo,
+      note: "Needs dynamic secret lifecycle and operator-only static credential disclosure."
+    ),
+    Rule.new(
+      id: "CAP-GRANT-POLICY-EVALUATION",
+      spec: "spec/6_capabilities.md#grant-policies",
+      sentences: [
+        "A template declares a grant policy classifying each tool or capability as `granted`, `requestable`, or `forbidden` (omitted).",
+        "The policy is not a grant: it describes what the broker may issue.",
+        "`grants.<capability>.granted` is the scope granted at launch.",
+        "`requestable` describes the scope of an exception, not extra authority at launch.",
+        "Anything omitted is `forbidden`.",
+        "Entries marked `sandbox: true` give access to the sandbox identity, which cannot file access requests; the broker rejects `requestable` on those entries.",
+        "**Granted:** an active grant covers the whole use, including outstanding reservations.",
+        "Allow it.",
+        "**Requestable:** the proposed use fits `requestable`.",
+        "Refuse the use and offer an access request.",
+        "**Forbidden:** refuse both the use and any access request for it.",
+        "A direct filing gets the same check; no operator prompt is sent."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs template grant policy parser and granted/requestable/forbidden evaluator in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-NATIVE-SCOPE-DIMENSIONS",
+      spec: "spec/6_capabilities.md#grant-policies",
+      sentences: [
+        "Each capability defines its scope dimensions using the upstream's native names (such as native MCP tool names or compute dimensions).",
+        "The broker rejects unsupported constraints rather than ignoring them.",
+        "It never combines a tool or action from one scope with a resource from another.",
+        "A stand-in or disclosed secret cannot promise finer control than the underlying credential allows."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs strict native scope dimension validation in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-INDEPENDENT-CATALOG-REVISION",
+      spec: "spec/6_capabilities.md#who-grants",
+      sentences: [
+        "The broker obtains the current reviewed catalog revision independently of the dispatcher.",
+        "It refuses unknown or superseded revisions for new launches.",
+        "The dispatcher supplies a reference, never a list of grants."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs independent Git template catalog fetch and revision enforcement in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-ED25519-LAUNCH-VERIFICATION",
+      spec: "spec/6_capabilities.md#who-grants",
+      sentences: [
+        "Before opening identities the broker verifies the initiating authority and its allowed project, compartment and template against broker-held launch permissions.",
+        "It requires evidence independent of the dispatcher: a single-use Ed25519-signed launch from a client or a broker-authorized follow-up bound to those choices.",
+        "The broker consumes the launch authorization once; missing or mismatched bindings fail closed."
+      ],
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/launch_authorization.rb",
+        "apps/broker/app/services/compact_jws.rb",
+        "apps/dispatcher/app/services/operator_jws.rb"
+      ],
+      note: "Broker independently verifies single-use Ed25519 JWS operator launch tokens with jti replay fencing."
+    ),
+    Rule.new(
+      id: "CAP-FOLLOWUP-AND-REPO-ONLY-LAUNCH-BINDING",
+      spec: "spec/6_capabilities.md#who-grants",
+      sentences: [
+        "A follow-up stays in the caller's compartment.",
+        "For repository-only launches the broker checks the declared project or first matching project rule and default template in that revision."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs compartment-bound follow-up authorization and project-rule resolution for repo-only launches."
+    ),
+    Rule.new(
+      id: "CAP-INFERENCE-POLICY-RESOLUTION",
+      spec: "spec/6_capabilities.md#who-grants",
+      sentences: [
+        "The broker resolves reusable policies against the verified project and repositories and derives the effective inference policy from the verified project and template.",
+        "It grants inference only for models in the template's model set on routes that accept that policy and permit the selected harness via `allowed_harnesses`."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs effective inference policy derivation and allowed_harnesses enforcement in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-PINNED-POLICY-REVISION",
+      spec: "spec/6_capabilities.md#who-grants",
+      sentences: [
+        "The broker pins the resolved policy revision to the session, issues its `granted` scope and assigns only the template's sandbox grants or a narrower subset to each sandbox.",
+        "Waking or replacing an identity does not refresh the policy, restore spent approvals or reset reservations.",
+        "A catalog edit affects new launches only."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs immutable per-session policy revision pinning across wake and identity replacement."
+    ),
+    Rule.new(
+      id: "CAP-SIGNED-COMPUTE-LEASES",
+      spec: "spec/6_capabilities.md#leases",
+      sentences: [
+        "For reusable capacity the broker checks and reserves all dimensions atomically before authorizing work.",
+        "The broker persists the reservation before returning authorization.",
+        "A lease binds one operation to its session, grant, exact scope and expiry, signed by the broker's Ed25519 key and independently verified by both the provisioner and compute host runtime.",
+        "Retries with the same operation ID and arguments return the existing lease or its terminal status.",
+        "Reusing that ID with different arguments is refused.",
+        "Queued and starting operations count too.",
+        "Identity rotation does not create a second pool."
+      ],
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/compute_capacity.rb",
+        "apps/broker/app/services/compact_jws.rb",
+        "apps/provisioner/app/services/signed_lease.rb",
+        "runtime/src/lease.rs"
+      ],
+      note: "Atomic capacity reservation and Ed25519-signed leases verified by Provisioner and runtime."
+    ),
+    Rule.new(
+      id: "CAP-LEASE-CONCURRENT-LIMITS-AND-EXCEPTIONS",
+      spec: "spec/6_capabilities.md#leases",
+      sentences: [
+        "Quantities in `requestable` are maximum concurrent totals, not increments.",
+        "An approval for 8 vCPU raises the total to 8, not 10.",
+        "The broker counts all outstanding leases against the proposed total, never adds overlapping limits, and checks each new allocation against one covering scope.",
+        "If committed capacity already exceeds the granted limits, new reservations must fit an active exception.",
+        "An exception cannot extend the lifetime of existing work.",
+        "A lease cannot outlive its grant; renewal requires a fresh check."
+      ],
+      status: :todo,
+      note: "Needs requestable compute exception accounting and lease renewal checks."
+    ),
+    Rule.new(
+      id: "CAP-LEASE-RELEASE-AND-REVOCATION",
+      spec: "spec/6_capabilities.md#leases",
+      sentences: [
+        "The broker releases capacity on confirmed failure, suspension or termination, or at expiry.",
+        "A response timeout alone is not proof of termination.",
+        "Without independent confirmation the reservation counts until expiry.",
+        "Revocation or session end invalidates authorization immediately; the provisioner must stop the work.",
+        "Waking requires a new reservation.",
+        "The broker records reservations and releases alongside grant decisions."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/compute_capacity.rb", "apps/broker/app/services/sandbox_cancellation.rb"],
+      note: "Capacity is held until confirmed terminal status or lease expiry."
+    ),
+    Rule.new(
+      id: "CAP-PROVIDER-LEASE-ENFORCEMENT",
+      spec: "spec/6_capabilities.md#leases",
+      sentences: [
+        "A hard physical limit requires the resource provider to enforce one allocation per valid lease and stop it at expiry."
+      ],
+      status: :implemented,
+      files: ["apps/provisioner/app/services/signed_lease.rb", "runtime/src/lease.rs"],
+      note: "Provisioner and compute host runtime verify Ed25519 lease signatures and enforce expiry."
+    ),
+    Rule.new(
+      id: "CAP-ACCESS-REQUEST-FILING",
+      spec: "spec/6_capabilities.md#access-requests",
+      sentences: [
+        "Every approval is an access request.",
+        "A session's identity files one directly with the access broker when it needs a grant it does not hold, including a single use of one tool.",
+        "Only `requestable` uses qualify.",
+        "Neither the gateways nor the dispatcher decide approvals."
+      ],
+      status: :todo,
+      note: "Needs access request filing API in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-ACCESS-REQUEST-OPERATOR-UI",
+      spec: "spec/6_capabilities.md#access-requests",
+      sentences: [
+        "A person decides each request in the access broker's own operator interface, never in a client.",
+        "It displays the session, project, compartment, capability, and exact tool name and arguments as the broker holds them, and never displays the agent's explanation as fact.",
+        "Approving takes their hardware authenticator's assertion, bound to that one request.",
+        "An approved grant goes to the session's identity, never the sandbox's."
+      ],
+      status: :todo,
+      note: "Needs Broker operator approval UI with hardware authenticator assertion."
+    ),
+    Rule.new(
+      id: "CAP-ACCESS-REQUEST-ISSUANCE",
+      spec: "spec/6_capabilities.md#access-requests",
+      sentences: [
+        "At approval the broker rechecks the pinned `requestable` scope.",
+        "It issues only the exact approved tool call (consumed atomically on execution) or a short-lived grant within that scope and project.",
+        "Every approved grant expires, unless it is for a single use."
+      ],
+      status: :todo,
+      note: "Needs atomic single-use and short-lived approved grant issuance in apps/broker."
+    ),
+    Rule.new(
+      id: "CAP-ACCESS-REQUEST-GUARDRAILS",
+      spec: "spec/6_capabilities.md#access-requests",
+      sentences: [
+        "The broker rate-limits each session's requests, across all its identities over the session's life, so a session cannot wear an approver down.",
+        "A request left undecided expires and counts as refused.",
+        "It can no longer be approved.",
+        "Approving never changes the template.",
+        "If a compromised gateway forwards an unapproved call anyway, the access broker refuses it."
+      ],
+      status: :todo,
+      note: "Needs per-session request rate limiting, expiry-as-refusal, and broker-side refusal of unapproved calls."
+    ),
+    Rule.new(
+      id: "CAP-MCP-CONFIG-DRIVEN-TOOLKITS",
+      spec: "spec/6_capabilities.md#mcp-gateway",
+      sentences: [
+        "Toolkits decide which tools a session sees, and grants decide which native MCP tool names are `granted`, `requestable`, or `forbidden`.",
+        "Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and credential binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs config-driven Streamable HTTP MCP gateway and catalog toolkit definitions."
+    ),
+    Rule.new(
+      id: "CAP-MCP-GATEWAY-ENFORCEMENT",
+      spec: "spec/6_capabilities.md#mcp-gateway",
+      sentences: [
+        "The gateway holds no credentials and decides no approvals.",
+        "Its upstream requests go through the access broker on the calling session's behalf, so a tool call beyond the session's grants is refused by the broker.",
+        "Instead of returning the refusal, the gateway may hold the call while the session's access request is decided, then retry it.",
+        "A session's token reaches only its template's toolkits and cannot manage the gateway."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs MCP gateway broker proxy, hold-and-retry on access requests, and toolkit-scoped tokens."
+    ),
+    Rule.new(
+      id: "CAP-MCP-SCHEMA-VALIDATION",
+      spec: "spec/6_capabilities.md#mcp-gateway",
+      sentences: [
+        "`ap doctor` and template catalog validation check every tool name in a template's `granted` and `requestable` lists against the MCP server's live `tools/list` schema, flagging unknown or drifted tool names before a session launches.",
+        "`ap credential plan <template>` can scaffold a starter read-only tool allowlist from `tools/list`."
+      ],
+      status: :todo,
+      note: "Needs live tools/list validation in ap doctor and allowlist scaffolding in ap credential plan."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-GATEWAY-BUDGETS",
+      spec: "spec/6_capabilities.md#model-gateway-and-model-routes",
+      sentences: [
+        "Inference routes through the model gateway, which tracks usage and enforces per-session token and dollar spend budgets (in addition to request limits) and reports cumulative session usage and cost to the dispatcher."
+      ],
+      status: :todo,
+      note: "Request-count limits exist in apps/broker; per-session token/dollar spend budgets and dispatcher reporting are todo."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-GATEWAY-BROKERED-EGRESS",
+      spec: "spec/6_capabilities.md#model-gateway-and-model-routes",
+      sentences: [
+        "The model gateway holds no provider credential or subscription login.",
+        "It reaches inference providers through the access broker on the calling session's behalf, injecting credentials on egress and redacting accidental key disclosure."
+      ],
+      status: :implemented,
+      files: [
+        "gateways/model/main.go",
+        "apps/broker/app/controllers/inference_controller.rb",
+        "apps/broker/app/services/inference_route.rb",
+        "apps/broker/app/services/inference_stream.rb"
+      ],
+      note: "Model gateway forwards to apps/broker, which injects API keys on egress and redacts accidental disclosure."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-ROUTE-API-AND-MULTI-HARNESS",
+      spec: "spec/6_capabilities.md#model-route-types-and-allowed_harnesses",
+      sentences: [
+        "Each model route declares its `inference_provider`, `billing` (`api_key` or `subscription`), `inference_policies`, `allowed_harnesses`, and priority:",
+        "**API-key routes:** open to any harness through the model gateway with protocol translation and live model discovery.",
+        "**Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs catalog-driven model routes with protocol translation and OAuth egress injection."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-ROUTE-FIRST-PARTY-PASSTHROUGH",
+      spec: "spec/6_capabilities.md#model-route-types-and-allowed_harnesses",
+      sentences: [
+        "**First-party pass-through subscription routes (such as Claude):** pinned to `allowed_harnesses: [claude]`.",
+        "The official harness presents only its session identity and sends its native protocol through the model gateway in pass-through mode (without protocol rewriting), while the access broker injects the OAuth credential on egress and enforces budgets, revocation, and usage logging.",
+        "Any other harness attempting to use the route is rejected."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs pass-through subscription route mode and allowed_harnesses enforcement for Claude."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-ROUTE-HOST-AUTH",
+      spec: "spec/6_capabilities.md#model-route-types-and-allowed_harnesses",
+      sentences: [
+        "**First-party host-authenticated subscription routes (such as agy):** pinned to `allowed_harnesses: [agy]`.",
+        "The official harness runs on its harness host with its subscription auth isolated from the sandbox and from other compartments' credentials (an explicit accepted risk), reporting usage and events through the harness adapter, while any other harness attempting to use the route is rejected."
+      ],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs host-authenticated subscription route support and allowed_harnesses enforcement for agy."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-ROUTE-PRIORITY-AND-POLICY",
+      spec: "spec/6_capabilities.md#route-priority-and-dynamic-model-discovery",
+      sentences: [
+        "When multiple model routes serve the same model, the plane selects by explicit route priority (for example, preferring a flat-rate subscription route on `unrestricted` projects, falling back to an API-key route only when exhausted and fallback is enabled, and automatically filtering out subscription routes on `usa-no-train` projects)."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs priority-ordered route selection, exhaustion fallback, and inference-policy filtering."
+    ),
+    Rule.new(
+      id: "CAP-DYNAMIC-MODEL-DISCOVERY",
+      spec: "spec/6_capabilities.md#route-priority-and-dynamic-model-discovery",
+      sentences: [
+        "Neither harnesses nor GUI clients ship a hardcoded model list.",
+        "The dispatcher discovers available models dynamically from the model gateway (for API-key and ChatGPT routes) combined with configured first-party route metadata (for `claude` and `agy`) and catalog metadata (thinking levels, tags).",
+        "When a GUI client opens a thread for a project and harness, the dispatcher returns the intersection of available models satisfying the project's inference policy, the template's model set, and `allowed_harnesses`."
+      ],
+      status: :todo,
+      tags: [:t3_blocker, :every_harness],
+      note: "Needs dynamic model discovery in Dispatcher filtered by inference policy, model set, and allowed_harnesses."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+CapabilitiesSteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

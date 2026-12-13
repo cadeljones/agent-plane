@@ -1,6 +1,6 @@
 # Security
 
-The threat model for agent-plane as the [spec](spec/README.md) describes it. It says what agent-plane protects, from whom, which components are trusted, and what it promises. An implementation records separately which promises it keeps and the risks it accepts on the way.
+The threat model for agent-plane as the [spec](spec/) describes it. It says what agent-plane protects, from whom, which components are trusted, and what it promises. An implementation records separately which promises it keeps and the risks it accepts on the way.
 
 ## Assumptions
 

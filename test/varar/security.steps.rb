@@ -1,0 +1,311 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for every promise (P1–P29) in
+# SECURITY.md. SECURITY.md itself stays untouched; status lives here.
+module SecuritySteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "SEC-P01-CREDENTIALS-IN-BROKER",
+      spec: "SECURITY.md#credentials",
+      sentences: [
+        "Credentials live only in the access broker, apart from the dynamic secrets in promise 3.",
+        "None is stored in a template, the template catalog, a repository, a sandbox, a harness host, a harness's context, a gateway, the dispatcher or the provisioner."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/inference_route.rb#L1-L40", "apps/broker/app/services/broker_settings.rb#L1-L40"],
+      note: "Inference API keys live only in apps/broker (BROKER_*_UPSTREAM_API_KEY_FILE)."
+    ),
+    Rule.new(
+      id: "SEC-P02-IDENTITY-ONLY-SECRET",
+      spec: "SECURITY.md#credentials",
+      sentences: [
+        "A harness's only secret is its session's identity.",
+        "A sandbox's only secrets are its own identity and any dynamic secrets its sandbox grants disclose."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/models/harness_lease.rb", "runtime/src/workspace.rs"],
+      note: "Sealed per-harness tokens in apps/broker; workspace_token in runtime."
+    ),
+    Rule.new(
+      id: "SEC-P03-BROKERED-INJECTION",
+      spec: "SECURITY.md#credentials",
+      sentences: [
+        "A brokered credential is injected into the upstream request and never returned to the caller."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/inference_route.rb", "apps/broker/app/services/inference_stream.rb"],
+      note: "InferenceRoute injects API keys on egress and redacts accidental disclosure."
+    ),
+    Rule.new(
+      id: "SEC-P04-IDENTITY-LIFECYCLE",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "A closed identity is refused within one minute."
+      ],
+      status: :todo,
+      note: "Lease expiry and manual suspend exist; needs unified 1-minute identity revocation sweep."
+    ),
+    Rule.new(
+      id: "SEC-P05-SCOPED-GRANTS",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Currently single static repo/model; needs template catalog, stand-ins, and MCP tool-name gating."
+    ),
+    Rule.new(
+      id: "SEC-P06-INDEPENDENT-LAUNCH-VERIFICATION",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "The broker binds each launch to an independently authorized project, compartment and policy revision.",
+        "A compromised dispatcher cannot substitute a policy, mint grants or replay a launch."
+      ],
+      status: :implemented,
+      files: ["apps/broker/app/services/launch_authorization.rb#L1-L45", "apps/broker/app/services/compact_jws.rb#L1-L30", "apps/dispatcher/app/services/operator_jws.rb#L1-L35"],
+      note: "Ed25519 JWS operator launch tokens verified independently in apps/broker with jti replay fencing."
+    ),
+    Rule.new(
+      id: "SEC-P07-COMPARTMENT-ISOLATION",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "A session's grants, and each sandbox's grants, reach only their own compartment."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs multi-compartment template catalog and broker enforcement."
+    ),
+    Rule.new(
+      id: "SEC-P08-SANDBOX-ISOLATED-IDENTITY",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "A sandbox never holds a session's identity.",
+        "A sandbox's identity reaches neither gateway, cannot call the dispatcher, and cannot file an access request, so code in a sandbox reaches upstream only through its sandbox grants."
+      ],
+      status: :implemented,
+      files: ["runtime/src/workspace.rs", "runtime/src/tool.py"],
+      note: "Sandboxes receive no harness/session tokens and cannot call Dispatcher or gateways."
+    ),
+    Rule.new(
+      id: "SEC-P09-NO-GRANT-INHERITANCE",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "A session that schedules a follow-up session, or asks another session for something over the intercom, passes no useful privileges or credentials: the other session acts only with its own grants, never ones inherited from the caller."
+      ],
+      status: :todo,
+      note: "Intercom and follow-up session scheduling not yet built."
+    ),
+    Rule.new(
+      id: "SEC-P10-DESTRUCTIVE-ACTION-APPROVAL",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "The ceiling does not reach a stand-in's traffic, which the access broker does not check: the operator's choice of credential is its only limit."
+      ],
+      status: :todo,
+      note: "Needs access request workflow for requestable MCP tools and stand-in issuance."
+    ),
+    Rule.new(
+      id: "SEC-P11-HARDWARE-AUTHENTICATOR",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request."
+      ],
+      status: :todo,
+      note: "Needs WebAuthn/FIDO2 enrollment and approval flow in apps/broker."
+    ),
+    Rule.new(
+      id: "SEC-P12-APPROVAL-EXACT-ARGS",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "The approval shows what the action does: the session, the project, the compartment, the capability and the exact action with its arguments.",
+        "It never shows the agent's explanation as fact."
+      ],
+      status: :todo,
+      note: "Needs broker operator approval UI."
+    ),
+    Rule.new(
+      id: "SEC-P13-SINGLE-USE-APPROVAL",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "An approval grants that one action, or a short-lived grant within the session's compartment, and nothing else.",
+        "It cannot be replayed for another request."
+      ],
+      status: :todo,
+      note: "Needs atomic single-use grant consumption in apps/broker."
+    ),
+    Rule.new(
+      id: "SEC-P14-BROKER-ADMIN-AUTH",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "No session, gateway, dispatcher or catalog edit can widen a live grant or decide an access request."
+      ],
+      status: :todo,
+      note: "Needs hardware-authenticated broker administration and pinned policy enforcement."
+    ),
+    Rule.new(
+      id: "SEC-P15-COMPROMISED-GATEWAY-REFUSAL",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "If a compromised gateway forwards the call anyway, the access broker refuses it, because no grant covers it."
+      ],
+      status: :todo,
+      note: "Needs MCP gateway authorization enforcement in apps/broker."
+    ),
+    Rule.new(
+      id: "SEC-P16-RATE-LIMIT-AND-EXPIRY",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "Repeated requests are rate-limited per session, so a session cannot wear an operator down.",
+        "An unanswered request expires and counts as refused."
+      ],
+      status: :todo,
+      note: "Needs per-session access request rate limiter and expiry job."
+    ),
+    Rule.new(
+      id: "SEC-P17-MODEL-GATEWAY-PATH",
+      spec: "SECURITY.md#confidential-information",
+      sentences: [
+        "A session's inference grants reach a model only through the model gateway, under a grant that names the inference provider."
+      ],
+      status: :implemented,
+      files: ["gateways/model/main.go", "harnesses/guest/src/main.rs", "apps/broker/app/controllers/inference_controller.rb"],
+      note: "Hosted harnesses reach inference only via loopback -> model.sock -> gateways/model -> apps/broker."
+    ),
+    Rule.new(
+      id: "SEC-P18-INFERENCE-POLICY",
+      spec: "SECURITY.md#confidential-information",
+      sentences: [
+        "A session's inference grants permit only models in its template's model set on routes that accept its effective inference policy."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs multi-route model catalog, inference_policy enforcement, and allowed_harnesses."
+    ),
+    Rule.new(
+      id: "SEC-P19-ENCRYPTED-TRANSCRIPTS",
+      spec: "SECURITY.md#confidential-information",
+      sentences: [
+        "Storage that holds confidential information is encrypted at rest, and transcripts are copied only to such storage."
+      ],
+      status: :todo,
+      note: "Transcripts currently live on local harness host disk; needs durable encrypted off-host storage."
+    ),
+    Rule.new(
+      id: "SEC-P20-INTERCOM-COMPARTMENT",
+      spec: "SECURITY.md#confidential-information",
+      sentences: [
+        "agent-plane's own channels between sessions, the intercom and follow-up sessions, stay within one compartment."
+      ],
+      status: :todo,
+      note: "Intercom and follow-up sessions not yet implemented."
+    ),
+    Rule.new(
+      id: "SEC-P21-SANDBOX-ISOLATION",
+      spec: "SECURITY.md#isolation",
+      sentences: [
+        "A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials."
+      ],
+      status: :implemented,
+      files: ["runtime/src/machine.rs", "runtime/src/harness/docker.rs", "harnesses/guest/src/container.rs"],
+      note: "Every sandbox runs in its own smolvm microVM; hosted harnesses run in separate microVMs or loopback-only Docker containers."
+    ),
+    Rule.new(
+      id: "SEC-P22-UNTRUSTED-CODE-ONLY-IN-SANDBOX",
+      spec: "SECURITY.md#isolation",
+      sentences: [
+        "Untrusted code runs only in sandboxes."
+      ],
+      status: :implemented,
+      files: ["harnesses/claude/restrictions.py", "harnesses/pi/launch.mjs", "harnesses/guest/src/main.rs"],
+      note: "Harnesses disable local execution tools and confine /data with noexec + Landlock / Node --permission."
+    ),
+    Rule.new(
+      id: "SEC-P23-AUTHENTICATED-CONTROL-PLANE",
+      spec: "SECURITY.md#network",
+      sentences: [
+        "Every service that controls agent-plane, including the dispatcher, the gateways, the access broker and the provisioner, is reachable only from clients, through their sign-in, and the components that need it, and each requires authentication."
+      ],
+      status: :implemented,
+      files: ["apps/dispatcher/app/controllers/operator_controller.rb", "apps/broker/app/services/launch_authorization.rb", "apps/provisioner/app/services/signed_lease.rb"],
+      note: "All inter-service HTTP/Unix endpoints require distinct bearer tokens, Ed25519 JWS, or mTLS."
+    ),
+    Rule.new(
+      id: "SEC-P24-NETWORK-BOUNDARIES",
+      spec: "SECURITY.md#network",
+      sentences: [
+        "A harness host the plane runs reaches only the dispatcher, the gateways, the access broker and its sandbox endpoints.",
+        "A client reaches a hosted harness only through the dispatcher's tunnel, and only the pane of a session its operator may attach to."
+      ],
+      status: :implemented,
+      files: ["harnesses/guest/src/container.rs", "apps/dispatcher/app/services/pane_exchange.rb", "runtime/src/harness/pane.rs"],
+      note: "Harnesses run in loopback-only netns with Unix-socket relays; pane access requires Broker-signed pane_token."
+    ),
+    Rule.new(
+      id: "SEC-P25-IMMUTABLE-AUDIT-LOG",
+      spec: "SECURITY.md#audit-and-recovery",
+      sentences: [
+        "Every brokered request, refusal, access request and approval is logged with the session that made it.",
+        "No session, gateway or dispatcher can change or delete that log."
+      ],
+      status: :todo,
+      note: "Currently logs to Rails.logger; needs trigger-enforced hash-chained AuditEntry table."
+    ),
+    Rule.new(
+      id: "SEC-P26-DURABLE-BACKUPS",
+      spec: "SECURITY.md#audit-and-recovery",
+      sentences: [
+        "Transcripts and the state of the access broker and the dispatcher are backed up to storage that no session or untrusted component can delete or overwrite, and restores are tested."
+      ],
+      status: :todo,
+      note: "Backup and restore automation not yet wired."
+    ),
+    Rule.new(
+      id: "SEC-P27-REBUILDABLE-HOSTS",
+      spec: "SECURITY.md#audit-and-recovery",
+      sentences: [
+        "Every machine agent-plane runs on, including each harness host and compute surface, can be rebuilt from a blank disk."
+      ],
+      status: :implemented,
+      files: ["ap/src/install.rs", "ap/src/existing.rs", "ap/src/worker.rs"],
+      note: "ap install / ap install --runtime-only / ap deploy reproduce hosts from scratch."
+    ),
+    Rule.new(
+      id: "SEC-P28-OPERATOR-SIGN-IN",
+      spec: "SECURITY.md#clients",
+      sentences: [
+        "Each client signs in as one operator."
+      ],
+      status: :implemented,
+      files: ["ap/src/client.rs", "apps/dispatcher/app/services/operator_jws.rb"],
+      note: "Single operator Ed25519 keypair + bearer token implemented; multi-operator enrollment is todo."
+    ),
+    Rule.new(
+      id: "SEC-P29-OPERATOR-REVOCATION",
+      spec: "SECURITY.md#clients",
+      sentences: [
+        "Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute."
+      ],
+      status: :todo,
+      note: "Needs multi-operator/device revocation endpoint and active-session teardown."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+SecuritySteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

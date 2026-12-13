@@ -1,0 +1,47 @@
+{
+  "version": 3,
+  "oathPath": "spec/4_harness.md",
+  "sourceHash": "fnv1a:076bc168",
+  "examples": [
+    {
+      "name": "Harness",
+      "status": "passed",
+      "lines": [
+        3
+      ]
+    },
+    {
+      "name": "Where it runs",
+      "status": "passed",
+      "lines": [
+        7,
+        8,
+        10
+      ]
+    },
+    {
+      "name": "Tools",
+      "status": "passed",
+      "lines": [
+        14,
+        16,
+        17,
+        18,
+        20
+      ]
+    },
+    {
+      "name": "Contract and harness adapter protocol",
+      "status": "passed",
+      "lines": [
+        24,
+        26,
+        28,
+        30,
+        32,
+        33,
+        34
+      ]
+    }
+  ]
+}

@@ -7,7 +7,7 @@ The provisioner supplies two [capabilities](6_capabilities.md#capability-provide
 
 For leased work the provisioner checks the lease before starting or waking, places only within its constraints and stops work at expiry unless renewed. It reports failure, suspension and termination for release.
 
-It stops, suspends, wakes, and deletes sandboxes and hosted harnesses independently and releases their resources. Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface (without stopping an attached hosted harness); waking starts the sandbox from its saved disk, runs the project's resume script, and reopens the sandbox endpoint. A hosted harness stops on its own idle threshold once no client is attached, keeping its conversation state until woken or archived. When a suspended sandbox is archived—because it passed its configured archive threshold, because a compute surface crossed its configured disk-usage threshold (evicting least-recently-used suspended sandboxes first), or on explicit request—the provisioner deletes its disk and any saved harness state. Before cleanup it preserves the transcript of a hosted harness in durable storage. For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host.
+It stops, suspends, wakes, and deletes sandboxes and hosted harnesses independently and releases their resources. Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface with no live identity on disk (without stopping an attached hosted harness); waking opens a fresh sandbox identity, starts the sandbox from its saved disk, runs the project's resume script, and reopens the sandbox endpoint. A hosted harness stops on its own idle threshold once no client is attached, closing its session identity and keeping its conversation state until woken or archived. When a suspended sandbox is archived—because it passed its configured archive threshold, because a compute surface crossed its configured disk-usage threshold (evicting least-recently-used suspended sandboxes first without touching running sandboxes), or on explicit request—the provisioner deletes its disk and any saved harness state. Before cleanup it preserves the transcript of a hosted harness in durable storage. For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host.
 
 ## Snapshots
 
@@ -16,54 +16,28 @@ A snapshot is the saved disk of a sandbox after a project's setup script ran on 
 - **Setup** does finite, repeatable work for a fresh workspace: installing dependencies, building, migrating, seeding. It must be safe to run again on a workspace it already prepared.
 - **Resume** does what a disk cannot keep, every time a sandbox starts from a snapshot or wakes: starting databases and dev servers, and anything that needs the sandbox's own identity.
 
-The provisioner builds a snapshot as a standalone sandbox in the project, launched with the template the project names for snapshot builds. The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity. Only then does the provisioner save its disk. A build that fails leaves the newest snapshot in place. Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule.
+The provisioner builds a snapshot as a standalone sandbox in the project, launched with the template the project names for snapshot builds. The sandbox starts from the project's newest snapshot for that runtime, or from the runtime's base when there is none, checks out the default branches, runs setup, and closes its identity. Only then does the provisioner save its disk, ensuring nothing left on the snapshot disk grants access to any capability. A build that fails leaves the newest snapshot in place. Clients ask the dispatcher for a build, for example after a push to a default branch or on a schedule.
 
-A snapshot belongs to one project and starts sandboxes only in that project. A sandbox keeps the snapshot it started from until it is archived or ends; a newer snapshot never changes a running or suspended sandbox. The provisioner deletes a snapshot only when it is not the newest for its project and runtime and no running or suspended sandbox started from it remains.
+A snapshot belongs to one project and starts sandboxes only in that project. A sandbox keeps the snapshot it started from until it is archived or ends; a newer snapshot never changes a running or suspended sandbox. The provisioner garbage-collects a superseded snapshot only when it is not the newest for its project and runtime and no running or suspended sandbox started from it remains.
 
 ## Compute surfaces and placement
 
-The provisioner manages several compute surfaces at once and implements the lifecycle operations for each supported sandbox runtime. A compute surface may be a single host, an external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider (such as Modal or Fly). A compute surface can run both sandboxes and hosted harnesses. A hosted harness never shares a VM with a sandbox: on a compute surface that runs both, every sandbox runs in its own VM or microVM, and the harness runs outside all of them.
+The provisioner manages one or more compute surfaces and implements the lifecycle operations for each supported sandbox runtime. A compute surface may be a local single-machine host (such as an Apple Silicon MacBook running `smolvm` with zero cluster, namespace, or node-pool configuration), an existing external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider. A compute surface can run both sandboxes and hosted harnesses. A hosted harness never shares a VM with a sandbox: on a compute surface that runs both, every sandbox runs in its own VM or microVM, and the harness runs outside all of them.
+
+### Nomad compute surface
+
+On an existing Nomad cluster:
+
+- Continuing control-plane services run in the `services` namespace; ephemeral sandboxes and hosted harnesses are dispatched into the `sandboxes` namespace on their configured node pool, with the placement ACL token restricted solely to `sandboxes` and denied on `services` and `system`.
+- Per-template CPU and memory requests are honored across enrolled cluster hosts rather than pinned to a single fixed profile, and the access broker reserves and releases the exact requested resources.
+- Running sandboxes and hosted harnesses live in independent Nomad allocations, so control-plane restarts and rolling upgrades (`max_parallel = 1`, health checks, `auto_revert`) never interrupt live workloads.
+
+### Per-request placement and overflow
 
 Each compute surface declares its static capabilities—supported sandbox runtimes, OS and architecture, features (such as GPUs or browsers), and tier (`owned` or `elastic`). The provisioner does not reimplement cluster scheduling or track global capacity across heterogeneous surfaces. Instead, placement is a per-request check:
 
 1. Filter compute surfaces by the request's hard requirements (sandbox runtime, resources, features, and the compute surfaces the template requires, if it names any) and order them by the template's preference.
 2. Ask each candidate surface in order to place that specific request.
-3. If a surface has no capacity for that specific request, follow the template's overflow policy: try the next candidate surface (for example, spilling from an `owned` homelab cluster to an `elastic` cloud surface) or queue the request by priority until a qualifying surface can take it.
+3. If a surface has no capacity for that specific request, follow the template's overflow policy: try the next candidate surface (for example, spilling from an `owned` cluster to an `elastic` cloud surface) or queue the request by priority until a qualifying surface can take it (releasing the reservation cleanly if cancelled while queued).
 
 A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them. To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows.
-
-<!-- diagram: provisioner -->
-```mermaid
-erDiagram
-    direction LR
-    CAPABILITIES_LAYER["Capabilities layer"]
-    DISPATCHER_LAYER["Dispatcher layer"]
-    SANDBOX_LAYER["Sandbox layer"]
-    HARNESS_LAYER["Harness layer"]
-    PROVISIONER |o--|{ CAPABILITIES_LAYER : "provides compute and hosting capability"
-    DISPATCHER_LAYER }o--o{ COMPUTE_SURFACE : "template may require"
-    PROVISIONER ||--o{ DISPATCHER_LAYER : "preserves transcript"
-    PROVISIONER ||--o{ SANDBOX_LAYER : "places sandbox"
-    PROVISIONER ||--o{ HARNESS_LAYER : "places hosted harnesses on harness host"
-    PROVISIONER ||--|{ COMPUTE_SURFACE : "manages"
-    PROVISIONER ||--o{ SNAPSHOT : "builds"
-    SNAPSHOT }o--|| DISPATCHER_LAYER : "built for project"
-    SNAPSHOT }o--|| SANDBOX_LAYER : "built on sandbox runtime"
-    HARNESS_LAYER }o--o| COMPUTE_SURFACE : "harness host runs on if hosted"
-    SANDBOX_LAYER }o--o| COMPUTE_SURFACE : "sandbox placed on"
-    SANDBOX_LAYER }o--o| SNAPSHOT : "sandbox starts from"
-    SANDBOX_LAYER }o--|{ COMPUTE_SURFACE : "sandbox runtime supported by"
-    COMPUTE_SURFACE { string tier "owned or elastic" }
-    SNAPSHOT { string built_from "default-branch commits, setup script, base" }
-    classDef own fill:#ffedd5
-    class PROVISIONER,COMPUTE_SURFACE,SNAPSHOT own
-    classDef capabilitiesLayer fill:#fef3c7,stroke:#333,stroke-width:3px
-    class CAPABILITIES_LAYER capabilitiesLayer
-    classDef dispatcherLayer fill:#dbeafe,stroke:#333,stroke-width:3px
-    class DISPATCHER_LAYER dispatcherLayer
-    classDef sandboxLayer fill:#dcfce7,stroke:#333,stroke-width:3px
-    class SANDBOX_LAYER sandboxLayer
-    classDef harnessLayer fill:#ede9fe,stroke:#333,stroke-width:3px
-    class HARNESS_LAYER harnessLayer
-```
-<!-- /diagram -->

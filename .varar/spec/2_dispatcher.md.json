@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "oathPath": "spec/2_dispatcher.md",
+  "sourceHash": "fnv1a:069bf311",
+  "examples": [
+    {
+      "name": "Dispatcher",
+      "status": "passed",
+      "lines": [
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        18
+      ]
+    },
+    {
+      "name": "Launching by repository › A client starts a session with as little as a repository and a prompt",
+      "status": "passed",
+      "lines": [
+        22,
+        24,
+        25,
+        26
+      ]
+    },
+    {
+      "name": "Launching by repository › With the corresponding toolkit and grant, a session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), to schedule a follow-up session",
+      "status": "passed",
+      "lines": [
+        30,
+        32
+      ]
+    }
+  ]
+}

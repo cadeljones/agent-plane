@@ -1,0 +1,158 @@
+# frozen_string_literal: true
+
+require_relative "spec_rules"
+
+# Traceability and implementation status for spec/0_operation.md.
+# spec/0_operation.md itself stays untouched; status lives here.
+module OperationSteps
+  Rule = SpecRules::Rule
+
+  RULES = SpecRules.register([
+    Rule.new(
+      id: "OP-SINGLE-MACHINE-INIT",
+      spec: "spec/0_operation.md#single-machine-installation",
+      sentences: [
+        "An operator on an Apple Silicon Mac (or Linux workstation) downloads the `ap` release archive from GitHub Releases, places `ap` on `PATH`, and runs `ap init`.",
+        "`ap init` downloads and verifies the pinned sandbox runtime and agent-plane release bundle, generates the operator's Ed25519 keypair in `$HOME/.agent-plane-appliance`, initializes a starter template catalog with a default project rule for public GitHub repositories, and starts the local dispatcher, access broker, provisioner, model gateway, MCP gateway, and local compute surface."
+      ],
+      status: :todo,
+      note: "`ap install` exists for Ubuntu/Nomad hosts; zero-config single-machine `ap init` for macOS/Linux is todo."
+    ),
+    Rule.new(
+      id: "OP-STATUS-REPORTING",
+      spec: "spec/0_operation.md#single-machine-installation",
+      sentences: [
+        "`ap status` reports the health and version of every control-plane service and enrolled compute surface."
+      ],
+      status: :implemented,
+      files: ["ap/src/main.rs", "ap/src/services.rs"],
+      note: "`ap status` inspects control-plane services and enrolled compute hosts."
+    ),
+    Rule.new(
+      id: "OP-ROUTE-ADD-API-KEY",
+      spec: "spec/0_operation.md#adding-routes-and-credentials",
+      sentences: [
+        "An operator adds an API-key model route by piping the secret on stdin (for example, `ap route add anthropic --api-key --stdin`), so the raw key never appears in shell history or process arguments.",
+        "The access broker stores the credential in its private store and activates the route in the template catalog and model gateway with its inference policies, without ever writing the secret to the template catalog, model gateway, harness host, or sandbox."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Currently static BROKER_*_UPSTREAM_API_KEY_FILE; needs `ap route add --api-key --stdin` and dynamic route activation."
+    ),
+    Rule.new(
+      id: "OP-ROUTE-ADD-SUBSCRIPTION",
+      spec: "spec/0_operation.md#adding-routes-and-credentials",
+      sentences: [
+        "An operator adds a first-party subscription model route (for example, `ap route add claude --subscription`) by completing the sign-in flow in the access broker's operator interface.",
+        "`ap routes` lists active model routes, their priority order, and their inference policies without printing secret values."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs broker subscription sign-in flow and `ap routes` listing."
+    ),
+    Rule.new(
+      id: "OP-CREDENTIAL-ADD-SCOPED",
+      spec: "spec/0_operation.md#adding-routes-and-credentials",
+      sentences: [
+        "An operator adds a scoped capability credential by piping it on stdin with its capability and scope (for example, `ap credential add github-acme-pr --capability github --repo acme/web-app --stdin`).",
+        "`ap credentials` lists registered credentials and their scopes without printing secret values, and the access broker refuses to inject a repo-scoped credential for any other repository."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs `ap credential add`/`ap credentials` and broker-enforced scoped credential store."
+    ),
+    Rule.new(
+      id: "OP-NOMAD-INSTALL",
+      spec: "spec/0_operation.md#existing-nomad-cluster-installation",
+      sentences: [
+        "An operator with an existing Nomad cluster runs `ap install --nomad <nomad-config.json>` using a temporary operator ACL token."
+      ],
+      status: :implemented,
+      files: ["ap/src/existing.rs", "ap/src/nomad.rs"],
+      note: "`ap install --nomad` installs control-plane jobs onto an existing Nomad cluster."
+    ),
+    Rule.new(
+      id: "OP-NOMAD-SERVICES-DEPLOY",
+      spec: "spec/0_operation.md#existing-nomad-cluster-installation",
+      sentences: [
+        "`ap` deploys the dispatcher, access broker, provisioner, model gateway, and MCP gateway into the `services` namespace with rolling-upgrade checks (`max_parallel = 1`, health checks, `auto_revert`)."
+      ],
+      status: :todo,
+      note: "Control-plane services deploy into Nomad, but MCP gateway and rolling-upgrade `auto_revert` stanzas are not yet complete."
+    ),
+    Rule.new(
+      id: "OP-NOMAD-SANDBOXES-ACL",
+      spec: "spec/0_operation.md#existing-nomad-cluster-installation",
+      sentences: [
+        "`ap` configures the access broker with a separate least-privilege Nomad ACL token restricted solely to dispatching and managing allocations in the `sandboxes` namespace, and never stores the operator's Nomad management credentials inside any workload."
+      ],
+      status: :implemented,
+      files: ["ap/src/existing.rs", "apps/broker/app/services/nomad_dispatch.rb"],
+      note: "Broker receives a dedicated Nomad ACL token scoped solely to the `sandboxes` namespace."
+    ),
+    Rule.new(
+      id: "OP-NOMAD-COMPUTE-HOST-ENROLL",
+      spec: "spec/0_operation.md#existing-nomad-cluster-installation",
+      sentences: [
+        "Dedicated compute hosts run `ap install --runtime-only` under an unprivileged account with KVM access and no Nomad management credentials.",
+        "Enrolling a compute host via `ap deploy` with pinned SSH host keys registers its public key with the access broker (so leases and harness secrets seal specifically to that host) and configures parameterized Nomad batch jobs in the `sandboxes` namespace pinned to that host's node pool."
+      ],
+      status: :implemented,
+      files: ["ap/src/install.rs", "ap/src/worker.rs", "ap/src/existing.rs"],
+      note: "`ap install --runtime-only` and `ap deploy --worker` enroll compute hosts with pinned SSH host keys and sealed leases."
+    ),
+    Rule.new(
+      id: "OP-NOMAD-DYNAMIC-CATALOG-AND-ROUTES",
+      spec: "spec/0_operation.md#existing-nomad-cluster-installation",
+      sentences: [
+        "Once installed, the operator points the dispatcher and access broker at a reviewed revision of their template catalog Git repository and registers model routes and credentials without redeploying the cluster."
+      ],
+      status: :todo,
+      tags: [:t3_blocker],
+      note: "Needs Git template catalog loader and live route/credential registration without redeploying."
+    ),
+    Rule.new(
+      id: "OP-UPGRADE-SINGLE-MACHINE",
+      spec: "spec/0_operation.md#zero-downtime-upgrades",
+      sentences: [
+        "Upgrades must never kill running sandboxes or active sessions.",
+        "On a single-machine installation, downloading a newer `ap` release and running `ap upgrade` fetches and verifies the matching release bundle, runs expand-and-contract database migrations for the dispatcher and access broker, and restarts control-plane services while active sandboxes, harnesses, session and sandbox identities, and durable transcripts stay intact."
+      ],
+      status: :todo,
+      note: "Needs `ap upgrade` with expand-and-contract migrations preserving running sandboxes and sessions."
+    ),
+    Rule.new(
+      id: "OP-UPGRADE-NOMAD-ROLLING",
+      spec: "spec/0_operation.md#zero-downtime-upgrades",
+      sentences: [
+        "On an existing Nomad cluster, running `ap upgrade` rolls each service in the `services` namespace with `max_parallel = 1`, health checks, and `auto_revert` while running sandbox and hosted harness allocations in the `sandboxes` namespace continue uninterrupted.",
+        "If a new service version fails its health check, Nomad automatically reverts to the previous healthy version."
+      ],
+      status: :todo,
+      note: "Needs `ap upgrade` rolling Nomad deployments with health checks and `auto_revert`."
+    ),
+    Rule.new(
+      id: "OP-UPGRADE-COMPUTE-HOST",
+      spec: "spec/0_operation.md#zero-downtime-upgrades",
+      sentences: [
+        "Upgrading a compute host's sandbox runtime or harness images leaves existing running sandboxes untouched on their copy-on-write snapshot clones, while new snapshot builds and newly launched sandboxes use the upgraded runtime and harness images."
+      ],
+      status: :todo,
+      note: "Needs non-disruptive compute host runtime/image upgrades preserving live copy-on-write sandbox clones."
+    )
+  ])
+end
+
+by_sentence = Hash.new { |h, k| h[k] = [] }
+OperationSteps::RULES.each_value do |rule|
+  rule.sentences.each { |sentence| by_sentence[sentence] << rule.id }
+end
+
+steps(-> { {} }) do
+  by_sentence.each do |sentence, ids|
+    sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
+      ids.each { |id| SpecRules.verify!(id) }
+      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+    end
+  end
+end

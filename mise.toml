@@ -1,7 +1,6 @@
 [tools]
 hk = "2.12.0"
 gh = "2.102.0"
-"conda:gawk" = "5.4.1"
 ruby = "4.0.7"
 gitleaks = "8.30.1"
 lychee = "0.24.2"
@@ -9,21 +8,11 @@ typos = "1.51.1"
 
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:docs", "lint:links", "lint:typos", "lint:secrets"]
-
-[tasks."lint:docs"]
-description = "Check glossary ordering, Markdown heading hierarchy, and generated diagrams"
-sources = ["*.md", "spec/*.md", "spec/model.tsv", "tools/*.awk"]
-run = """
-LC_ALL=C awk -f tools/lint-glossary.awk GLOSSARY.md
-awk -f tools/lint-headings.awk *.md spec/*.md
-for f in spec/*.md; do awk -f tools/diagrams.awk spec/model.tsv "$f" | diff -u "$f" - || stale=1; done
-[ -z "$stale" ] || { echo "Diagrams are stale. Run: mise run diagrams"; exit 1; }
-"""
+depends = ["lint:links", "lint:typos", "lint:secrets"]
 
 [tasks."lint:links"]
 description = "Check that local Markdown links and anchors resolve"
-sources = ["*.md", "spec/*.md", "tools/**/*.md"]
+sources = ["*.md", "spec/*.md"]
 run = "lychee --offline --include-fragments --no-progress $(git ls-files '*.md')"
 
 [tasks."lint:typos"]
@@ -36,25 +25,16 @@ description = "Scan working tree for hardcoded secrets"
 sources = [".git/index", ".env", ".gitleaks.toml", ".gitleaksignore"]
 run = "gitleaks dir --redact=75 --no-banner --no-color --max-target-megabytes 5 ."
 
+[tasks."spec:test"]
+description = "Verify Varar spec traceability steps against README.md, SECURITY.md, PERF.md, and spec/*.md"
+sources = ["README.md", "SECURITY.md", "PERF.md", "spec/*.md", "varar.config.json", "test/varar/**/*.rb", "test/varar_test.rb"]
+run = "bundle exec ruby test/varar_test.rb"
+
+[tasks."spec:html"]
+description = "Generate the static HTML spec status overlay viewer (tmp/spec.html)"
+sources = ["README.md", "SECURITY.md", "PERF.md", "spec/*.md", "test/varar/**/*.rb", "script/spec_viewer.rb"]
+run = "ruby script/spec_viewer.rb"
+
 [tasks.test]
-description = "Run every lint. Must finish within 10 seconds and run in CI"
-sources = ["*.md", "spec/*", "tools/*", "mise.toml"]
-depends = ["lint"]
-
-[tasks.diagrams]
-description = "Regenerate Mermaid diagrams in the spec from spec/model.tsv"
-run = """
-for f in spec/*.md; do
-  out=$(mktemp)
-  awk -f tools/diagrams.awk spec/model.tsv "$f" > "$out" || { rm "$out"; exit 1; }
-  if cmp -s "$f" "$out"; then rm "$out"; else mv "$out" "$f"; fi
-done
-"""
-
-[tasks.build]
-description = "Combine the spec and glossary into dist/agent-plane.md"
-depends = ["diagrams"]
-run = """
-mkdir -p dist
-awk -f tools/build-docs.awk spec/README.md GLOSSARY.md $(ls spec/*.md | grep -v '^spec/README.md$') > dist/agent-plane.md
-"""
+description = "Run Varar spec checks and every lint"
+depends = ["spec:test", "lint"]
