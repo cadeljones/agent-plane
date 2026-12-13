@@ -2,6 +2,8 @@ use super::*;
 use crate::hosted::BROKER_HOST_KEY;
 use std::os::unix::fs::symlink;
 
+mod preview_install;
+
 const REPO: &str = "octocat/Hello-World";
 const MODEL_FILE: &str = r#"{"pi":"local/model"}"#;
 const GUEST: &str = "harnesses/boot/ap-harness-guest";
@@ -565,7 +567,7 @@ fn inference_isolates_gateway_mounts_credentials_and_broker_egress_across_reload
             services.roles(),
             ["runtime", "provisioner", "broker", "model", "dispatcher"]
         );
-        for &role in services.roles() {
+        for role in services.roles() {
             let config = job_config(&services, role);
             assert_eq!(config, job_config(&installed, role));
             assert_eq!(

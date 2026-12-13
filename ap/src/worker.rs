@@ -2,6 +2,7 @@ use crate::{
     command,
     hosted::{BROKER_HOST_KEY, Hosted},
     inference::GATEWAY_SOCKET,
+    preview_install::{PREVIEW_SOCKET, RuntimePreview},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
@@ -117,6 +118,8 @@ pub struct Enrollment {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted: Option<Hosted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<RuntimePreview>,
 }
 
 impl Enrollment {
@@ -138,6 +141,11 @@ impl Enrollment {
         if let Some(hosted) = &enrollment.hosted {
             hosted.validate()?;
         }
+        if let Some(preview) = &enrollment.preview {
+            preview
+                .validate()
+                .context("invalid worker preview identity")?;
+        }
         Ok(enrollment)
     }
 
@@ -149,6 +157,7 @@ impl Enrollment {
             broker: fs::read_to_string(runtime.join("broker.pem"))?,
             token: fs::read_to_string(runtime.join("provisioner.token"))?,
             hosted: Hosted::load(dir, hosted_key_path)?,
+            preview: RuntimePreview::load(dir)?,
         })
     }
 }
@@ -385,7 +394,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn tunnel(&self, local: &Path, gateway: Option<&Path>) -> Value {
+    pub fn tunnel(&self, local: &Path, gateway: Option<&Path>, preview: Option<&Path>) -> Value {
         let mut args = self.options();
         args.extend([
             "-N".into(),
@@ -395,15 +404,17 @@ impl Worker {
             "-L".into(),
             format!("{}:{}", local.display(), self.remote_socket()),
         ]);
-        if let Some(gateway) = gateway {
-            args.extend([
-                "-R".into(),
-                format!(
-                    "{}/cluster/services/{GATEWAY_SOCKET}:{}",
-                    self.home,
-                    gateway.display()
-                ),
-            ]);
+        for (remote, local) in [(GATEWAY_SOCKET, gateway), (PREVIEW_SOCKET, preview)] {
+            if let Some(local) = local {
+                args.extend([
+                    "-R".into(),
+                    format!(
+                        "{}/cluster/services/{remote}:{}",
+                        self.home,
+                        local.display()
+                    ),
+                ]);
+            }
         }
         args.push(self.host.clone());
         json!({"command":SSH,"args":args})

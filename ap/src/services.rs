@@ -3,6 +3,8 @@ use crate::{
     hosted::{Hosted, Models, RUNTIME_HOST_KEY},
     inference::{GATEWAY_SOCKET, GATEWAY_TOKEN, Inference, ProviderKey},
     nomad::Appliance,
+    preview_ingress,
+    preview_install::{BROWSER_SOCKET, PREVIEW_SOCKET, Preview, pulse_token, require_socket},
     worker::{Enrollment, Worker},
 };
 use anyhow::{Context, Result, ensure};
@@ -26,7 +28,6 @@ use uuid::Uuid;
 mod tests;
 
 const ROLES: [&str; 4] = ["runtime", "provisioner", "broker", "dispatcher"];
-const INFERENCE_ROLES: [&str; 5] = ["runtime", "provisioner", "broker", "model", "dispatcher"];
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const CLIENT_FILES: [&str; 3] = ["operator.token", "operator-private.pem", "client.json"];
 const BOOT: &str = r#"require "json"
@@ -38,6 +39,7 @@ pub struct Services {
     dir: PathBuf,
     placement: Placement,
     inference: Option<Inference>,
+    preview: Option<Preview>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -129,21 +131,52 @@ impl Services {
             inference.validate_models(Models::load(&dir)?.as_ref())?;
             Self::validate_inference_paths(&dir, &placement)?;
         }
+        let preview = Preview::load(&dir)?;
+        if preview.is_some() {
+            Self::validate_preview_paths(&dir, &placement)?;
+        }
         Ok(Some(Self {
             dir,
             placement,
             inference,
+            preview,
         }))
     }
 
-    fn roles(&self) -> &'static [&'static str] {
+    fn roles(&self) -> Vec<&'static str> {
         if matches!(self.placement, Placement::Worker) {
-            &ROLES[..1]
-        } else if self.inference.is_some() {
-            &INFERENCE_ROLES
-        } else {
-            &ROLES
+            return vec!["runtime"];
         }
+        let mut roles = vec!["runtime", "provisioner", "broker"];
+        if self.inference.is_some() {
+            roles.push("model");
+        }
+        if self.preview.is_some() {
+            roles.extend(["preview", "preview-ingress"]);
+        }
+        roles.push("dispatcher");
+        roles
+    }
+
+    fn validate_preview_paths(dir: &Path, placement: &Placement) -> Result<()> {
+        ensure!(
+            !matches!(placement, Placement::Worker),
+            "preview.json belongs on the control appliance"
+        );
+        for name in [PREVIEW_SOCKET, BROWSER_SOCKET] {
+            let path = dir.join(name);
+            ensure!(
+                path.as_os_str().len() < 100 && !path.to_string_lossy().contains([':', '$', '%']),
+                "use a short appliance path without :, $ or % for preview sockets"
+            );
+        }
+        if matches!(placement, Placement::Remote(_)) {
+            ensure!(
+                !dir.to_string_lossy().contains('\\'),
+                "worker forwarding paths cannot contain backslashes"
+            );
+        }
+        Ok(())
     }
 
     fn validate_inference_paths(dir: &Path, placement: &Placement) -> Result<()> {
@@ -191,6 +224,9 @@ impl Services {
             hosted.install_runtime(bundle, stage)?;
             hosted.save_models(stage)?;
         }
+        if let Some(preview) = enrollment.preview {
+            preview.install(stage)?;
+        }
         let placement = Placement::Worker;
         write(&stage.join("placement.json"), json!(placement))?;
         fs::rename(stage, &dir)?;
@@ -198,6 +234,7 @@ impl Services {
             dir,
             placement,
             inference: None,
+            preview: None,
         })
     }
 
@@ -228,6 +265,11 @@ impl Services {
         fs::create_dir(stage.join("machines"))?;
         let hosted = Hosted::generate(bundle)?;
         let inference = Inference::load(bundle)?;
+        let preview = Preview::load(bundle)?;
+        let _preview_port = preview
+            .as_ref()
+            .map(|preview| preview_ingress::bind(preview.port))
+            .transpose()?;
         ensure!(
             keys.is_empty() || inference.is_some(),
             "provider keys require inference.json"
@@ -241,6 +283,19 @@ impl Services {
             inference.validate_models(hosted.as_ref().map(|hosted| &hosted.models))?;
             Self::validate_inference_paths(&dir, &placement)?;
             stage_artifact(bundle, stage, "model")?;
+        }
+        if preview.is_some() {
+            Self::validate_preview_paths(&dir, &placement)?;
+            stage_artifact(bundle, stage, "preview")?;
+            let exe = std::env::current_exe()?;
+            copy_bundle_file(
+                exe.parent().context("missing ap executable directory")?,
+                exe.file_name()
+                    .and_then(|name| name.to_str())
+                    .context("invalid ap executable name")?,
+                &stage.join(preview_ingress::EXECUTABLE),
+                0o700,
+            )?;
         }
         if matches!(placement, Placement::Local) {
             stage_artifact(bundle, stage, "runtime")?;
@@ -274,7 +329,7 @@ impl Services {
         let dispatcher_token = token();
         let broker_token = token();
         let provisioner_token = token();
-        let host = Uuid::new_v4().to_string();
+        let host = Uuid::new_v4();
         let audience = Uuid::new_v4().to_string();
         let revision = Uuid::new_v4().to_string();
         fs::write(stage.join("operator.token"), &operator_token)?;
@@ -285,6 +340,9 @@ impl Services {
         });
         if let Some(hosted) = &hosted {
             client_settings["models"] = json!(hosted.models);
+        }
+        if let Some(preview) = &preview {
+            client_settings["preview_origin"] = preview.origin().into();
         }
         write(&stage.join("client.json"), client_settings)?;
         write(
@@ -327,6 +385,24 @@ impl Services {
             inference.configure(stage, &mut broker_settings, &gateway_token)?;
             inference.install_keys(&broker, &mut broker_settings, keys)?;
         }
+        if let Some(preview) = &preview {
+            let preview_token = pulse_token()?;
+            ensure!(
+                ![
+                    operator_token.as_str(),
+                    dispatcher_token.as_str(),
+                    broker_token.as_str(),
+                    provisioner_token.as_str(),
+                    broker_settings["BROKER_GATEWAY_TOKEN"]
+                        .as_str()
+                        .unwrap_or_default(),
+                ]
+                .contains(&preview_token.as_str()),
+                "preview token collided with another service token"
+            );
+            preview.configure(stage, host, &preview_token)?;
+            broker_settings["BROKER_PREVIEW_TOKEN"] = preview_token.into();
+        }
         write(&broker.join("settings.json"), broker_settings)?;
         let mut dispatcher_settings = json!({
                 "SECRET_KEY_BASE":token(),"DISPATCHER_DATA_DIR":"/data","DISPATCHER_OPERATOR_TOKEN":operator_token,
@@ -343,6 +419,7 @@ impl Services {
             dir,
             placement,
             inference,
+            preview,
         })
     }
 
@@ -350,8 +427,15 @@ impl Services {
         match role {
             "runtime" => self.dir.join("runtime/runtime.sock"),
             "model" => self.dir.join(GATEWAY_SOCKET),
+            "preview" => self.dir.join(PREVIEW_SOCKET),
             _ => self.dir.join(format!("{role}.sock")),
         }
+    }
+
+    fn write_job(&self, role: &str, node: Uuid) -> Result<PathBuf> {
+        let spec = self.dir.join(format!("{role}.nomad.json"));
+        write(&spec, self.job(role, node))?;
+        Ok(spec)
     }
 
     fn job(&self, role: &str, node: Uuid) -> Value {
@@ -365,19 +449,28 @@ impl Services {
                         .as_ref()
                         .map(|_| self.socket("model"))
                         .as_deref(),
+                    self.preview
+                        .as_ref()
+                        .map(|_| self.socket("preview"))
+                        .as_deref(),
                 ),
                 _ => json!({"command":dir.join("ap-runtime"),"args":[dir.join("runtime")]}),
             }
+        } else if role == "preview-ingress" {
+            let port = self.preview.as_ref().unwrap().port.to_string();
+            json!({"command":dir.join(preview_ingress::EXECUTABLE),"args":[preview_ingress::COMMAND, port]})
         } else {
             let model = role == "model";
+            let preview = role == "preview";
             let (dep, listener) = match role {
                 "provisioner" => ("runtime", "/tmp/http.sock"),
                 "broker" => ("provisioner", "/tmp/http.sock"),
                 "dispatcher" => ("broker", "/tmp/http.sock"),
                 "model" => ("broker", "/tmp/gateway.sock"),
+                "preview" => ("broker", "/tmp/preview.sock"),
                 _ => unreachable!(),
             };
-            let volume = if model {
+            let volume = if model || preview {
                 "/config:ro:uid=1000,gid=0"
             } else {
                 "/config:ro"
@@ -405,7 +498,7 @@ impl Services {
                 format!("{listener}:{}", self.socket(role).display())
             ]);
             let args = args.as_array_mut().unwrap();
-            if model {
+            if model || preview {
                 args.push(json!("--no-workspace"));
             } else {
                 args.extend([
@@ -429,7 +522,20 @@ impl Services {
                     )),
                 ]);
             }
-            if model {
+            if preview {
+                args.extend([
+                    json!("--expose-socket"),
+                    json!(format!(
+                        "/tmp/browser.sock:{}",
+                        dir.join(BROWSER_SOCKET).display()
+                    )),
+                    json!("--user"),
+                    json!("1000:0"),
+                    json!("--unprivileged"),
+                    json!("--"),
+                    json!("/gateway"),
+                ]);
+            } else if model {
                 args.extend(["--", "/app/gateway"].map(Value::from));
             } else {
                 args.extend(["--", "ruby", "-e", BOOT].map(Value::from));
@@ -440,12 +546,15 @@ impl Services {
         "Constraints":[{"LTarget":"${node.unique.id}","Operand":"=","RTarget":node}],
         "TaskGroups":[{"Name":role,"Count":1,"Tasks":[{
             "Name":role,"Driver":"raw_exec","Config":config,"Env":{"HOME":dir},
-            "Resources":{"CPU":100,"MemoryMB":match role { "runtime" => 128, "model" => 896, _ => 640 } },
+            "Resources":{"CPU":100,"MemoryMB":match role { "runtime" | "preview-ingress" => 128, "model" => 896, _ => 640 } },
             "KillTimeout":10_000_000_000u64
         }]}]})
     }
 
     fn check(&self, role: &str, wait: Duration) -> Result<()> {
+        if matches!(role, "preview" | "preview-ingress") {
+            return self.check_preview(role, wait);
+        }
         let token = match role {
             "runtime" => fs::read_to_string(self.dir.join("runtime/provisioner.token"))?,
             "model" => fs::read_to_string(self.dir.join(GATEWAY_TOKEN))?,
@@ -499,6 +608,61 @@ impl Services {
         }
     }
 
+    fn check_preview(&self, role: &str, wait: Duration) -> Result<()> {
+        const BODY: &[u8] = b"Preview unavailable\n";
+        let gateway = role == "preview";
+        let mut client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2));
+        let port = (!gateway).then(|| self.preview.as_ref().unwrap().port);
+        let url = if let Some(port) = port {
+            format!("http://127.0.0.1:{port}/")
+        } else {
+            client = client.unix_socket(self.dir.join(BROWSER_SOCKET));
+            "http://localhost/".to_owned()
+        };
+        let client = client.build()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            let result = (|| -> Result<()> {
+                if gateway {
+                    require_socket(&self.socket("preview"))?;
+                    require_socket(&self.dir.join(BROWSER_SOCKET))?;
+                }
+                let ownership = port
+                    .map(|port| preview_ingress::ListenerOwnership::open(&self.dir, port))
+                    .transpose()?;
+                let reply = client
+                    .get(&url)
+                    .header("Host", "ap-preview-health.invalid")
+                    .header("Connection", "close")
+                    .send()?;
+                ensure!(
+                    reply.status() == 404,
+                    "expected unknown preview host to return HTTP 404"
+                );
+                let mut body = Vec::new();
+                reply.take(BODY.len() as u64 + 1).read_to_end(&mut body)?;
+                ensure!(body == BODY, "unexpected unknown preview host response");
+                if let Some(ownership) = ownership {
+                    ownership.require_locked()?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    println!("{role}: ready");
+                    return Ok(());
+                }
+                Err(error) if Instant::now() >= deadline => {
+                    return Err(error).with_context(|| format!("{role} readiness check failed"));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(250)),
+            }
+        }
+    }
+
     pub fn check_compute_isolation(&self) -> Result<()> {
         if matches!(self.placement, Placement::Local) {
             for name in ["pi", "claude"] {
@@ -531,15 +695,14 @@ impl Services {
             }
         }
         if let Placement::Remote(worker) = &self.placement {
-            if self.inference.is_some() {
+            if self.inference.is_some() || self.preview.is_some() {
                 worker.check_streamlocal_unlink(&self.dir)?;
             }
             worker.enroll(&self.dir)?;
         }
-        for &role in self.roles() {
+        for role in self.roles() {
             if !appliance.registered(&format!("ap-{role}"))? {
-                let spec = self.dir.join(format!("{role}.json"));
-                write(&spec, self.job(role, node))?;
+                let spec = self.write_job(role, node)?;
                 appliance.job(&[
                     "run",
                     "-detach",
@@ -560,8 +723,8 @@ impl Services {
         running: bool,
     ) -> Result<()> {
         ensure!(
-            self.roles().contains(&role),
-            "expected dispatcher, broker, provisioner, runtime or a configured model gateway"
+            self.roles().contains(&role) && role != "preview-ingress",
+            "expected dispatcher, broker, provisioner, runtime or a configured model or preview gateway"
         );
         if role == "runtime" {
             ensure!(
@@ -624,7 +787,7 @@ impl Services {
 
     pub fn stop(&self, appliance: &Appliance) -> Result<()> {
         self.require_idle()?;
-        for &role in self.roles().iter().rev() {
+        for role in self.roles().into_iter().rev() {
             let name = format!("ap-{role}");
             if appliance.registered(&name)? {
                 if role == "runtime" {
