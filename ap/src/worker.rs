@@ -479,7 +479,13 @@ impl Worker {
         Ok(())
     }
 
-    pub fn tunnel(&self, local: &Path, gateway: Option<&Path>, preview: Option<&Path>) -> Value {
+    pub fn tunnel(
+        &self,
+        local: &Path,
+        gateway: Option<&Path>,
+        preview: Option<&Path>,
+        dispatcher: Option<&Path>,
+    ) -> Value {
         let mut args = self.options();
         args.extend([
             "-N".into(),
@@ -489,7 +495,11 @@ impl Worker {
             "-L".into(),
             format!("{}:{}", local.display(), self.remote_socket()),
         ]);
-        for (remote, local) in [(GATEWAY_SOCKET, gateway), (PREVIEW_SOCKET, preview)] {
+        for (remote, local) in [
+            (GATEWAY_SOCKET, gateway),
+            (PREVIEW_SOCKET, preview),
+            ("dispatcher.sock", dispatcher),
+        ] {
             if let Some(local) = local {
                 args.extend([
                     "-R".into(),

@@ -144,6 +144,8 @@ struct Placement {
     selection: Selection,
     #[serde(deserialize_with = "required_option")]
     sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_seconds: Option<u64>,
     #[serde(deserialize_with = "required_option")]
     resume_from: Option<String>,
 }
@@ -154,6 +156,10 @@ impl Placement {
             self.session_id == session
                 && valid_id(session)
                 && self.sandbox_id.as_deref().is_none_or(valid_id)
+                && self
+                    .workspace_seconds
+                    .is_none_or(|seconds| self.sandbox_id.is_none()
+                        && (1..=LEASE_SECONDS).contains(&seconds))
                 && self.resume_from.as_deref().is_none_or(valid_id),
             "invalid hosted session lineage"
         );
@@ -308,9 +314,12 @@ enum Stage {
         bindings: LaunchBindings,
         selection: Selection,
     },
-    Workspace {
+    #[serde(alias = "Workspace")]
+    Start {
         bindings: LaunchBindings,
         selection: Selection,
+        #[serde(default)]
+        on_demand: bool,
     },
     Launch {
         placement: Placement,
@@ -499,6 +508,7 @@ fn lookup_pending_session(
         current.placement.selection.harness == placement.selection.harness
             && current.placement.selection.model_id == placement.selection.model_id
             && current.placement.sandbox_id.is_some() == placement.sandbox_id.is_some()
+            && current.placement.workspace_seconds == placement.workspace_seconds
             && (matches!(purpose, PendingLookup::Abandon)
                 || current.placement.selection.interface == placement.selection.interface),
         "scoped current session does not match the pending harness selection or workspace type"
@@ -743,7 +753,8 @@ fn submit_pending(
                     &file,
                     &PendingSession {
                         dispatcher_url: pending.dispatcher_url,
-                        stage: Stage::Workspace {
+                        stage: Stage::Start {
+                            on_demand: placement.workspace_seconds.is_some(),
                             bindings: config.launch_bindings(),
                             selection: placement.selection,
                         },
@@ -792,6 +803,9 @@ fn launch(
     let mut claims = config.bindings(120)?;
     claims["session_id"] = json!(placement.session_id);
     claims["sandbox_id"] = json!(placement.sandbox_id);
+    if let Some(seconds) = placement.workspace_seconds {
+        claims["workspace_seconds"] = json!(seconds);
+    }
     claims["resume_from"] = json!(placement.resume_from);
     claims["harness"] = json!(placement.selection.harness);
     claims["interface"] = json!(placement.selection.interface);
@@ -875,12 +889,16 @@ fn initial_placement(
     dispatcher: &Dispatcher,
     id: &str,
     selection: Selection,
-    new: bool,
+    on_demand: bool,
 ) -> Result<HostedSession> {
     selection.validate()?;
     selection.terminal()?;
     selection.require_configured(config)?;
-    let sandbox = hosted_workspace(home, config, dispatcher, id, None, new)?;
+    let sandbox_id = if on_demand {
+        None
+    } else {
+        Some(hosted_workspace(home, config, dispatcher, id, None)?)
+    };
     launch(
         home,
         config,
@@ -888,7 +906,8 @@ fn initial_placement(
         Placement {
             session_id: id.to_owned(),
             selection,
-            sandbox_id: Some(sandbox),
+            sandbox_id,
+            workspace_seconds: on_demand.then_some(LEASE_SECONDS),
             resume_from: None,
         },
     )
@@ -929,7 +948,8 @@ fn resume(
                     &file,
                     &PendingSession {
                         dispatcher_url: pending.dispatcher_url,
-                        stage: Stage::Workspace {
+                        stage: Stage::Start {
+                            on_demand: true,
                             bindings,
                             selection: selection.clone(),
                         },
@@ -940,13 +960,15 @@ fn resume(
                 let receipt = initial_placement(home, config, dispatcher, id, selection, true)?;
                 Ok((receipt, Attachment::Fresh))
             }
-            Stage::Workspace {
+            Stage::Start {
+                on_demand,
                 bindings,
                 selection,
             } => {
                 selection.require_interface(expected)?;
                 bindings.require_configured(config)?;
-                let receipt = initial_placement(home, config, dispatcher, id, selection, false)?;
+                let receipt =
+                    initial_placement(home, config, dispatcher, id, selection, on_demand)?;
                 Ok((receipt, Attachment::Fresh))
             }
             Stage::Launch {
@@ -985,14 +1007,7 @@ fn resume(
     let selection = current.placement.selection;
     selection.require_configured(config)?;
     let sandbox_id = match current.placement.sandbox_id.as_deref() {
-        Some(prior) => Some(hosted_workspace(
-            home,
-            config,
-            dispatcher,
-            id,
-            Some(prior),
-            false,
-        )?),
+        Some(prior) => Some(hosted_workspace(home, config, dispatcher, id, Some(prior))?),
         None => None,
     };
     let receipt = launch(
@@ -1003,6 +1018,7 @@ fn resume(
             session_id: id.to_owned(),
             selection,
             sandbox_id,
+            workspace_seconds: current.placement.workspace_seconds,
             resume_from: Some(current.harness_id),
         },
     )?;
@@ -1108,7 +1124,8 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             &pending_name(&id),
             &PendingSession {
                 dispatcher_url: config.dispatcher_url.clone(),
-                stage: Stage::Workspace {
+                stage: Stage::Start {
+                    on_demand: true,
                     bindings: config.launch_bindings(),
                     selection: selection.clone(),
                 },
@@ -1141,7 +1158,7 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
     if attachment != Attachment::Fresh
         && let Some(prior) = receipt.placement.sandbox_id.as_deref()
     {
-        hosted_workspace(&home, &config, &dispatcher, &id, Some(prior), false)?;
+        hosted_workspace(&home, &config, &dispatcher, &id, Some(prior))?;
     }
     drop(lock);
     let mode = if matches!(command, SessionCommand::ResumeRpcTail(_)) {

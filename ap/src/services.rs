@@ -536,6 +536,10 @@ impl Services {
                         .as_ref()
                         .map(|_| self.socket("preview"))
                         .as_deref(),
+                    dir.join(crate::hosted::BROKER_HOST_KEY)
+                        .is_file()
+                        .then(|| self.socket("dispatcher"))
+                        .as_deref(),
                 ),
                 _ => json!({"command":dir.join("ap-runtime"),"args":[dir.join("runtime")]}),
             }
@@ -789,7 +793,10 @@ impl Services {
             }
         }
         if let Placement::Remote(worker) = &self.placement {
-            if self.inference.is_some() || self.preview.is_some() {
+            if self.inference.is_some()
+                || self.preview.is_some()
+                || self.dir.join(crate::hosted::BROKER_HOST_KEY).is_file()
+            {
                 worker.check_streamlocal_unlink(&self.dir)?;
             }
             worker.enroll(&self.dir)?;

@@ -456,7 +456,6 @@ pub(super) fn hosted_workspace(
     dispatcher: &Dispatcher,
     session: &str,
     prior: Option<&str>,
-    new: bool,
 ) -> Result<String> {
     if let Some(prior) = prior {
         let pending = load_pending::<PendingPost>(home, PENDING)?;
@@ -485,9 +484,6 @@ pub(super) fn hosted_workspace(
         );
         signed.bindings.require_configured(config)?;
         return launch_workspace(home, dispatcher, pending, signed, true);
-    }
-    if new {
-        return post_workspace(home, config, dispatcher, session, None);
     }
     match discover_workspace(dispatcher, session, prior)? {
         Some((id, SandboxStatus::Running)) => report_running_workspace(id),
