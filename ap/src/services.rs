@@ -266,6 +266,10 @@ impl Services {
         let hosted = Hosted::generate(bundle)?;
         let inference = Inference::load(bundle)?;
         let preview = Preview::load(bundle)?;
+        let _preview_port = preview
+            .as_ref()
+            .map(|preview| preview_ingress::bind(preview.port))
+            .transpose()?;
         ensure!(
             keys.is_empty() || inference.is_some(),
             "provider keys require inference.json"
@@ -611,11 +615,12 @@ impl Services {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2));
-        let url = if gateway {
+        let port = (!gateway).then(|| self.preview.as_ref().unwrap().port);
+        let url = if let Some(port) = port {
+            format!("http://127.0.0.1:{port}/")
+        } else {
             client = client.unix_socket(self.dir.join(BROWSER_SOCKET));
             "http://localhost/".to_owned()
-        } else {
-            format!("http://127.0.0.1:{}/", self.preview.as_ref().unwrap().port)
         };
         let client = client.build()?;
         let deadline = Instant::now() + wait;
@@ -625,9 +630,13 @@ impl Services {
                     require_socket(&self.socket("preview"))?;
                     require_socket(&self.dir.join(BROWSER_SOCKET))?;
                 }
+                let ownership = port
+                    .map(|port| preview_ingress::ListenerOwnership::open(&self.dir, port))
+                    .transpose()?;
                 let reply = client
                     .get(&url)
                     .header("Host", "ap-preview-health.invalid")
+                    .header("Connection", "close")
                     .send()?;
                 ensure!(
                     reply.status() == 404,
@@ -636,6 +645,9 @@ impl Services {
                 let mut body = Vec::new();
                 reply.take(BODY.len() as u64 + 1).read_to_end(&mut body)?;
                 ensure!(body == BODY, "unexpected unknown preview host response");
+                if let Some(ownership) = ownership {
+                    ownership.require_locked()?;
+                }
                 Ok(())
             })();
             match result {

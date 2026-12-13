@@ -14,6 +14,22 @@ use std::{
 const LOCAL: &str = r#"{"origin":"http://localhost:19451","port":19451}"#;
 const EXTERNAL: &str = r#"{"origin":"https://preview.example.com","port":19452}"#;
 
+fn set_preview_port(bundle: &Path, port: u16) {
+    put(
+        bundle,
+        "preview.json",
+        &json!({"origin":format!("http://localhost:{port}"),"port":port}).to_string(),
+    );
+}
+
+fn available_port() -> u16 {
+    preview_ingress::bind(0)
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 #[test]
 fn preview_bundle_requires_an_exact_manifest_and_regular_image() {
     let temp = lab();
@@ -50,7 +66,7 @@ fn preview_bundle_requires_an_exact_manifest_and_regular_image() {
     symlink("manifest.json", bundle.join("preview.json")).unwrap();
     assert!(Services::install(&root, &bundle, REPO, None, &[]).is_err());
     fs::remove_file(bundle.join("preview.json")).unwrap();
-    put(&bundle, "preview.json", LOCAL);
+    set_preview_port(&bundle, available_port());
     for invalid in [None, Some(""), Some("symlink")] {
         match invalid {
             Some("symlink") => symlink("broker.tar", bundle.join("preview.tar")).unwrap(),
@@ -78,6 +94,7 @@ fn preview_is_an_isolated_optional_service_and_upgrade_preserves_identities() {
     put(&bundle, "preview.tar", "preview image");
     put(&replacement, "preview.tar", "replacement image");
     put(&replacement, "preview.json", EXTERNAL);
+    let port = available_port();
     for enabled in [false, true] {
         let home = tempfile::tempdir_in(temp.path()).unwrap();
         let root = home.path().join("cluster");
@@ -90,7 +107,7 @@ fn preview_is_an_isolated_optional_service_and_upgrade_preserves_identities() {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let appliance = Appliance::open(root.clone()).unwrap();
         if enabled {
-            put(&bundle, "preview.json", LOCAL);
+            set_preview_port(&bundle, port);
         }
         Services::install(&root, &bundle, REPO, None, &[]).unwrap();
         let services = Services::load(&root).unwrap().unwrap();
@@ -128,7 +145,7 @@ fn preview_is_an_isolated_optional_service_and_upgrade_preserves_identities() {
                 "dispatcher"
             ]
         );
-        assert_eq!(client["preview_origin"], "http://localhost:19451");
+        assert_eq!(client["preview_origin"], format!("http://localhost:{port}"));
         for role in services.roles() {
             services.write_job(role, Uuid::nil()).unwrap();
         }
@@ -200,7 +217,7 @@ fn preview_is_an_isolated_optional_service_and_upgrade_preserves_identities() {
         let ingress = job_config(&services, "preview-ingress");
         assert_eq!(
             ingress,
-            json!({"command":dir.join(preview_ingress::EXECUTABLE),"args":["preview-ingress","19451"]})
+            json!({"command":dir.join(preview_ingress::EXECUTABLE),"args":["preview-ingress",port.to_string()]})
         );
         assert_eq!(mode(&dir.join(preview_ingress::EXECUTABLE)), 0o700);
         assert_eq!(mode(&dir.join("preview.tar")), 0o600);
@@ -283,7 +300,12 @@ fn remote_preview_enrolls_only_runtime_identity_and_keeps_inference_forwarding()
     let bundle = temp.path().join("bundle");
     let root = temp.path().join("cluster");
     inference_bundle(&bundle);
-    put(&bundle, "preview.json", EXTERNAL);
+    let port = available_port();
+    put(
+        &bundle,
+        "preview.json",
+        &json!({"origin":"https://preview.example.com","port":port}).to_string(),
+    );
     put(&bundle, "preview.tar", "preview image");
     fs::create_dir(&root).unwrap();
     let services = Services::install(&root, &bundle, REPO, Some(worker_target()), &[]).unwrap();
@@ -330,7 +352,10 @@ fn remote_preview_enrolls_only_runtime_identity_and_keeps_inference_forwarding()
         flag_values(&gateway, "--expose-socket")[0],
         format!("/tmp/preview.sock:{}/{PREVIEW_SOCKET}", dir.display())
     );
-    assert_eq!(job_config(&services, "preview-ingress")["args"][1], "19452");
+    assert_eq!(
+        job_config(&services, "preview-ingress")["args"][1],
+        port.to_string()
+    );
     let enrollment = Enrollment::load(dir, BROKER_HOST_KEY).unwrap();
     let mut wire = serde_json::to_value(&enrollment).unwrap();
     let preview = wire["preview"].as_object().unwrap();
@@ -384,6 +409,124 @@ fn remote_preview_enrolls_only_runtime_identity_and_keeps_inference_forwarding()
 }
 
 #[test]
+fn preview_ingress_rejects_an_occupied_port_and_a_matching_404_without_ownership() {
+    let temp = lab();
+    let bundle = temp.path().join("bundle");
+    let root = temp.path().join("cluster");
+    fs::create_dir(&root).unwrap();
+    controls(&bundle);
+    runtime(&bundle);
+    let occupied = preview_ingress::bind(0).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    set_preview_port(&bundle, port);
+    put(&bundle, "preview.tar", "preview image");
+    let error = Services::install(&root, &bundle, REPO, None, &[])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("binding preview ingress"));
+    assert!(!root.join("services").exists());
+    drop(occupied);
+
+    let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
+    let impostor = preview_ingress::bind(port).unwrap();
+    let server = thread::spawn(move || {
+        let mut stream = accept_ingress_probe(&impostor);
+        write_ingress_404(&mut stream);
+        impostor
+    });
+    let reply = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{port}/"))
+        .header("Host", "ap-preview-health.invalid")
+        .send()
+        .unwrap();
+    assert_eq!(reply.status(), 404);
+    assert_eq!(reply.text().unwrap(), "Preview unavailable\n");
+    let _impostor = server.join().unwrap();
+    let error = services
+        .check("preview-ingress", Duration::ZERO)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("opening preview ingress listener ownership file"));
+}
+
+#[test]
+fn preview_ingress_requires_the_same_ownership_lock_after_the_404() {
+    let temp = lab();
+    let bundle = temp.path().join("bundle");
+    let root = temp.path().join("cluster");
+    fs::create_dir(&root).unwrap();
+    controls(&bundle);
+    runtime(&bundle);
+    let port = available_port();
+    set_preview_port(&bundle, port);
+    put(&bundle, "preview.tar", "preview image");
+    let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
+    let listener = preview_ingress::bind(port).unwrap();
+    let path = services.dir.join(format!("preview-ingress-{port}.lock"));
+    let publish_lock = move || {
+        let lock = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        lock.as_file().try_lock().unwrap();
+        lock.persist(&path).unwrap()
+    };
+    let owner = publish_lock();
+    let server = thread::spawn(move || {
+        let mut first = accept_ingress_probe(&listener);
+        write_ingress_404(&mut first);
+        let mut second = accept_ingress_probe(&listener);
+        drop(owner);
+        let replacement = publish_lock();
+        write_ingress_404(&mut second);
+        replacement
+    });
+    services.check("preview-ingress", Duration::ZERO).unwrap();
+    let result = services.check("preview-ingress", Duration::ZERO);
+    let _replacement = server.join().unwrap();
+    assert!(format!("{:#}", result.unwrap_err()).contains("ownership lock is not held"));
+}
+
+fn accept_ingress_probe(listener: &std::net::TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accepting preview ingress probe: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let lines: Vec<_> = BufReader::new(&mut stream)
+        .lines()
+        .map(|line| line.unwrap())
+        .take_while(|line| !line.is_empty())
+        .collect();
+    assert_eq!(lines[0], "GET / HTTP/1.1");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "host: ap-preview-health.invalid")
+    );
+    stream
+}
+
+fn write_ingress_404(stream: &mut std::net::TcpStream) {
+    stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 20\r\nConnection: close\r\n\r\nPreview unavailable\n").unwrap();
+}
+
+#[test]
 fn preview_ready_requires_both_unix_sockets_and_the_unsigned_unknown_host_response() {
     let temp = lab();
     let bundle = temp.path().join("bundle");
@@ -391,7 +534,7 @@ fn preview_ready_requires_both_unix_sockets_and_the_unsigned_unknown_host_respon
     fs::create_dir(&root).unwrap();
     controls(&bundle);
     runtime(&bundle);
-    put(&bundle, "preview.json", LOCAL);
+    set_preview_port(&bundle, available_port());
     put(&bundle, "preview.tar", "preview image");
     let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
     let browser = services.dir.join(BROWSER_SOCKET);
@@ -456,7 +599,7 @@ fn generated_preview_identity_supports_runtime_tls_and_is_deployment_specific() 
     let bundle = temp.path().join("bundle");
     controls(&bundle);
     runtime(&bundle);
-    put(&bundle, "preview.json", LOCAL);
+    set_preview_port(&bundle, available_port());
     put(&bundle, "preview.tar", "preview image");
     let deploy = |name| {
         let root = temp.path().join(name).join("cluster");
