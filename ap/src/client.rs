@@ -6,7 +6,7 @@ use http::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use reqwest::blocking::{Client, Response};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     error::Error as _,
@@ -21,7 +21,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod pane;
+mod session;
 mod workspace;
+pub use session::{SessionCommand, session};
 pub use workspace::{Workspace, workspace};
 
 const SANDBOXES: &str = "/v1/sandboxes";
@@ -44,7 +47,41 @@ struct ClientConfig {
     repository: String,
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct LaunchBindings {
+    #[serde(rename = "aud")]
+    broker_id: String,
+    project: String,
+    compartment: String,
+    policy_revision: String,
+    repository: String,
+}
+
+impl LaunchBindings {
+    fn require_configured(&self, config: &ClientConfig) -> Result<()> {
+        ensure!(
+            self.broker_id == config.broker_id
+                && self.project == config.project
+                && self.compartment == config.compartment
+                && self.policy_revision == config.policy_revision
+                && self.repository == config.repository,
+            "client.json launch bindings have changed; restore the original configuration"
+        );
+        Ok(())
+    }
+}
+
 impl ClientConfig {
+    fn launch_bindings(&self) -> LaunchBindings {
+        LaunchBindings {
+            broker_id: self.broker_id.clone(),
+            project: self.project.clone(),
+            compartment: self.compartment.clone(),
+            policy_revision: self.policy_revision.clone(),
+            repository: self.repository.clone(),
+        }
+    }
+
     fn bindings(&self, lifetime: u64) -> Result<Value> {
         ensure!(
             [
@@ -61,15 +98,10 @@ impl ClientConfig {
             .duration_since(UNIX_EPOCH)?
             .as_secs()
             .saturating_sub(2);
-        Ok(json!({
-            "aud": self.broker_id,
-            "project": self.project,
-            "compartment": self.compartment,
-            "policy_revision": self.policy_revision,
-            "iat": issued_at,
-            "exp": issued_at + lifetime,
-            "repository": self.repository,
-        }))
+        let mut claims = serde_json::to_value(self.launch_bindings())?;
+        claims["iat"] = json!(issued_at);
+        claims["exp"] = json!(issued_at + lifetime);
+        Ok(claims)
     }
 
     fn allocation(&self) -> Result<Value> {
@@ -88,11 +120,14 @@ struct ClientHome {
 }
 
 impl ClientHome {
+    fn signing_key(&self) -> Result<SigningKey> {
+        SigningKey::from_pkcs8_pem(self.read("operator-private.pem", true)?.trim()).map_err(|_| {
+            anyhow::anyhow!("operator-private.pem must contain a PKCS#8 Ed25519 private key")
+        })
+    }
+
     fn sign(&self, claims: Value, kind: &str) -> Result<String> {
-        let key = SigningKey::from_pkcs8_pem(self.read("operator-private.pem", true)?.trim())
-            .map_err(|_| {
-                anyhow::anyhow!("operator-private.pem must contain a PKCS#8 Ed25519 private key")
-            })?;
+        let key = self.signing_key()?;
         let header =
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg":"EdDSA","typ":kind}))?);
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
@@ -170,6 +205,7 @@ impl ClientHome {
     }
 }
 
+#[derive(Clone)]
 struct Dispatcher {
     origin: String,
     authorization: HeaderValue,
@@ -198,14 +234,16 @@ struct Sandbox {
     session_id: Value,
     #[serde(default, deserialize_with = "present_value")]
     resume_from: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    recover_from: Option<String>,
     #[serde(flatten)]
     status: SandboxStatus,
 }
 
-fn present_value<'de, D: serde::Deserializer<'de>>(
+fn present_value<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy)]
@@ -291,12 +329,29 @@ impl Dispatcher {
         })
     }
 
+    fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<Response> {
+        self.client
+            .get(format!("{}{path}", self.origin))
+            .header(AUTHORIZATION, self.authorization.clone())
+            .timeout(timeout)
+            .send()
+    }
+
     fn post(&self, path: &str, body: String) -> reqwest::Result<Response> {
+        self.post_with_timeout(path, body, REQUEST_LIMIT)
+    }
+
+    fn post_with_timeout(
+        &self,
+        path: &str,
+        body: String,
+        timeout: Duration,
+    ) -> reqwest::Result<Response> {
         self.client
             .post(format!("{}{path}", self.origin))
             .header(AUTHORIZATION, self.authorization.clone())
             .header(http::header::CONTENT_TYPE, "application/json")
-            .timeout(REQUEST_LIMIT)
+            .timeout(timeout)
             .body(body)
             .send()
     }
@@ -313,13 +368,8 @@ impl Dispatcher {
         id: &str,
         timeout: Duration,
         workspace: Option<WorkspaceExpectation<'_>>,
-    ) -> std::result::Result<SandboxStatus, DispatcherError> {
-        let response = self
-            .client
-            .get(format!("{}{SANDBOXES}/{id}", self.origin))
-            .header(AUTHORIZATION, self.authorization.clone())
-            .timeout(timeout)
-            .send();
+    ) -> std::result::Result<Sandbox, DispatcherError> {
+        let response = self.get(&format!("{SANDBOXES}/{id}"), timeout);
         let sandbox: Sandbox = read_response(response)?;
         if sandbox.sandbox_id != id {
             return Err(DispatcherError::MismatchedId);
@@ -327,7 +377,18 @@ impl Dispatcher {
         if let Some(workspace) = workspace {
             workspace.validate(&sandbox)?;
         }
-        Ok(sandbox.status)
+        if let Some(prior) = &sandbox.recover_from
+            && (!matches!(
+                sandbox.status,
+                SandboxStatus::Exited { .. } | SandboxStatus::Expired
+            ) || !sandbox.session_id.as_str().is_some_and(valid_id)
+                || !valid_id(prior)
+                || prior == id
+                || sandbox.resume_from.as_ref().and_then(Value::as_str) != Some(prior))
+        {
+            return Err(DispatcherError::InvalidWorkspaceRecovery);
+        }
+        Ok(sandbox)
     }
 
     fn wait(
@@ -337,6 +398,18 @@ impl Dispatcher {
         wait_running: bool,
         workspace: Option<WorkspaceExpectation<'_>>,
     ) -> Result<SandboxStatus> {
+        Ok(self
+            .wait_sandbox(id, limit, wait_running, workspace)?
+            .status)
+    }
+
+    fn wait_sandbox(
+        &self,
+        id: &str,
+        limit: Duration,
+        wait_running: bool,
+        workspace: Option<WorkspaceExpectation<'_>>,
+    ) -> Result<Sandbox> {
         let deadline = Instant::now() + limit;
         let mut retries = 0;
         loop {
@@ -346,9 +419,13 @@ impl Dispatcher {
                 "timed out waiting for sandbox {id}; use ap sandbox {id} to check again"
             );
             match self.inspect(id, remaining.min(REQUEST_LIMIT), workspace) {
-                Ok(SandboxStatus::Starting) => retries = 0,
-                Ok(SandboxStatus::Running) if wait_running => retries = 0,
-                Ok(status) => return Ok(status),
+                Ok(sandbox)
+                    if matches!(sandbox.status, SandboxStatus::Starting)
+                        || (wait_running && matches!(sandbox.status, SandboxStatus::Running)) =>
+                {
+                    retries = 0
+                }
+                Ok(sandbox) => return Ok(sandbox),
                 Err(error) if retries < MAX_POLL_RETRIES && error.is_retryable() => retries += 1,
                 Err(error) => return Err(error.for_operation("status lookup")),
             }
@@ -417,6 +494,7 @@ enum DispatcherError {
     MismatchedId,
     MismatchedSession,
     MismatchedPredecessor,
+    InvalidWorkspaceRecovery,
 }
 
 impl DispatcherError {
@@ -458,7 +536,8 @@ impl DispatcherError {
             | Self::InvalidJson
             | Self::MismatchedId
             | Self::MismatchedSession
-            | Self::MismatchedPredecessor => false,
+            | Self::MismatchedPredecessor
+            | Self::InvalidWorkspaceRecovery => false,
         }
     }
 
@@ -482,6 +561,9 @@ impl DispatcherError {
             }
             Self::MismatchedPredecessor => {
                 anyhow::anyhow!("Dispatcher returned a mismatched workspace resume_from")
+            }
+            Self::InvalidWorkspaceRecovery => {
+                anyhow::anyhow!("Dispatcher returned an invalid workspace recover_from")
             }
         }
     }
@@ -612,7 +694,7 @@ pub fn sandbox(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
     let status = dispatcher
         .inspect(id, REQUEST_LIMIT, None)
         .map_err(|error| error.for_operation("status lookup"))?;
-    report(id, status)
+    report(id, status.status)
 }
 
 #[cfg(test)]
