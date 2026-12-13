@@ -63,6 +63,8 @@ struct Launch {
 struct Sandbox {
     sandbox_id: String,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_ready: Option<bool>,
     #[serde(flatten)]
     output: Option<Output>,
 }
@@ -118,6 +120,11 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
     Ok(Json(Sandbox {
         sandbox_id: id,
         status,
+        workspace_ready: if is_workspace && status == "exited" {
+            Some(job.join("ready").try_exists().map_err(internal)?)
+        } else {
+            None
+        },
         output: result.map(|r| r.output),
     }))
 }

@@ -840,10 +840,13 @@ fn pending_wake_blocks_stale_archive_and_another_wake_until_its_vm_stops() {
         .parse::<i32>()
         .unwrap();
     lifecycle(&server, ID, "archive", 409);
-    assert_eq!(
-        unsafe { libc::kill(workspace_supervisor(&server, WAKE) as i32, libc::SIGKILL) },
-        0
-    );
+    let supervisor = workspace_supervisor(&server, WAKE) as i32;
+    assert_eq!(unsafe { libc::kill(supervisor, libc::SIGKILL) }, 0);
+    let start = Instant::now();
+    while !process_state(supervisor).trim().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
     server.request_for(TOKEN, WAKE, None, 503);
     lifecycle(&server, ID, "archive", 409);
     assert!(!process_state(vmm).trim().is_empty());
@@ -885,7 +888,7 @@ fn expired_ready_workspace_has_one_terminal_result_and_can_be_recovered() {
     let terminal = workspace_result(&server, ID);
     assert_eq!(
         terminal,
-        json!({"sandbox_id":ID,"status":"exited","exit_code":125,"stdout":"","stderr":"compute lease expired"})
+        json!({"sandbox_id":ID,"status":"exited","workspace_ready":true,"exit_code":125,"stdout":"","stderr":"compute lease expired"})
     );
     assert_eq!(
         server.request(TOKEN, Some(&signed), 200)["status"],
@@ -931,7 +934,9 @@ fn failed_fresh_checkout_reclaims_workspace_disk_but_failed_resume_keeps_it() {
         Some(&server.sign(&workspace_lease(WAKE, Some(ID), 30))),
         200,
     );
-    assert_eq!(workspace_result(&server, WAKE)["exit_code"], 125);
+    let failed = workspace_result(&server, WAKE);
+    assert_eq!(failed["exit_code"], 125);
+    assert_eq!(failed["workspace_ready"], false);
     assert_eq!(
         fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
         "unpushed edits\n"

@@ -210,10 +210,7 @@ fn remove_disk(dir: &Path, lock: &File, state: &engine::State, intent: &Path) ->
             if error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-                && intent.try_exists()? =>
-        {
-            ()
-        }
+                && intent.try_exists()? => {}
         Err(error) => return Err(error),
     }
     durable(lock)?;
