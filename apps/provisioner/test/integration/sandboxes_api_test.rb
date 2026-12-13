@@ -184,6 +184,23 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     assert_equal 1, SandboxOperation.count
   end
 
+  test "cancel rejects a runtime receipt encoded as UTF-16LE" do
+    receipt = {sandbox_id: SANDBOX_ID, status: "running"}
+    utf16_reply = ->(client) do
+      body = JSON.generate(receipt).encode(Encoding::UTF_16LE)
+      client.write("HTTP/1.1 200 Response\r\nContent-Type: application/json; charset=utf-16le\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n", body.b)
+    end
+    serve([200, receipt], utf16_reply)
+    submit
+    assert_response :ok
+    received_request
+
+    submit_cancel(cancel_grant)
+    assert_response :bad_gateway
+    assert_equal({"error" => "invalid_runtime_response"}, response.parsed_body)
+    assert_equal "POST /v1/sandboxes/#{SANDBOX_ID}/cancel HTTP/1.1", received_request.first
+  end
+
   test "does not forward a lease that expires while claiming dispatch" do
     freeze_time
     now = Time.now.to_i

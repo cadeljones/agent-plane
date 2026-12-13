@@ -57,8 +57,10 @@ class SandboxesController < OperatorController
 
     SandboxLifecycle.verify_cancel!(@launch_token, configuration, operation)
     result = broker.cancel(operation.sandbox_id, @launch_token)
-    result["status"] = "exited" if operation.record_result!(result)["status"] == "exited"
-    render json: result
+    snapshot = operation.record_result!(result)
+    raise BrokerClient::Unconfirmed unless BrokerClient::CANCEL_STATUSES.include?(snapshot["status"])
+
+    render json: snapshot.slice("sandbox_id", "status")
   end
 
   def index

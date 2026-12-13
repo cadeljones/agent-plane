@@ -570,6 +570,29 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "cancel does not report running after GET observes lease expiry" do
+    with_broker do
+      reply 200, sandbox("running")
+      submit(sign)
+      assert_response :ok
+      @broker_requests.pop(true)
+
+      reply 200, sandbox("expired")
+      get "#{PATH}/#{SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal sandbox("expired"), response.parsed_body
+      @broker_requests.pop(true)
+
+      token = signed_lifecycle("cancel", lifecycle_claims.except("session_id"))
+      reply 200, sandbox("running")
+      submit_lifecycle("cancel", token)
+      assert_response :bad_gateway
+      assert_equal({"error" => "broker_unconfirmed"}, response.parsed_body)
+      assert_equal sandbox("expired"), SandboxOperation.sole.snapshot
+      assert_forwarded("#{PATH}/#{SANDBOX_ID}/cancel", token)
+    end
+  end
+
   test "cancel rejects non-200 or malformed Broker receipts before updating status" do
     with_broker do
       reply 200, sandbox("running")
