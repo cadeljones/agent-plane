@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -192,8 +193,12 @@ func (f *fixture) connectRuntime(t *testing.T) *tls.Conn {
 
 func (f *fixture) startRuntime(t *testing.T, handler http.Handler) net.Conn {
 	t.Helper()
+	return f.startRuntimeWithServer(t, &http2.Server{MaxConcurrentStreams: 10}, handler)
+}
+
+func (f *fixture) startRuntimeWithServer(t *testing.T, server *http2.Server, handler http.Handler) net.Conn {
+	t.Helper()
 	c := f.connectRuntime(t)
-	server := &http2.Server{}
 	go server.ServeConn(c, &http2.ServeConnOpts{Handler: handler})
 	return c.NetConn()
 }
@@ -287,7 +292,7 @@ func TestRegistryDuplexAndStreamLimit(t *testing.T) {
 			t.Fatalf("echo = %q, %v", got, err)
 		}
 	}
-	for i := 1; i < maxStreams; i++ {
+	for i := 1; i < 8; i++ {
 		dialRoute(t, f.registry)
 	}
 	if _, err := f.registry.Dial(t.Context(), testID); !errors.Is(err, ErrStreamLimit) {
@@ -302,6 +307,207 @@ func TestRegistryDuplexAndStreamLimit(t *testing.T) {
 		t.Fatal("closing gateway stream did not close upload at runtime")
 	}
 	dialRoute(t, f.registry)
+}
+
+func TestRegistryQueuesAtHTTP2StreamLimit(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Minute, nil)
+	f.startRuntimeWithServer(t, &http2.Server{MaxConcurrentStreams: 1}, http.HandlerFunc(echo))
+	first := dialRoute(t, f.registry).(*stream)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	opened := make(chan error, 1)
+	go func() {
+		c, err := f.registry.Dial(ctx, testID)
+		if c != nil {
+			c.Close()
+		}
+		opened <- err
+	}()
+	for first.route.client.State().StreamsPending == 0 {
+		select {
+		case err := <-opened:
+			t.Fatalf("dial returned before HTTP/2 slot was available: %v", err)
+		case <-ctx.Done():
+			t.Fatal("dial did not wait for an HTTP/2 slot")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	first.Close()
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatalf("queued dial: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("queued dial did not finish")
+	}
+}
+
+func TestRegistryCloseResetsFlowControlledStream(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Minute, nil)
+	stalled := make(chan struct{})
+	reset := make(chan struct{})
+	var count atomic.Int32
+	f.startRuntimeWithServer(t, &http2.Server{
+		MaxConcurrentStreams: 10, MaxUploadBufferPerStream: 16 << 10,
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if count.Add(1) != 1 {
+			echo(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		if _, err := io.ReadFull(r.Body, make([]byte, 1)); err != nil {
+			return
+		}
+		close(stalled)
+		<-r.Context().Done()
+		close(reset)
+	}))
+	c := dialRoute(t, f.registry)
+	if err := c.SetWriteDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.Write(make([]byte, 1<<20)); n < 16<<10 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("upload did not stall after sending a stream window: %d bytes, %v", n, err)
+	}
+	select {
+	case <-stalled:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not start reading the upload")
+	}
+	c.Close()
+	select {
+	case <-reset:
+	case <-time.After(time.Second):
+		t.Fatal("closing gateway stream did not reset the stalled HTTP/2 stream")
+	}
+	requireEcho(t, dialRoute(t, f.registry))
+}
+
+func TestRegistryReservesDownloadWindowAcrossStreams(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, time.Minute, nil)
+	const blocked = 7
+	var count atomic.Int32
+	fill := make(chan struct{})
+	filled := make(chan error, blocked)
+	f.startRuntime(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if count.Add(1) > blocked {
+			echo(w, r)
+			return
+		}
+		controller := http.NewResponseController(w)
+		if _, err := w.Write(make([]byte, 4<<10)); err != nil {
+			filled <- err
+			return
+		}
+		if err := controller.Flush(); err != nil {
+			filled <- err
+			return
+		}
+		select {
+		case <-fill:
+		case <-r.Context().Done():
+			return
+		}
+		_, err := w.Write(make([]byte, downloadWindow))
+		if err == nil {
+			err = controller.Flush()
+		}
+		filled <- err
+		<-r.Context().Done()
+	}))
+	for range blocked {
+		c := dialRoute(t, f.registry)
+		if err := c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(fill)
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for range blocked {
+		select {
+		case err := <-filled:
+			if err != nil {
+				t.Fatalf("fill stream download window: %v", err)
+			}
+		case <-deadline.C:
+			t.Fatal("unread downloads exhausted the connection window")
+		}
+	}
+	requireEcho(t, dialRoute(t, f.registry))
+}
+
+func requireEcho(t *testing.T, c net.Conn) {
+	t.Helper()
+	if err := c.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("preview")
+	if _, err := c.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("echo = %q, %v", got, err)
+	}
+}
+
+func TestRegistryRejectsExpiredRouteOnIO(t *testing.T) {
+	t.Parallel()
+	for _, clock := range []string{"wall", "monotonic"} {
+		for _, operation := range []string{"dial", "read", "write"} {
+			t.Run(clock+"/"+operation, func(t *testing.T) {
+				t.Parallel()
+				f := newFixture(t, time.Minute, nil)
+				f.startRuntime(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, "buffered")
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}))
+				c := dialRoute(t, f.registry).(*stream)
+				if err := c.SetDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+				c.route.expiryMu.Lock()
+				if clock == "wall" {
+					c.route.expiry.wall = time.Now().Add(-time.Second).Round(0)
+				} else {
+					c.route.expiry.deadline = time.Now().Add(-time.Second)
+				}
+				c.route.expiryMu.Unlock()
+				var err error
+				var n int
+				switch operation {
+				case "dial":
+					var opened net.Conn
+					opened, err = f.registry.Dial(t.Context(), testID)
+					if opened != nil {
+						opened.Close()
+						t.Fatal("dial opened a stream after expiry")
+					}
+				case "read":
+					n, err = c.Read(make([]byte, 1))
+				case "write":
+					n, err = c.Write([]byte("expired"))
+				}
+				if n != 0 || !errors.Is(err, ErrRouteUnavailable) {
+					t.Fatalf("%s after expiry: %d bytes, %v", operation, n, err)
+				}
+				requireRouteClosed(t, f.registry, c, time.Second)
+			})
+		}
+	}
 }
 
 func TestRegistryRejectsPeerLeaseAndDuplicate(t *testing.T) {
@@ -459,6 +665,9 @@ func TestRegistryRefreshThenRevoke(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	c := dialRoute(t, f.registry)
+	for i := 1; i < 8; i++ {
+		dialRoute(t, f.registry)
+	}
 	select {
 	case token := <-pulses:
 		pub := f.key.Public().(ed25519.PublicKey)
@@ -480,7 +689,7 @@ func TestRegistryRefreshThenRevoke(t *testing.T) {
 
 func requireRouteClosed(t *testing.T, r *Registry, c net.Conn, within time.Duration) {
 	t.Helper()
-	if err := c.SetReadDeadline(time.Now().Add(within)); err != nil {
+	if err := c.SetReadDeadline(time.Now().Add(within)); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatal(err)
 	}
 	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, ErrRouteUnavailable) {

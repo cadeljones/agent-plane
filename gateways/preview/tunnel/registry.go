@@ -25,6 +25,7 @@ const (
 	maxHandshakes    = 8
 	maxRoutes        = 64
 	maxStreams       = 8
+	downloadWindow   = 64 << 10
 	handshakeTimeout = 5 * time.Second
 	streamTimeout    = 5 * time.Second
 	pulseInterval    = 4 * time.Second
@@ -63,6 +64,18 @@ type route struct {
 	ready   chan struct{}
 	client  *http2.ClientConn
 	streams chan struct{}
+
+	expiryMu sync.Mutex
+	expiry   routeExpiry
+}
+
+type routeExpiry struct {
+	wall     time.Time
+	deadline time.Time
+}
+
+func (e routeExpiry) expired(now time.Time) bool {
+	return !e.wall.IsZero() && (!now.Before(e.wall) || !now.Before(e.deadline))
 }
 
 func NewRegistry(cfg Config) (*Registry, error) {
@@ -96,9 +109,10 @@ func NewRegistry(cfg Config) (*Registry, error) {
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 16 << 10,
 		HTTP2: &http.HTTP2Config{
+			StrictMaxConcurrentRequests:   true,
 			MaxReadFrameSize:              16 << 10,
-			MaxReceiveBufferPerConnection: 256 << 10,
-			MaxReceiveBufferPerStream:     64 << 10,
+			MaxReceiveBufferPerConnection: (maxStreams + 1) * downloadWindow,
+			MaxReceiveBufferPerStream:     downloadWindow,
 			WriteByteTimeout:              pulseTimeout,
 		},
 	})
@@ -116,7 +130,7 @@ func (r *Registry) Active(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rt := r.routes[id]
-	if rt == nil || rt.ctx.Err() != nil {
+	if rt == nil || rt.availability() != nil {
 		return false
 	}
 	select {
@@ -223,10 +237,10 @@ func (r *Registry) register(raw net.Conn, releaseHandshake func()) {
 	initialCtx, endInitial := context.WithDeadline(handshakeCtx, time.Unix(claims.Expires, 0))
 	pulse, expires, err := r.pulse(initialCtx, lease, claims)
 	endInitial()
-	if err != nil {
+	if err != nil || !rt.setExpiry(expires) {
 		return
 	}
-	expiry := expiryTimer(rt, expires)
+	expiry := expiryTimer(rt, expires.deadline)
 	defer func() { expiry.Stop() }()
 	if err := writeFrame(conn, pulse); err != nil {
 		return
@@ -240,7 +254,7 @@ func (r *Registry) register(raw net.Conn, releaseHandshake func()) {
 	}
 	endHandshake()
 
-	if ctx.Err() != nil || !time.Now().Before(expires) {
+	if rt.availability() != nil {
 		return
 	}
 	rt.client = client
@@ -259,56 +273,92 @@ func (r *Registry) register(raw net.Conn, releaseHandshake func()) {
 				cancel(fmt.Errorf("%w: pulse refresh failed", ErrRouteUnavailable))
 				return
 			}
-			if !expiry.Stop() || !time.Now().Before(expires) {
+			if !expiry.Stop() || !rt.setExpiry(until) {
 				return
 			}
 			expires = until
-			expiry = expiryTimer(rt, expires)
+			expiry = expiryTimer(rt, expires.deadline)
 		}
 	}
 }
 
-func expiryTimer(rt *route, expires time.Time) *time.Timer {
-	return time.AfterFunc(time.Until(expires), func() {
-		rt.cancel(fmt.Errorf("%w: pulse expired", ErrRouteUnavailable))
-	})
+func (rt *route) setExpiry(expires routeExpiry) bool {
+	rt.expiryMu.Lock()
+	defer rt.expiryMu.Unlock()
+	now := time.Now()
+	if rt.checkExpiryLocked(now) != nil || expires.expired(now) {
+		return false
+	}
+	rt.expiry = expires
+	return true
 }
 
-func (r *Registry) pulse(ctx context.Context, lease string, claims leaseClaims) (string, time.Time, error) {
+func (rt *route) availability() error {
+	rt.expiryMu.Lock()
+	defer rt.expiryMu.Unlock()
+	return rt.checkExpiryLocked(time.Now())
+}
+
+func (rt *route) checkExpiryLocked(now time.Time) error {
+	if rt.expiry.expired(now) {
+		rt.expire()
+	}
+	return context.Cause(rt.ctx)
+}
+
+func (rt *route) expire() {
+	rt.cancel(fmt.Errorf("%w: pulse expired", ErrRouteUnavailable))
+}
+
+func expiryTimer(rt *route, deadline time.Time) *time.Timer {
+	return time.AfterFunc(time.Until(deadline), rt.expire)
+}
+
+func (r *Registry) pulse(ctx context.Context, lease string, claims leaseClaims) (string, routeExpiry, error) {
 	if err := ctx.Err(); err != nil {
-		return "", time.Time{}, err
+		return "", routeExpiry{}, err
 	}
 	pulse, err := r.config.Pulse(ctx, lease)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", routeExpiry{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return "", time.Time{}, err
+		return "", routeExpiry{}, err
 	}
-	expires, err := verifyPulse(pulse, r.config.BrokerPublicKey, r.config.HostID, lease, claims, time.Now())
-	return pulse, expires, err
+	now := time.Now()
+	wall, err := verifyPulse(pulse, r.config.BrokerPublicKey, r.config.HostID, lease, claims, now)
+	if err != nil {
+		return "", routeExpiry{}, err
+	}
+	return pulse, routeExpiry{wall: wall, deadline: now.Add(wall.Sub(now))}, nil
 }
 
-func (r *Registry) refresh(rt *route, lease string, claims leaseClaims, expires time.Time) (time.Time, error) {
-	ctx, cancel := context.WithDeadline(rt.ctx, minTime(expires, time.Now().Add(pulseTimeout)))
+func (r *Registry) refresh(rt *route, lease string, claims leaseClaims, expires routeExpiry) (routeExpiry, error) {
+	if err := rt.availability(); err != nil {
+		return routeExpiry{}, err
+	}
+	ctx, cancel := context.WithDeadline(rt.ctx, minTime(expires.deadline, time.Now().Add(pulseTimeout)))
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { rt.cancel(ErrRouteUnavailable) })
 	defer stop()
 	pulse, until, err := r.pulse(ctx, lease, claims)
 	if err != nil {
-		return time.Time{}, err
+		return routeExpiry{}, err
+	}
+	if err := rt.availability(); err != nil {
+		return routeExpiry{}, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+serverName+"/v1/pulse", strings.NewReader(pulse))
 	if err != nil {
-		return time.Time{}, err
+		return routeExpiry{}, err
 	}
 	response, err := rt.client.RoundTrip(request)
 	if err != nil {
-		return time.Time{}, err
+		return routeExpiry{}, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusNoContent || !time.Now().Before(until) || !stop() || ctx.Err() != nil {
-		return time.Time{}, ErrRouteUnavailable
+	if response.StatusCode != http.StatusNoContent || !stop() || ctx.Err() != nil {
+		return routeExpiry{}, ErrRouteUnavailable
 	}
 	return until, nil
 }
