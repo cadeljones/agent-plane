@@ -1,6 +1,7 @@
 use crate::{
     client,
-    hosted::{Hosted, RUNTIME_HOST_KEY},
+    hosted::{Hosted, Models, RUNTIME_HOST_KEY},
+    inference::{GATEWAY_SOCKET, GATEWAY_TOKEN, Inference},
     nomad::Appliance,
     worker::{Enrollment, Worker},
 };
@@ -25,6 +26,7 @@ use uuid::Uuid;
 mod tests;
 
 const ROLES: [&str; 4] = ["runtime", "provisioner", "broker", "dispatcher"];
+const INFERENCE_ROLES: [&str; 5] = ["runtime", "provisioner", "broker", "model", "dispatcher"];
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const CLIENT_FILES: [&str; 3] = ["operator.token", "operator-private.pem", "client.json"];
 const BOOT: &str = r#"require "json"
@@ -35,6 +37,7 @@ exec("bundle", "exec", "puma", "-C", "-", "-b", "unix:///tmp/http.sock")"#;
 pub struct Services {
     dir: PathBuf,
     placement: Placement,
+    inference: Option<Inference>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -121,15 +124,45 @@ impl Services {
             );
             Placement::Local
         };
-        Ok(Some(Self { dir, placement }))
+        let inference = Inference::load(&dir)?;
+        if let Some(inference) = &inference {
+            inference.validate_models(Models::load(&dir)?.as_ref())?;
+            Self::validate_inference_paths(&dir, &placement)?;
+        }
+        Ok(Some(Self {
+            dir,
+            placement,
+            inference,
+        }))
     }
 
     fn roles(&self) -> &'static [&'static str] {
         if matches!(self.placement, Placement::Worker) {
             &ROLES[..1]
+        } else if self.inference.is_some() {
+            &INFERENCE_ROLES
         } else {
             &ROLES
         }
+    }
+
+    fn validate_inference_paths(dir: &Path, placement: &Placement) -> Result<()> {
+        ensure!(
+            !matches!(placement, Placement::Worker),
+            "inference.json belongs on the control appliance"
+        );
+        let path = dir.join(GATEWAY_SOCKET);
+        ensure!(
+            path.as_os_str().len() < 100 && !path.to_string_lossy().contains([':', '$', '%']),
+            "use a short appliance path without :, $ or % for the model gateway socket"
+        );
+        if matches!(placement, Placement::Remote(_)) {
+            ensure!(
+                !path.to_string_lossy().contains('\\'),
+                "worker forwarding paths cannot contain backslashes"
+            );
+        }
+        Ok(())
     }
 
     pub fn verify_worker(&self, enrollment: &Enrollment) -> Result<()> {
@@ -161,7 +194,11 @@ impl Services {
         let placement = Placement::Worker;
         write(&stage.join("placement.json"), json!(placement))?;
         fs::rename(stage, &dir)?;
-        Ok(Self { dir, placement })
+        Ok(Self {
+            dir,
+            placement,
+            inference: None,
+        })
     }
 
     pub fn install(root: &Path, bundle: &Path, repo: &str, worker: Option<Worker>) -> Result<Self> {
@@ -184,21 +221,24 @@ impl Services {
         fs::create_dir(stage.join("runtime"))?;
         fs::create_dir(stage.join("machines"))?;
         let hosted = Hosted::generate(bundle)?;
-        let placement = match worker {
-            Some(worker) => {
-                if let Some(hosted) = &hosted {
-                    hosted.save_models(stage)?;
-                }
-                Placement::Remote(worker)
+        let inference = Inference::load(bundle)?;
+        let placement = worker.map_or(Placement::Local, Placement::Remote);
+        if let Some(inference) = &inference {
+            inference.validate_models(hosted.as_ref().map(|hosted| &hosted.models))?;
+            Self::validate_inference_paths(&dir, &placement)?;
+            stage_artifact(bundle, stage, "model")?;
+        }
+        if matches!(placement, Placement::Local) {
+            stage_artifact(bundle, stage, "runtime")?;
+            if let Some(hosted) = &hosted {
+                hosted.install_runtime(bundle, stage)?;
             }
-            None => {
-                stage_artifact(bundle, stage, "runtime")?;
-                if let Some(hosted) = &hosted {
-                    hosted.install_runtime(bundle, stage)?;
-                }
-                Placement::Local
-            }
-        };
+        }
+        if (inference.is_some() || matches!(placement, Placement::Remote(_)))
+            && let Some(hosted) = &hosted
+        {
+            hosted.save_models(stage)?;
+        }
         write(&stage.join("placement.json"), json!(placement))?;
         for role in &ROLES[1..] {
             stage_artifact(bundle, stage, role)?;
@@ -258,6 +298,20 @@ impl Services {
         if let Some(hosted) = &hosted {
             hosted.configure_broker(stage, &mut broker_settings)?;
         }
+        if let Some(inference) = &inference {
+            let gateway_token = token();
+            ensure!(
+                ![
+                    operator_token.as_str(),
+                    dispatcher_token.as_str(),
+                    broker_token.as_str(),
+                    provisioner_token.as_str(),
+                ]
+                .contains(&gateway_token.as_str()),
+                "gateway token collided with another service token"
+            );
+            inference.configure(stage, &mut broker_settings, &gateway_token)?;
+        }
         write(&broker.join("settings.json"), broker_settings)?;
         let mut dispatcher_settings = json!({
                 "SECRET_KEY_BASE":token(),"DISPATCHER_DATA_DIR":"/data","DISPATCHER_OPERATOR_TOKEN":operator_token,
@@ -270,28 +324,49 @@ impl Services {
         }
         write(&dispatcher.join("settings.json"), dispatcher_settings)?;
         fs::rename(stage, &dir)?;
-        Ok(Self { dir, placement })
+        Ok(Self {
+            dir,
+            placement,
+            inference,
+        })
     }
 
     fn socket(&self, role: &str) -> PathBuf {
-        if role == "runtime" {
-            self.dir.join("runtime/runtime.sock")
-        } else {
-            self.dir.join(format!("{role}.sock"))
+        match role {
+            "runtime" => self.dir.join("runtime/runtime.sock"),
+            "model" => self.dir.join(GATEWAY_SOCKET),
+            _ => self.dir.join(format!("{role}.sock")),
         }
     }
 
-    fn job(&self, index: usize, node: Uuid) -> Value {
-        let role = ROLES[index];
+    fn job(&self, role: &str, node: Uuid) -> Value {
         let dir = &self.dir;
         let id = format!("ap-{role}");
-        let config = if index == 0 {
+        let config = if role == "runtime" {
             match &self.placement {
-                Placement::Remote(worker) => worker.tunnel(&self.socket("runtime")),
+                Placement::Remote(worker) => worker.tunnel(
+                    &self.socket("runtime"),
+                    self.inference
+                        .as_ref()
+                        .map(|_| self.socket("model"))
+                        .as_deref(),
+                ),
                 _ => json!({"command":dir.join("ap-runtime"),"args":[dir.join("runtime")]}),
             }
         } else {
-            let dep = ROLES[index - 1];
+            let model = role == "model";
+            let (dep, listener) = match role {
+                "provisioner" => ("runtime", "/tmp/http.sock"),
+                "broker" => ("provisioner", "/tmp/http.sock"),
+                "dispatcher" => ("broker", "/tmp/http.sock"),
+                "model" => ("broker", "/tmp/gateway.sock"),
+                _ => unreachable!(),
+            };
+            let volume = if model {
+                "/config:ro:uid=1000,gid=0"
+            } else {
+                "/config:ro"
+            };
             let mut args = json!([
                 "machine",
                 "run",
@@ -302,21 +377,34 @@ impl Services {
                 "--cpus",
                 "1",
                 "--mem",
-                "512",
+                if model { "768" } else { "512" },
                 "--storage",
                 "2",
                 "--overlay",
                 "2",
                 "--volume",
-                format!("{}/config:/config:ro", dir.join(role).display()),
-                "--volume",
-                format!("{}/data:/data:rw", dir.join(role).display()),
+                format!("{}/config:{volume}", dir.join(role).display()),
                 "--mount-socket",
                 format!("{}:/tmp/{dep}.sock", self.socket(dep).display()),
                 "--expose-socket",
-                format!("/tmp/http.sock:{}", self.socket(role).display())
+                format!("{listener}:{}", self.socket(role).display())
             ]);
             let args = args.as_array_mut().unwrap();
+            if model {
+                args.push(json!("--no-workspace"));
+            } else {
+                args.extend([
+                    json!("--volume"),
+                    json!(format!("{}/data:/data:rw", dir.join(role).display())),
+                ]);
+            }
+            if role == "broker"
+                && let Some(inference) = &self.inference
+            {
+                for host in &inference.hosts {
+                    args.extend([json!("--allow-host"), json!(host)]);
+                }
+            }
             if role == "dispatcher" && dir.join(crate::hosted::BROKER_HOST_KEY).is_file() {
                 args.extend([
                     json!("--mount-socket"),
@@ -326,14 +414,18 @@ impl Services {
                     )),
                 ]);
             }
-            args.extend(["--", "ruby", "-e", BOOT].map(Value::from));
+            if model {
+                args.extend(["--", "/app/gateway"].map(Value::from));
+            } else {
+                args.extend(["--", "ruby", "-e", BOOT].map(Value::from));
+            }
             json!({"command":dir.parent().unwrap().join("runtime/smolvm"),"args":args})
         };
         json!({"ID":id,"Name":id,"Type":"service","Datacenters":["dc1"],
         "Constraints":[{"LTarget":"${node.unique.id}","Operand":"=","RTarget":node}],
         "TaskGroups":[{"Name":role,"Count":1,"Tasks":[{
             "Name":role,"Driver":"raw_exec","Config":config,"Env":{"HOME":dir},
-            "Resources":{"CPU":100,"MemoryMB":if index==0 {128}else{640}},
+            "Resources":{"CPU":100,"MemoryMB":match role { "runtime" => 128, "model" => 896, _ => 640 } },
             "KillTimeout":10_000_000_000u64
         }]}]})
     }
@@ -341,6 +433,7 @@ impl Services {
     fn check(&self, role: &str, wait: Duration) -> Result<()> {
         let token = match role {
             "runtime" => fs::read_to_string(self.dir.join("runtime/provisioner.token"))?,
+            "model" => fs::read_to_string(self.dir.join(GATEWAY_TOKEN))?,
             _ => {
                 let key = match role {
                     "provisioner" => "PROVISIONER_BROKER_TOKEN",
@@ -363,11 +456,18 @@ impl Services {
             .timeout(Duration::from_secs(2))
             .build()?;
         let deadline = Instant::now() + wait;
-        let url = "http://localhost/v1/sandboxes/00000000000000000000000000000000";
+        let (url, expected) = if role == "model" {
+            ("http://localhost/health", 204)
+        } else {
+            (
+                "http://localhost/v1/sandboxes/00000000000000000000000000000000",
+                404,
+            )
+        };
         loop {
             let reply = client.get(url).bearer_auth(&token).send();
             match reply {
-                Ok(r) if r.status() == 404 => {
+                Ok(r) if r.status() == expected => {
                     ensure!(
                         client.get(url).send()?.status() == 401,
                         "{role} did not require a service identity"
@@ -401,12 +501,15 @@ impl Services {
             }
         }
         if let Placement::Remote(worker) = &self.placement {
+            if self.inference.is_some() {
+                worker.check_streamlocal_unlink(&self.dir)?;
+            }
             worker.enroll(&self.dir)?;
         }
-        for (i, &role) in self.roles().iter().enumerate() {
+        for &role in self.roles() {
             if !appliance.registered(&format!("ap-{role}"))? {
                 let spec = self.dir.join(format!("{role}.json"));
-                write(&spec, self.job(i, node))?;
+                write(&spec, self.job(role, node))?;
                 appliance.job(&[
                     "run",
                     "-detach",
@@ -428,7 +531,7 @@ impl Services {
     ) -> Result<()> {
         ensure!(
             self.roles().contains(&role),
-            "expected dispatcher, broker, provisioner or runtime"
+            "expected dispatcher, broker, provisioner, runtime or a configured model gateway"
         );
         if role == "runtime" {
             ensure!(
