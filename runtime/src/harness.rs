@@ -66,6 +66,7 @@ struct Bootstrap {
     model_token: String,
     tool_token: Option<String>,
     workspace_token: Option<String>,
+    handoff_key: Option<String>,
 }
 
 impl Grant {
@@ -131,10 +132,12 @@ impl Grant {
         let mut tokens = vec![&identity.pane_token, &identity.model_token];
         tokens.extend(identity.tool_token.iter());
         tokens.extend(identity.workspace_token.iter());
+        tokens.extend(identity.handoff_key.iter());
         ensure!(
             identity.generation > 0
                 && identity.tool_token.is_some() == bound
                 && identity.workspace_token.is_some() == bound
+                && identity.handoff_key.is_some() == bound
                 && tokens
                     .iter()
                     .all(|s| s.len() == 86 && URL_SAFE_NO_PAD.decode(s).is_ok()),
@@ -143,7 +146,7 @@ impl Grant {
         tokens.sort_unstable();
         tokens.dedup();
         ensure!(
-            tokens.len() == if bound { 4 } else { 2 },
+            tokens.len() == if bound { 5 } else { 2 },
             "overlapping session credentials"
         );
         Ok(identity)
@@ -444,20 +447,22 @@ async fn run(
         grant.sandbox_id.as_ref(),
         identity.workspace_token,
         identity.tool_token,
+        identity.handoff_key,
     ) {
-        (Some(id), Some(workspace_token), Some(tool_token)) => {
-            let endpoint =
-                workspace::endpoint(id, &grant.session_id, &grant.project, &grant.compartment)?;
+        (Some(id), Some(workspace_token), Some(tool_token), Some(handoff_key)) => {
+            let binding =
+                workspace::bind(id, &grant.session_id, &grant.project, &grant.compartment)?;
             fs::write(settings.join("session.token"), &tool_token)?;
             Some(relay::tools(
                 &mut vm,
                 sockets.path(),
-                endpoint,
+                binding,
                 workspace_token,
                 tool_token,
+                handoff_key,
             )?)
         }
-        (None, None, None) => None,
+        (None, None, None, None) => None,
         _ => bail!("invalid sandbox binding"),
     };
     if job.join("suspend").try_exists()? {

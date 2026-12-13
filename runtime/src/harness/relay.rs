@@ -1,4 +1,5 @@
 use super::Grant;
+use crate::{lease, workspace};
 use anyhow::Result;
 use axum::{
     body::{Body, Bytes},
@@ -8,10 +9,13 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{body::Incoming, client::conn::http1, server, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use sha2::{Sha256, Sha512};
 use std::{
     convert::Infallible,
     future::Future,
@@ -74,11 +78,64 @@ impl Drop for Listener {
 }
 
 struct Route {
-    socket: PathBuf,
+    target: Target,
     path: String,
-    token: String,
-    incoming: Option<String>,
     permits: Semaphore,
+}
+
+enum Target {
+    Model {
+        socket: PathBuf,
+        harness: String,
+        route: &'static str,
+        model: String,
+        secret: String,
+    },
+    Tools {
+        binding: Box<workspace::Binding>,
+        original: String,
+        incoming: String,
+        handoff_key: String,
+    },
+}
+
+impl Target {
+    fn destination(&self) -> Result<(PathBuf, String)> {
+        match self {
+            Self::Model {
+                socket,
+                harness,
+                route,
+                model,
+                secret,
+            } => {
+                let issued = lease::now()?;
+                let mut nonce = [0u8; 16];
+                getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("nonce unavailable"))?;
+                let nonce = format!("{:032x}", u128::from_be_bytes(nonce));
+                let message =
+                    format!("ap-model-request-v1\n{harness}\n{route}\n{model}\n{issued}\n{nonce}");
+                let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;
+                mac.update(message.as_bytes());
+                let proof = format!("v1.{issued}.{nonce}.{:x}", mac.finalize().into_bytes());
+                Ok((socket.clone(), proof))
+            }
+            Self::Tools {
+                binding,
+                original,
+                handoff_key,
+                ..
+            } => {
+                let (socket, successor) = binding.current()?;
+                let Some(id) = successor else {
+                    return Ok((socket, original.clone()));
+                };
+                let mut mac = Hmac::<Sha512>::new_from_slice(handoff_key.as_bytes())?;
+                mac.update(format!("ap-workspace-v1:{id}").as_bytes());
+                Ok((socket, URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())))
+            }
+        }
+    }
 }
 
 pub fn authorized(headers: &HeaderMap, expected: &str) -> bool {
@@ -160,10 +217,8 @@ async fn forward<'a>(
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if route
-        .incoming
-        .as_ref()
-        .is_some_and(|token| !authorized(request.headers(), token))
+    if let Target::Tools { incoming, .. } = &route.target
+        && !authorized(request.headers(), incoming)
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -189,7 +244,11 @@ async fn forward<'a>(
             }
         })?
         .to_bytes();
-    send(&route.socket, &route.path, &route.token, body).await
+    let (socket, token) = route
+        .target
+        .destination()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    send(&socket, &route.path, &token, body).await
 }
 
 async fn serve(
@@ -269,10 +328,14 @@ pub fn model(vm: &mut Command, home: &Path, grant: &Grant, token: String) -> Res
         "messages"
     };
     let route = Route {
-        socket: "gateway.sock".into(),
+        target: Target::Model {
+            socket: "gateway.sock".into(),
+            harness: grant.sub.clone(),
+            route: suffix,
+            model: grant.model_id.clone(),
+            secret: token,
+        },
         path: format!("/v1/harnesses/{}/{suffix}", grant.sub),
-        token,
-        incoming: None,
         permits: Semaphore::new(16),
     };
     mount(
@@ -288,15 +351,19 @@ pub fn model(vm: &mut Command, home: &Path, grant: &Grant, token: String) -> Res
 pub fn tools(
     vm: &mut Command,
     home: &Path,
-    socket: PathBuf,
-    token: String,
+    binding: workspace::Binding,
+    original: String,
     incoming: String,
+    handoff_key: String,
 ) -> Result<Listener> {
     let route = Route {
-        socket,
+        target: Target::Tools {
+            binding: Box::new(binding),
+            original,
+            incoming,
+            handoff_key,
+        },
         path: "/v1/tools".into(),
-        token,
-        incoming: Some(incoming),
         permits: Semaphore::new(1),
     };
     mount(vm, home, "sandbox", "/v1/tools", route, 512 * 1024)
@@ -314,10 +381,14 @@ mod tests {
         let target = UnixListener::bind(&upstream).unwrap();
         let listener = UnixListener::bind(dir.path().join("relay")).unwrap();
         let route = Route {
-            socket: upstream,
+            target: Target::Model {
+                socket: upstream,
+                harness: "test".into(),
+                route: "messages",
+                model: "fixture".into(),
+                secret: "upstream-token".into(),
+            },
             path: "/target".into(),
-            token: "upstream-token".into(),
-            incoming: Some("local-token".into()),
             permits: Semaphore::new(1),
         };
         let running = Listener(tokio::spawn(serve(listener, route, "/relay".into(), 16)));
@@ -390,7 +461,8 @@ mod tests {
                 let mut target = BufReader::new(target);
                 let head = headers(&mut target).await;
                 assert!(head.starts_with("POST /target HTTP/1.1\r\n"));
-                assert!(head.contains("authorization: Bearer upstream-token\r\n"));
+                assert!(head.contains("authorization: Bearer v1."));
+                assert!(!head.contains("upstream-token"));
                 let mut upload = [0; 4];
                 target.read_exact(&mut upload).await.unwrap();
                 assert_eq!(&upload, b"test");

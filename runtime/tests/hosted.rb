@@ -66,7 +66,8 @@ def lease(harness, interface, generation)
   @id = SecureRandom.hex(16)
   @pane = encode(SecureRandom.random_bytes(64))
   @model = encode(SecureRandom.random_bytes(64))
-  secrets = {generation: generation, pane_token: @pane, model_token: @model,
+  @handoff = encode(SecureRandom.random_bytes(64))
+  secrets = {generation: generation, pane_token: @pane, model_token: @model, handoff_key: @handoff,
     tool_token: encode(SecureRandom.random_bytes(64)), workspace_token: @workspace}
   cipher = OpenSSL::Cipher.new("aes-256-gcm").encrypt
   cipher.key = @host_key
@@ -126,9 +127,14 @@ def gateway(server, previous)
             name, value = line.split(":", 2)
             headers[name.downcase] = value.strip
           end
-          raise "model identity missing" unless headers["authorization"] == "Bearer #{@model}"
+          proof = headers.fetch("authorization").match(/\ABearer v1\.(\d+)\.([0-9a-f]{32})\.([0-9a-f]{64})\z/)
+          raise "model proof missing" unless proof && (Time.now.to_i - proof[1].to_i).abs < 10
+          message = ["ap-model-request-v1", @id, "chat/completions", "fixture", proof[1], proof[2]].join("\n")
+          raise "invalid proof" unless proof[3] == OpenSSL::HMAC.hexdigest("SHA256", @model, message)
+          raise "reused proof" if @last_proof == proof[2]
+          @last_proof = proof[2]
           body = socket.read(Integer(headers.fetch("content-length")))
-          raise "credential in prompt" if [@workspace, @model, @pane].any? { |secret| body.include?(secret) }
+          raise "credential in prompt" if [@workspace, @model, @pane, @handoff].any? { |secret| body.include?(secret) }
           messages = JSON.generate(JSON.parse(body).fetch("messages"))
           raise "missing resumed context" if previous && !messages.include?(previous)
           if turn.zero?
@@ -170,6 +176,20 @@ def exercise
       start
       wait_for("harnesses/#{@id}", "running")
       request("harnesses/#{@id}/pane", {offset: nil, input: "", eof: false}, token: old, expected: 401)
+      if index.zero?
+        now = Time.now.to_i
+        grant = sign("ap-suspend+jwt", {sub: @sandbox, aud: "lab", iat: now, exp: now + 60})
+        request("sandboxes/#{@sandbox}/suspend", {lease: grant})
+        wait_for("sandboxes/#{@sandbox}", "suspended")
+        replacement = SecureRandom.hex(16)
+        @workspace = encode(OpenSSL::HMAC.digest("SHA512", @handoff, "ap-workspace-v1:#{replacement}"))
+        binding = claims.fetch(:workspace).merge(resume_from: @sandbox, token_sha256: OpenSSL::Digest::SHA256.hexdigest(@workspace))
+        wake = claims.merge(sub: replacement, jti: SecureRandom.hex(16), workspace: binding)
+        request("sandboxes", {lease: sign("JWT", wake)})
+        @sandbox = replacement
+        wait_for("sandboxes/#{@sandbox}", "running")
+        wait_for("harnesses/#{@id}", "running")
+      end
       fixture = gateway(server, previous)
       output = exchange(JSON.generate(type: "prompt", message: "Read README using the remote tool") + "\n")
       Timeout.timeout(70) do
