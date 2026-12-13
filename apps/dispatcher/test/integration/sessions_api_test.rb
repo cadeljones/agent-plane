@@ -120,6 +120,52 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "persists signed on-demand duration without assigning a sandbox and preserves it across replacements" do
+    with_broker do
+      claims = hosted_claims
+      [nil, 0, 3601, 1.0, "60", true].each do |duration|
+        submit(sign_hosted(claims.merge("workspace_seconds" => duration)))
+        assert_response :forbidden
+      end
+      submit(sign_hosted(claims.merge("workspace_seconds" => 1, "sandbox_id" => SANDBOX_ID)))
+      assert_response :forbidden
+      assert_empty HostedPlacement.all
+      assert @broker_requests.empty?
+
+      token = sign_hosted(claims.merge("workspace_seconds" => 3600))
+      reply 200, receipt("running")
+      submit(token)
+      assert_response :ok
+      assert_equal metadata("running").merge("workspace_seconds" => 3600), response.parsed_body
+      assert_forwarded("POST", BROKER_PATH, token)
+      reply 200, receipt("suspended")
+      get "#{PATH}/#{SESSION_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal metadata("suspended").merge("workspace_seconds" => 3600), response.parsed_body
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+
+      wake = claims.merge("jti" => NEXT_OPERATION_ID, "resume_from" => HARNESS_ID)
+      [wake, wake.merge("workspace_seconds" => 1), wake.merge("sandbox_id" => SANDBOX_ID)].each do |change|
+        submit(sign_hosted(change))
+        assert_response :forbidden
+      end
+      assert_equal 1, HostedPlacement.count
+      assert @broker_requests.empty?
+
+      replacement = sign_hosted(wake.merge("workspace_seconds" => 3600))
+      reply 200, receipt("running", id: NEXT_HARNESS_ID)
+      submit(replacement)
+      assert_response :ok
+      assert_forwarded("POST", BROKER_PATH, replacement)
+      get PATH, headers: AUTH
+      expected = metadata("running", id: NEXT_HARNESS_ID).merge("workspace_seconds" => 3600, "resume_from" => HARNESS_ID)
+      assert_equal({"sessions" => [expected], "next_after" => nil}, response.parsed_body)
+      assert_equal [3600, 3600], HostedPlacement.order(:id).pluck(:workspace_seconds)
+      assert_empty SandboxOperation.all
+      assert @broker_requests.empty?
+    end
+  end
+
   test "requires an existing confirmed scoped operator workspace for the signed session and uses broker harness metadata" do
     with_broker do
       claims = hosted_claims.merge("sandbox_id" => SANDBOX_ID, "harness" => "claude", "interface" => "stream-json", "model_id" => "claude-test")
@@ -285,7 +331,7 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
       assert_equal metadata("suspended"), response.parsed_body
       assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
       [wake_claims.merge("model_id" => "local/other"), wake_claims.merge("harness" => "claude"),
-       wake_claims.merge("sandbox_id" => SANDBOX_ID)].each do |updated|
+       wake_claims.merge("sandbox_id" => SANDBOX_ID), wake_claims.merge("workspace_seconds" => 1)].each do |updated|
         submit(sign_hosted(updated))
         assert_response :forbidden
       end

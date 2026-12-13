@@ -6,6 +6,7 @@ class BrokerClient
   COMMAND_STATUSES = %w[starting running expired exited].freeze
   CANCEL_STATUSES = %w[running exited].freeze
   WORKSPACE_STATUSES = %w[starting running suspended archived exited expired].freeze
+  DEMAND_STATUSES = (WORKSPACE_STATUSES - %w[archived]).freeze
   HARNESS_STATUSES = %w[starting running stopping suspended exited expired].freeze
   HARNESS_SUSPEND_STATUSES = %w[stopping suspended exited expired].freeze
   LIFECYCLE_STATUSES = {
@@ -106,6 +107,19 @@ class BrokerClient
   def suspend_harness(harness_id, token)
     harness_result(*submit_launch("#{@harness_uri}/#{harness_id}/suspend", token), expected_id: harness_id,
       allowed_statuses: HARNESS_SUSPEND_STATUSES)
+  end
+
+  def demand_workspace(harness_id, proof)
+    status, body = submit_launch("#{@harness_uri}/#{harness_id}/workspace", proof)
+    raise RequestRejected.new("unknown_harness", 404) if status == 404 && body["error"] == "unknown_harness"
+
+    operation_id, sandbox_id, resume_from = body.values_at("operation_id", "sandbox_id", "resume_from")
+    unless status == 200 && body.keys.sort == %w[operation_id resume_from sandbox_id status] && OperatorJws.id?(operation_id) &&
+        (resume_from.nil? || (OperatorJws.id?(resume_from) && resume_from != sandbox_id))
+      raise Unconfirmed
+    end
+
+    sandbox_result(body, DEMAND_STATUSES).merge("operation_id" => operation_id, "resume_from" => resume_from)
   end
 
   private
