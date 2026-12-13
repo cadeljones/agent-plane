@@ -178,7 +178,6 @@ pub fn valid_boot_id(id: &str) -> bool {
 struct ProcessIdentity {
     pid: i32,
     start: u64,
-    #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unique_id: Option<u64>,
 }
@@ -220,7 +219,6 @@ impl ProcessIdentity {
         Ok(Some(Self {
             pid,
             start,
-            #[cfg(target_os = "macos")]
             unique_id: None,
         }))
     }
@@ -228,11 +226,9 @@ impl ProcessIdentity {
     fn publish(job: &Path, role: &str) -> Result<()> {
         let current = Self::get(std::process::id().try_into()?)?
             .context("missing engine process identity")?;
-        #[cfg(target_os = "macos")]
         let current = if job.join("harness").try_exists()? {
-            let identity = MacProcess::get(current.pid)?.context("missing engine process ID")?;
             Self {
-                unique_id: Some(identity.unique_id),
+                unique_id: harness_process_id(current.pid)?,
                 ..current
             }
         } else {
@@ -261,9 +257,8 @@ impl ProcessIdentity {
         if Self::get(identity.pid)?.is_none_or(|actual| actual.start != identity.start) {
             return Ok(None);
         }
-        #[cfg(target_os = "macos")]
         if let Some(id) = identity.unique_id
-            && MacProcess::get(identity.pid)?.is_none_or(|actual| actual.unique_id != id)
+            && harness_process_id(identity.pid)? != Some(id)
         {
             return Ok(None);
         }
@@ -272,14 +267,14 @@ impl ProcessIdentity {
 
     #[cfg(target_os = "linux")]
     fn kill_harness(&self) -> Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::fd::AsRawFd;
 
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, self.pid, 0) };
-        if fd < 0 {
-            return ignore_missing_process(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd.try_into()?) };
-        if Self::get(self.pid)?.as_ref() == Some(self)
+        let Some(id) = self.unique_id else {
+            return Ok(());
+        };
+        if let Some(fd) = pidfd(self.pid)?
+            && fd.metadata()?.ino() == id
+            && Self::get(self.pid)?.is_some_and(|actual| actual.start == self.start)
             && unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
@@ -314,6 +309,42 @@ impl ProcessIdentity {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd(pid: i32) -> Result<Option<File>> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH | libc::ENOSYS) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd.try_into()?) }))
+}
+
+#[cfg(target_os = "linux")]
+fn harness_process_id(pid: i32) -> Result<Option<u64>> {
+    use std::os::fd::AsRawFd;
+    const PID_FS_MAGIC: i128 = 0x50494446;
+    let Some(fd) = pidfd(pid)? else {
+        return Ok(None);
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if i128::from(stat.f_type) != PID_FS_MAGIC {
+        return Ok(None);
+    }
+    Ok(Some(fd.metadata()?.ino()))
+}
+
+#[cfg(target_os = "macos")]
+fn harness_process_id(pid: i32) -> Result<Option<u64>> {
+    Ok(MacProcess::get(pid)?.map(|process| process.unique_id))
 }
 
 fn ignore_missing_process(error: io::Error) -> Result<()> {
@@ -759,15 +790,9 @@ mod tests {
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let pid = child.id().try_into().unwrap();
         let mut stale = ProcessIdentity::get(pid).unwrap().unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            stale.start ^= 1;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let actual = MacProcess::get(pid).unwrap().unwrap();
-            stale.unique_id = Some(actual.unique_id ^ 1);
-        }
+        stale.kill_harness().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        stale.unique_id = harness_process_id(pid).unwrap().map(|id| id ^ 1);
         stale.kill_harness().unwrap();
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();

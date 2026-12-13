@@ -515,6 +515,8 @@ async fn run(
         biased;
         result = wait_for_suspend(job) => result?,
         status = child.wait() => {
+            drop(model);
+            drop(tools);
             let code = status?.code().unwrap_or(125);
             pane.finish().await?;
             return Ok(Completion::exited(Output{exit_code:code,stdout:String::new(),stderr:String::new()}));
