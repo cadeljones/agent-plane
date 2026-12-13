@@ -1,0 +1,119 @@
+use anyhow::{Context, Result, bail, ensure};
+use std::{env, io, net::UdpSocket, os::fd::AsRawFd, process::ExitCode, ptr, time::Duration};
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream, UnixStream},
+    process::Command,
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+    time::timeout,
+};
+
+fn check(rc: libc::c_int) -> io::Result<()> {
+    if rc == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn isolate(uid: u32) -> Result<()> {
+    unsafe {
+        check(libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS))
+            .context("isolating guest namespaces")?;
+        check(libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        ))?;
+        check(libc::mount(
+            ptr::null(),
+            c"/data".as_ptr(),
+            ptr::null(),
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_NOSUID,
+            ptr::null(),
+        ))
+        .context("securing the transcript volume")?;
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        let mut request: libc::ifreq = std::mem::zeroed();
+        request.ifr_name[..2].copy_from_slice(&[b'l' as _, b'o' as _]);
+        request.ifr_ifru.ifru_flags = libc::IFF_UP as _;
+        check(libc::ioctl(
+            socket.as_raw_fd(),
+            libc::SIOCSIFFLAGS as _,
+            &request,
+        ))
+        .context("bringing up loopback")?;
+        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))?;
+        check(libc::setgroups(0, ptr::null()))?;
+        check(libc::setresgid(uid, uid, uid))?;
+        check(libc::setresuid(uid, uid, uid))?;
+        libc::umask(0o077);
+    }
+    Ok(())
+}
+
+async fn proxy(mut local: TcpStream) -> Result<()> {
+    let mut model = UnixStream::connect("/run/agent-plane/model.sock").await?;
+    timeout(
+        Duration::from_secs(300),
+        copy_bidirectional(&mut local, &mut model),
+    )
+    .await??;
+    Ok(())
+}
+
+async fn serve(mut command: Command) -> Result<ExitCode> {
+    let listener = TcpListener::bind("127.0.0.1:18267").await?;
+    let mut connections = JoinSet::new();
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut harness = command
+        .env_clear()
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting hosted harness")?;
+    loop {
+        tokio::select! {
+            status = harness.wait() => {
+                let code = status?.code().context("harness terminated by signal")?;
+                return Ok(ExitCode::from(u8::try_from(code)?));
+            }
+            _ = terminate.recv() => {
+                harness.kill().await?;
+                bail!("guest terminated")
+            }
+            result = listener.accept(), if connections.len() < 16 => {
+                let (client, _) = result?;
+                connections.spawn(proxy(client));
+            }
+            Some(outcome) = connections.join_next() => {
+                if let Err(error) = outcome? {
+                    eprintln!("model connection: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn main() -> Result<ExitCode> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    ensure!(args.len() == 2, "expected harness and interface");
+    let (uid, binary, argv): (_, _, &[&str]) = match (args[0].as_str(), args[1].as_str()) {
+        ("pi", "tui" | "rpc") => (1000, "/usr/local/bin/node", &["/app/launch.mjs"]),
+        ("claude", "tui" | "stream-json") => (
+            65532,
+            "/usr/local/bin/python",
+            &["-I", "-B", "/opt/agent-plane/launch.py"],
+        ),
+        _ => bail!("unsupported hosted harness interface"),
+    };
+    isolate(uid)?;
+    let mut command = Command::new(binary);
+    command.args(argv).arg(&args[1]);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(command))
+}
