@@ -21,6 +21,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "standalone/nomad.rs"]
+mod nomad;
 #[path = "standalone/preview.rs"]
 mod preview;
 #[path = "standalone/snapshot.rs"]
@@ -365,6 +367,10 @@ printf 'ran once\n'
 }
 
 fn harness_server(vm: PathBuf, max_cpus: u32) -> Server {
+    configured_harness(vm, max_cpus, false)
+}
+
+fn configured_harness(vm: PathBuf, max_cpus: u32, nomad: bool) -> Server {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     fs::create_dir_all(dir.path().join("harnesses/boot")).unwrap();
     fs::write(dir.path().join("harnesses/host.key"), "23".repeat(32)).unwrap();
@@ -375,7 +381,7 @@ fn harness_server(vm: PathBuf, max_cpus: u32) -> Server {
     )
     .unwrap();
     Server::with_start(
-        json!({"host_id":"lab","smolvm":vm,"max_cpus":max_cpus}),
+        json!({"host_id":"lab","smolvm":vm,"max_cpus":max_cpus,"nomad":nomad}),
         dir,
         |dir| start_with_umask(dir, Some(0o002)),
     )
@@ -386,6 +392,17 @@ fn harness_launch(server: &Server, n: u32) -> Value {
 }
 
 fn harness_launch_bound(server: &Server, n: u32, sandbox: Option<&str>) -> Value {
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        "/v1/harnesses",
+        &harness_body(server, n, sandbox),
+        200,
+    )
+}
+
+fn harness_body(server: &Server, n: u32, sandbox: Option<&str>) -> String {
     let id = if n == 1 {
         ID.to_owned()
     } else {
@@ -411,14 +428,7 @@ fn harness_launch_bound(server: &Server, n: u32, sandbox: Option<&str>) -> Value
         "session_id":sandbox.map_or_else(|| format!("{:032x}", 100+n), |_| "cccccccccccccccccccccccccccccccc".into()),
         "project":if sandbox.is_some() { "octocat" } else { "example" },"compartment":"lab","harness":"pi","interface":"rpc","model_id":"fixture",
         "sandbox_id":sandbox,"cpus":1,"memory_mib":1536,"sealed":URL_SAFE_NO_PAD.encode([nonce.as_slice(), &encrypted].concat())}));
-    server.http(
-        "runtime.sock",
-        TOKEN,
-        "POST",
-        "/v1/harnesses",
-        &json!({"lease":grant}).to_string(),
-        200,
-    )
+    json!({"lease":grant}).to_string()
 }
 
 fn harness_status(server: &Server, id: &str) -> Value {

@@ -214,11 +214,11 @@ pub fn boot_id() -> Result<String> {
         String::from_utf8(bytes[..36].to_vec())?
     };
     let id = id.trim();
-    ensure!(valid_boot_id(id), "invalid host boot UUID");
+    ensure!(valid_uuid(id), "invalid host boot UUID");
     Ok(id.to_owned())
 }
 
-pub fn valid_boot_id(id: &str) -> bool {
+pub fn valid_uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, ch)| {
             if matches!(i, 8 | 13 | 18 | 23) {

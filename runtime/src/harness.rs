@@ -181,6 +181,7 @@ pub async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch
         .map_err(|_| StatusCode::FORBIDDEN)?;
     grant.open().map_err(|_| StatusCode::FORBIDDEN)?;
     let allocation = Allocation {
+        nomad: runtime.config.nomad,
         sub: &grant.sub,
         jti: &grant.jti,
         cpus: grant.cpus,
@@ -211,6 +212,9 @@ pub async fn status(
         Some(_) => "exited",
         None if !workspace::available(&job, &claim, &runtime.boot).map_err(internal)? => {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        None if claim.nomad && !job.join("allocation").try_exists().map_err(internal)? => {
+            return Err(StatusCode::ACCEPTED);
         }
         None if job.join("ready").is_file() => "running",
         None => "starting",
