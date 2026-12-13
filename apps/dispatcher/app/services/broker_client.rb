@@ -67,6 +67,14 @@ class BrokerClient
     result
   end
 
+  def preview(token, revoke_id: nil)
+    path = revoke_id ? "/v1/previews/#{revoke_id}/revoke" : "/v1/previews"
+    status, result = submit_launch(@uri.merge(path), token)
+    raise RequestRejected.new("preview_busy", 503) if status == 503 && result == {"error" => "preview_busy"}
+    raise Unconfirmed unless status == 200
+    result
+  end
+
   def launch_harness(token)
     harness_result(*submit_launch(@harness_uri, token))
   end

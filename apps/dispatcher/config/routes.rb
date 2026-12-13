@@ -2,6 +2,10 @@ Rails.application.routes.draw do
   scope "/v1", format: false do
     get "workspaces", to: "sandboxes#workspaces"
 
+    resources :previews, only: :create, constraints: {id: /[0-9a-f]{32}/} do
+      post :revoke, on: :member
+    end
+
     resources :sessions, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do
       post :suspend, on: :member
       post :pane, on: :member
