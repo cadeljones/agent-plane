@@ -7,7 +7,7 @@ use http::{
 };
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     error::Error as _,
     fs::{self, OpenOptions},
@@ -41,7 +41,7 @@ struct ClientConfig {
 }
 
 impl ClientConfig {
-    fn launch(&self, command: &str, key: &SigningKey) -> Result<String> {
+    fn bindings(&self, lifetime: u64) -> Result<Value> {
         ensure!(
             [
                 &self.broker_id,
@@ -57,21 +57,40 @@ impl ClientConfig {
             .duration_since(UNIX_EPOCH)?
             .as_secs()
             .saturating_sub(2);
-        let claims = json!({
+        Ok(json!({
             "aud": self.broker_id,
-            "jti": Uuid::new_v4().simple().to_string(),
             "project": self.project,
             "compartment": self.compartment,
             "policy_revision": self.policy_revision,
             "iat": issued_at,
-            "exp": issued_at + 120,
+            "exp": issued_at + lifetime,
             "repository": self.repository,
-            "command": command,
-            "cpus": 1,
-            "memory_mib": 512,
-            "lease_seconds": LEASE_SECONDS,
-        });
-        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+        }))
+    }
+
+    fn allocation(&self) -> Result<Value> {
+        let mut claims = self.bindings(120)?;
+        claims["jti"] = json!(Uuid::new_v4().simple().to_string());
+        claims["cpus"] = json!(1);
+        claims["memory_mib"] = json!(512);
+        claims["lease_seconds"] = json!(LEASE_SECONDS);
+        Ok(claims)
+    }
+}
+
+struct ClientHome {
+    path: PathBuf,
+    uid: u32,
+}
+
+impl ClientHome {
+    fn sign(&self, claims: Value, kind: &str) -> Result<String> {
+        let key = SigningKey::from_pkcs8_pem(self.read("operator-private.pem", true)?.trim())
+            .map_err(|_| {
+                anyhow::anyhow!("operator-private.pem must contain a PKCS#8 Ed25519 private key")
+            })?;
+        let header =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg":"EdDSA","typ":kind}))?);
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
         let input = format!("{header}.{payload}");
         let signature = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes());
@@ -82,14 +101,7 @@ impl ClientConfig {
         );
         Ok(launch)
     }
-}
 
-struct ClientHome {
-    path: PathBuf,
-    uid: u32,
-}
-
-impl ClientHome {
     fn open(path: &Path, uid: u32) -> Result<Self> {
         ensure!(path.is_absolute(), "client home must be an absolute path");
         let name = path
@@ -165,13 +177,29 @@ struct Sandbox {
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum SandboxStatus {
+    Starting,
     Running,
+    Suspended,
+    Archived,
     Exited {
         exit_code: u8,
         stdout: String,
         stderr: String,
     },
     Expired,
+}
+
+impl SandboxStatus {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Suspended => "suspended",
+            Self::Archived => "archived",
+            Self::Exited { .. } => "exited",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 impl Dispatcher {
@@ -201,10 +229,10 @@ impl Dispatcher {
         })
     }
 
-    fn launch(&self, launch: &str) -> Result<String> {
+    fn submit(&self, path: &str, launch: &str) -> Result<String> {
         let response = self
             .client
-            .post(format!("{}{SANDBOXES}", self.origin))
+            .post(format!("{}{path}", self.origin))
             .header(AUTHORIZATION, self.authorization.clone())
             .timeout(REQUEST_LIMIT)
             .json(&json!({ "launch": launch }))
@@ -236,7 +264,7 @@ impl Dispatcher {
         Ok(sandbox.status)
     }
 
-    fn wait(&self, id: &str, limit: Duration) -> Result<SandboxStatus> {
+    fn wait(&self, id: &str, limit: Duration, wait_running: bool) -> Result<SandboxStatus> {
         let deadline = Instant::now() + limit;
         let mut retries = 0;
         loop {
@@ -246,7 +274,8 @@ impl Dispatcher {
                 "timed out waiting for sandbox {id}; use ap sandbox {id} to check again"
             );
             match self.inspect(id, remaining.min(REQUEST_LIMIT)) {
-                Ok(SandboxStatus::Running) => retries = 0,
+                Ok(SandboxStatus::Starting) => retries = 0,
+                Ok(SandboxStatus::Running) if wait_running => retries = 0,
                 Ok(status) => return Ok(status),
                 Err(error) if retries < MAX_POLL_RETRIES && error.is_retryable() => retries += 1,
                 Err(error) => return Err(error.for_operation("status lookup")),
@@ -430,8 +459,11 @@ fn write_output(mut stream: impl Write, text: &str) -> io::Result<()> {
 
 fn report(id: &str, status: SandboxStatus) -> Result<ExitCode> {
     match status {
-        SandboxStatus::Running => {
-            writeln!(io::stdout().lock(), "{id} running")?;
+        SandboxStatus::Starting
+        | SandboxStatus::Running
+        | SandboxStatus::Suspended
+        | SandboxStatus::Archived => {
+            writeln!(io::stdout().lock(), "{id} {}", status.name())?;
             Ok(ExitCode::SUCCESS)
         }
         SandboxStatus::Exited {
@@ -463,13 +495,144 @@ pub fn run(home: &Path, uid: u32, repository: &str, command: &str) -> Result<Exi
         "--github must match the repository in client.json"
     );
     let dispatcher = Dispatcher::open(&home, &config)?;
-    let key = SigningKey::from_pkcs8_pem(home.read("operator-private.pem", true)?.trim()).map_err(
-        |_| anyhow::anyhow!("operator-private.pem must contain a PKCS#8 Ed25519 private key"),
-    )?;
-    let launch = config.launch(command, &key)?;
-    let id = dispatcher.launch(&launch)?;
+    let mut claims = config.allocation()?;
+    claims["command"] = json!(command);
+    let id = dispatcher.submit(SANDBOXES, &home.sign(claims, "JWT")?)?;
     writeln!(io::stderr().lock(), "Sandbox: {id}")?;
-    report(&id, dispatcher.wait(&id, WAIT_LIMIT)?)
+    let status = dispatcher.wait(&id, WAIT_LIMIT, true)?;
+    ensure!(
+        matches!(
+            status,
+            SandboxStatus::Exited { .. } | SandboxStatus::Expired
+        ),
+        "unexpected standalone sandbox status"
+    );
+    report(&id, status)
+}
+
+pub enum Workspace<'a> {
+    List,
+    Start(&'a str),
+    Wake(&'a str, &'a str),
+    Suspend(&'a str, &'a str),
+    Archive(&'a str, &'a str),
+}
+
+impl<'a> Workspace<'a> {
+    pub fn parse(args: &'a [String]) -> Option<Self> {
+        match args {
+            [verb] if verb == "list" => Some(Self::List),
+            [verb, opt, repo] if verb == "start" && opt == "--github" => Some(Self::Start(repo)),
+            [verb, session, id] if valid_id(session) && valid_id(id) => match verb.as_str() {
+                "wake" => Some(Self::Wake(session, id)),
+                "suspend" => Some(Self::Suspend(session, id)),
+                "archive" => Some(Self::Archive(session, id)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn list_workspaces(dispatcher: &Dispatcher) -> Result<ExitCode> {
+    #[derive(Deserialize)]
+    struct Placements {
+        sandboxes: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        sandbox_id: String,
+        session_id: Option<String>,
+        status: String,
+    }
+
+    let response = dispatcher
+        .client
+        .get(format!("{}{SANDBOXES}", dispatcher.origin))
+        .header(AUTHORIZATION, dispatcher.authorization.clone())
+        .timeout(REQUEST_LIMIT)
+        .send();
+    let records: Placements =
+        read_response(response).map_err(|error| error.for_operation("workspace list"))?;
+    for record in records.sandboxes {
+        if let Some(session) = record.session_id {
+            ensure!(
+                valid_id(&session)
+                    && valid_id(&record.sandbox_id)
+                    && matches!(
+                        record.status.as_str(),
+                        "starting" | "running" | "exited" | "expired" | "suspended" | "archived"
+                    ),
+                "invalid workspace record"
+            );
+            writeln!(
+                io::stdout().lock(),
+                "{session} {} {}",
+                record.sandbox_id,
+                record.status
+            )?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn workspace(home: &Path, uid: u32, operation: Workspace<'_>) -> Result<ExitCode> {
+    let home = ClientHome::open(home, uid)?;
+    let config = home.config()?;
+    let dispatcher = Dispatcher::open(&home, &config)?;
+    let fresh = Uuid::new_v4().simple().to_string();
+    let (session, prior) = match operation {
+        Workspace::List => return list_workspaces(&dispatcher),
+        Workspace::Start(repo) => {
+            ensure!(
+                valid_repository(repo) && repo == config.repository,
+                "--github must match the repository in client.json"
+            );
+            (fresh.as_str(), None)
+        }
+        Workspace::Wake(session, id) => (session, Some(id)),
+        Workspace::Suspend(session, id) | Workspace::Archive(session, id) => {
+            let archive = matches!(operation, Workspace::Archive(..));
+            let verb = if archive { "archive" } else { "suspend" };
+            let mut claims = config.bindings(60)?;
+            claims["sub"] = json!(id);
+            claims["session_id"] = json!(session);
+            let grant = home.sign(claims, &format!("ap-{verb}+jwt"))?;
+            let target = dispatcher.submit(&format!("{SANDBOXES}/{id}/{verb}"), &grant)?;
+            ensure!(target == id, "Dispatcher returned a mismatched sandbox ID");
+            let status = dispatcher.wait(id, REQUEST_LIMIT, true)?;
+            let expected = if archive { "archived" } else { "suspended" };
+            ensure!(
+                status.name() == expected,
+                "expected {expected}, got {}",
+                status.name()
+            );
+            return report(id, status);
+        }
+    };
+
+    let mut claims = config.allocation()?;
+    claims["workspace"] = json!({"session_id":session,"resume_from":prior});
+    let id = dispatcher.submit(SANDBOXES, &home.sign(claims, "JWT")?)?;
+    ensure!(
+        Some(id.as_str()) != prior,
+        "Dispatcher reused the previous placement"
+    );
+    writeln!(io::stderr().lock(), "Session: {session}\nSandbox: {id}")?;
+    let status = dispatcher.wait(&id, WAIT_LIMIT, false)?;
+    if let SandboxStatus::Exited {
+        exit_code, stderr, ..
+    } = status
+    {
+        write_output(io::stderr().lock(), &stderr)?;
+        bail!("workspace startup failed with exit code {exit_code}");
+    }
+    ensure!(
+        matches!(status, SandboxStatus::Running),
+        "workspace is {}",
+        status.name()
+    );
+    report(&id, status)
 }
 
 pub fn sandbox(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
@@ -506,6 +669,7 @@ mod tests {
             .wait(
                 "4547abb6cb6945be9ab06ddab9cb5775",
                 Duration::from_millis(100),
+                true,
             )
             .err()
             .expect("a stalled request should time out");
