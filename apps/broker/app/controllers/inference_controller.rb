@@ -50,9 +50,9 @@ class InferenceController < ActionController::API
   def forward(route)
     data = read_json(8 * 1024 * 1024)
     raise JSON::ParserError unless data["model"].is_a?(String) && data["stream"] == true && data["messages"].is_a?(Array)
-    call = InferenceCall.consume!(@settings, route, request.headers["X-Agent-Plane-Ticket"], data.fetch("model"))
-    @harness = call.harness_id
-    upstream = InferenceStream.new(call, @settings.inference.fetch(route))
+    upstream = InferenceStream.reserve(@settings, route, request.headers["X-Agent-Plane-Ticket"], data.fetch("model"))
+    return refuse("inference_busy", 503) unless upstream
+    @harness = upstream.harness_id
     unless upstream.open(data)
       return refuse("inference_unavailable", 502)
     end
@@ -60,6 +60,9 @@ class InferenceController < ActionController::API
     response.headers["Content-Type"] = "text/event-stream"
     response.headers["Last-Modified"] = Time.now.httpdate
     self.response_body = upstream
+    handed_off = true
+  ensure
+    upstream&.close unless handed_off
   end
 
   def refuse(error, status)

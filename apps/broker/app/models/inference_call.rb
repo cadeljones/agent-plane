@@ -17,6 +17,13 @@ class InferenceCall < ActiveRecord::Base
     lease
   end
 
+  def self.reservation(&block)
+    transaction do
+      with_connection(&:materialize_transactions)
+      block.call(Time.now.to_i)
+    end
+  end
+
   def self.exchange!(settings, data)
     unless data.is_a?(Hash) && data.keys.sort == %w[harness_id model proof route] && data.values.all?(String) &&
         LaunchAuthorization::OPERATION_ID.match?(data["harness_id"])
@@ -26,8 +33,7 @@ class InferenceCall < ActiveRecord::Base
     match = PROOF.match(proof)
     raise Forbidden unless match
     issued, nonce, signature = match.captures
-    transaction do
-      now = Time.now.to_i
+    reservation do |now|
       lease = active!(settings, id, route, model, now)
       message = ["ap-model-request-v1", id, route, model, issued, nonce].join("\n")
       expected = OpenSSL::HMAC.hexdigest("SHA256", lease.token(settings, "model"), message)
@@ -37,6 +43,8 @@ class InferenceCall < ActiveRecord::Base
       raise Exhausted if number > settings.request_limit
 
       ticket = SecureRandom.hex(32)
+      now = Time.now.to_i
+      raise Forbidden if lease.expires_at <= now || issued.to_i < now - 25
       call = create!(session_id: lease.session_id, harness_id: id, nonce: nonce,
         gateway_digest: Digest::SHA256.hexdigest(settings.gateway_token),
         provider_digest: settings.inference.fetch(route).digest, ticket_digest: Digest::SHA256.hexdigest(ticket),
@@ -50,14 +58,15 @@ class InferenceCall < ActiveRecord::Base
 
   def self.consume!(settings, route, ticket, model)
     raise Forbidden unless ticket.is_a?(String) && /\A[a-f0-9]{64}\z/.match?(ticket)
-    transaction do
-      now = Time.now.to_i
+    reservation do |now|
       call = find_by(ticket_digest: Digest::SHA256.hexdigest(ticket), gateway_digest: Digest::SHA256.hexdigest(settings.gateway_token),
         route: route, model_id: model, forwarded_at: nil)
       raise Forbidden unless call && call.expires_at > now && call.number <= settings.request_limit
-      active!(settings, call.harness_id, route, model, now)
+      lease = active!(settings, call.harness_id, route, model, now)
       raise Forbidden unless call.provider_digest == settings.inference.fetch(route).digest
-      raise Forbidden unless where(id: call.id, forwarded_at: nil).update_all(forwarded_at: Time.now) == 1
+      sent = Time.now
+      raise Forbidden if sent.to_i >= lease.expires_at || sent.to_i >= call.expires_at
+      raise Forbidden unless where(id: call.id, forwarded_at: nil).update_all(forwarded_at: sent) == 1
       Rails.logger.info("inference forwarded session_id=#{call.session_id} request=#{call.id}")
       call
     end

@@ -51,6 +51,7 @@ class BrokerSettings
     @inference = {}
     if env.key?("BROKER_GATEWAY_TOKEN")
       @gateway_token = service_token(env, "BROKER_GATEWAY_TOKEN")
+      raise ArgumentError, "Invalid gateway token" unless /\A[0-9a-f]{64}\z/.match?(@gateway_token)
       raise ArgumentError, "Gateway token must differ" if [@dispatcher_token, @provisioner_token].include?(@gateway_token)
       @request_limit = bound(env, "BROKER_SESSION_REQUEST_LIMIT", 1..1_000_000)
       InferenceCall::ROUTES.each do |harness, route|

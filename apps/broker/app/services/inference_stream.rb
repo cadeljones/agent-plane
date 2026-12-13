@@ -1,52 +1,78 @@
 require "httpx"
 
 class InferenceStream
-  MAX_RESPONSE = 16 * 1024 * 1024
-  MAX_EVENT = 1024 * 1024
-  TRANSPORT_ERRORS = [HTTPX::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError].freeze
+  class Interrupted < StandardError; end
+  class Revoked < Interrupted; end
 
-  def initialize(call, provider)
+  class Transport < HTTPX.plugin(:stream).class
+    attr_accessor :guard
+
+    private
+
+    def receive_requests(requests, selector)
+      check = -> { selector.after(guard.call, check) }
+      check.call
+      super
+    ensure
+      selector.each_connection.to_a.each { |connection| connection.force_close(true) }
+    end
+  end
+
+  MAX_RESPONSE = 16 * 1024 * 1024
+  THREADS = [ENV.fetch("RAILS_MAX_THREADS", "5"), ENV["PUMA_MAX_THREADS"] || ENV["MAX_THREADS"] || "5"].map { |n| Integer(n, 10) }.min
+  SLOTS = SizedQueue.new([1, (THREADS - 1) / 2].max)
+
+  def self.reserve(settings, route, ticket, model)
+    return unless THREADS >= 3 && SLOTS.push(true, timeout: 0)
+    begin
+      call = InferenceCall.consume!(settings, route, ticket, model)
+      stream = new(call, settings)
+    ensure
+      SLOTS.pop unless stream
+    end
+  end
+
+  def initialize(call, settings)
     @call = call
-    @provider = provider
-    @usage = {}
+    @settings = settings
+    @provider = settings.inference.fetch(call.route)
+    @events = SizedQueue.new(4)
+    @parser = InferenceEvents.new(call.route)
     @outcome = "interrupted"
   end
 
+  def harness_id = @call.harness_id
+
   def open(data)
-    headers = {"Accept" => "text/event-stream", "Accept-Encoding" => "identity", "Connection" => "close"}
-    headers["anthropic-version"] = "2023-06-01" if @call.route == "messages"
     data["model"] = @provider.model
     data["stream_options"] = {"include_usage" => true} if @call.route == "chat/completions"
-    @session = HTTPX.plugin(:stream).with(headers: headers, http1_class: BoundedHttp1, debug: Logger.new(nil),
-      ssl: {alpn_protocols: ["http/1.1"]}, timeout: {connect_timeout: 5, total_request_timeout: 240},
-      max_response_body_size: MAX_RESPONSE, decompress_response_body: false)
-    @stream = @session.post(@provider.url, json: data, stream: true)
-    return true if @stream.status == 200 && @stream.headers["content-type"].to_s.split(";").first == "text/event-stream"
-    close
-    false
-  rescue *TRANSPORT_ERRORS
+    @worker = Thread.new { receive(data) }
+    @first = @events.pop
+    return true if @first
     close
     false
   end
 
   def each
-    bytes = 0
-    pending = +"".b
-    @stream.each do |chunk|
-      bytes += chunk.bytesize
-      raise IOError if bytes > MAX_RESPONSE
-      pending << chunk
-      while (index = pending.index("\n"))
-        raise IOError if index > MAX_EVENT
-        line = pending.slice!(0, index + 1)
-        observe(line) if line.start_with?("data:")
-        yield line
+    event = @first
+    checked_at = nil
+    while event
+      now = Time.now.to_i
+      if checked_at != now
+        active_lease!
+        checked_at = now
       end
-      raise IOError if pending.bytesize > MAX_EVENT
+      raise Revoked if @outcome == "revoked" || now >= @expires_at
+      yield event
+      event = @events.pop
     end
-    @outcome = "completed" if @done && pending.empty?
-  rescue *TRANSPORT_ERRORS, JSON::ParserError
-    @outcome = "upstream_error"
+    @worker.value
+    raise Interrupted unless @parser.complete? && @outcome == "interrupted"
+    @outcome = "completed"
+  rescue Revoked
+    @outcome = "revoked"
+    raise IOError, "inference stream revoked", cause: nil
+  rescue Interrupted
     raise IOError, "inference stream interrupted", cause: nil
   ensure
     close
@@ -55,31 +81,62 @@ class InferenceStream
   def close
     return if @closed
     @closed = true
-    @session&.close
-    @call.update!(finished_at: Time.now, outcome: @outcome, **@usage)
-    Rails.logger.info("inference #{@outcome} session_id=#{@call.session_id} request=#{@call.id}")
+    begin
+      @events.close
+      @worker&.value
+      @call.update!(finished_at: Time.now, outcome: @outcome, **@parser.usage)
+      Rails.logger.info("inference #{@outcome} session_id=#{@call.session_id} request=#{@call.id}")
+    ensure
+      SLOTS.pop
+    end
   end
 
   private
 
-  def observe(line)
-    raw = line.delete_prefix("data:").strip
-    if raw == "[DONE]"
-      @done = true
-      return
+  def active_lease!
+    HarnessLease.with_connection do
+      HarnessLease.uncached do
+        InferenceCall.active!(@settings, harness_id, @call.route, @call.model_id, Time.now.to_i)
+      end
     end
-    data = JSON.parse(raw, allow_duplicate_key: false)
-    raise IOError unless data.is_a?(Hash)
-    @done = true if data["type"] == "message_stop"
-    usage = data["usage"] || (data["message"]["usage"] if data["message"].is_a?(Hash))
-    return unless usage.is_a?(Hash)
-    input = usage["prompt_tokens"] || usage["input_tokens"]
-    output = usage["completion_tokens"] || usage["output_tokens"]
-    @usage[:input_tokens] = input if valid?(input)
-    @usage[:output_tokens] = output if valid?(output)
+  rescue InferenceCall::Forbidden
+    raise Revoked
   end
 
-  def valid?(value)
-    value.is_a?(Integer) && value.between?(0, 2**31 - 1)
+  def guard
+    raise Interrupted if @events.closed?
+    @expires_at = active_lease!.expires_at
+    remaining = @expires_at - Time.now.to_f
+    raise Revoked unless remaining.positive?
+    [remaining, 2].min
+  end
+
+  def receive(data)
+    headers = {"Accept" => "text/event-stream", "Accept-Encoding" => "identity", "Connection" => "close"}
+    headers["anthropic-version"] = "2023-06-01" if @call.route == "messages"
+    session = Transport.new(headers: headers, http1_class: BoundedHttp1, debug: Logger.new(nil),
+      ssl: {alpn_protocols: ["http/1.1"]}, timeout: {connect_timeout: 5, total_request_timeout: 240},
+      max_response_body_size: MAX_RESPONSE, decompress_response_body: false)
+    session.guard = method(:guard)
+    stream = session.post(@provider.url, json: data, stream: true)
+    stream.request.on(:response_started) do |response|
+      unless response.is_a?(HTTPX::Response) && response.status == 200 &&
+          response.headers["content-type"].to_s.split(";").first == "text/event-stream"
+        raise Interrupted
+      end
+    end
+    stream.each do |chunk|
+      @parser.feed(chunk) do |event|
+        raise Revoked if Time.now.to_i >= @expires_at
+        raise Interrupted unless @events.push(event, timeout: 2)
+      end
+    end
+    raise Interrupted unless @parser.complete?
+  rescue Revoked
+    @outcome = "revoked"
+  rescue HTTPX::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, Interrupted, JSON::ParserError
+    @outcome = "upstream_error" unless @events.closed?
+  ensure
+    @events.close
   end
 end
