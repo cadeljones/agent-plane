@@ -175,8 +175,20 @@ fn preview_claims(workspace: &Value) -> Value {
 }
 
 fn preview_pulse(server: &Server, digest: &str, seconds: u64) -> String {
-    let now = claims()["iat"].as_u64().unwrap();
-    server.sign_as("ap-preview-pulse+jwt", &json!({"aud":"lab", "sub":PREVIEW_ID, "lease_sha256":digest, "iat":now, "exp":now + seconds}))
+    preview_pulse_at(
+        server,
+        PREVIEW_ID,
+        digest,
+        claims()["iat"].as_u64().unwrap(),
+        seconds,
+    )
+}
+
+fn preview_pulse_at(server: &Server, id: &str, digest: &str, iat: u64, seconds: u64) -> String {
+    server.sign_as(
+        "ap-preview-pulse+jwt",
+        &json!({"aud":"lab", "sub":id, "lease_sha256":digest, "iat":iat, "exp":iat + seconds}),
+    )
 }
 
 async fn register(server: &Arc<Server>, lease: &str, status: u16) -> Value {
@@ -244,6 +256,170 @@ async fn no_preview_guards(server: &Server) {
         }
         delay(Duration::from_millis(25)).await;
     }
+}
+
+fn preview_guard_pids(server: &Server) -> Vec<u32> {
+    let output = Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid=,command="])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent = fields.next()?.parse::<u32>().ok()?;
+            let mode = fields.nth(1)?;
+            (parent == server.process.id() && mode == "preview-cli").then_some(pid)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_guard_cancellation_while_gate_is_held() {
+    let (_fixture, vm) = fake_workspace();
+    let server = Arc::new(Server::new(vm));
+    let workspace = workspace_lease(ID, None, 40);
+    server.request(TOKEN, Some(&server.sign(&workspace)), 200);
+    wait_status(&server, ID, "running");
+    let gateway = Gateway::new(server.dir.path());
+    timeout(Duration::from_secs(12), async {
+        let mut routes = Vec::new();
+        for id in [PREVIEW_ID, NEXT] {
+            let mut grant = preview_claims(&workspace);
+            grant["jti"] = json!(id);
+            let lease = server.sign_as("ap-preview+jwt", &grant);
+            let digest = format!("{:x}", Sha256::digest(lease.as_bytes()));
+            let pulse =
+                preview_pulse_at(&server, id, &digest, claims()["iat"].as_u64().unwrap(), 15);
+            let (_, connected) = tokio::join!(
+                register(&server, &lease, 200),
+                gateway.connect(&lease, &pulse, true)
+            );
+            routes.push(connected.unwrap());
+        }
+
+        let gate = fs::File::open(job(&server).join("gate")).unwrap();
+        gate.lock().unwrap();
+        for _ in 0..20 {
+            let (response, mut upload) = post(&routes[0].0, "/v1/stream", None).await;
+            assert_eq!(response.status(), 200);
+            loop {
+                let guards = preview_guard_pids(&server);
+                if !guards.is_empty() {
+                    assert_eq!(guards.len(), 1);
+                    break;
+                }
+                delay(Duration::from_millis(10)).await;
+            }
+            upload.send_reset(h2::Reason::CANCEL);
+            while !preview_guard_pids(&server).is_empty() {
+                delay(Duration::from_millis(10)).await;
+            }
+        }
+        assert!(fs::read_dir(&server.events).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("preview-")
+        }));
+        gate.unlock().unwrap();
+
+        let mut active = Vec::new();
+        for (send, _) in &routes {
+            for _ in 0..8 {
+                let stream = post(send, "/v1/stream", None).await;
+                assert_eq!(stream.0.status(), 200);
+                active.push(stream);
+            }
+        }
+        let workers = preview_workers(&server, 16).await;
+        assert_eq!(workers.len(), 16);
+        gate.lock().unwrap();
+        let mut guards = preview_guard_pids(&server);
+        guards.sort_unstable();
+        assert_eq!(guards.len(), 16);
+        for (_, stream) in &mut active {
+            stream.send_reset(h2::Reason::CANCEL);
+        }
+        for worker in workers {
+            while !process_state(worker).trim().is_empty() {
+                delay(Duration::from_millis(10)).await;
+            }
+        }
+        for _ in 0..20 {
+            let (response, _) = post(&routes[0].0, "/v1/stream", Some("")).await;
+            assert_eq!(response.status(), 503);
+            let mut current = preview_guard_pids(&server);
+            current.sort_unstable();
+            assert_eq!(current, guards);
+        }
+        gate.unlock().unwrap();
+        while !preview_guard_pids(&server).is_empty() {
+            delay(Duration::from_millis(10)).await;
+        }
+        no_preview_guards(&server).await;
+        let (response, _) = post(&routes[0].0, "/v1/stream", Some("")).await;
+        assert_eq!(response.status(), 200);
+        for (_, connection) in routes {
+            connection.abort();
+            let _ = connection.await;
+        }
+        no_preview_guards(&server).await;
+        suspend(&server, ID);
+    })
+    .await
+    .expect("preview guards did not cancel or release capacity");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_initial_and_refreshed_pulses_wait_for_nearby_issue_times() {
+    let (_fixture, vm) = fake_workspace();
+    let server = Arc::new(Server::new(vm));
+    let workspace = workspace_lease(ID, None, 40);
+    server.request(TOKEN, Some(&server.sign(&workspace)), 200);
+    wait_status(&server, ID, "running");
+    let gateway = Gateway::new(server.dir.path());
+    timeout(Duration::from_secs(15), async {
+        let lease = server.sign_as("ap-preview+jwt", &preview_claims(&workspace));
+        let digest = format!("{:x}", Sha256::digest(lease.as_bytes()));
+        let initial_iat = claims()["iat"].as_u64().unwrap() + 2;
+        let initial = preview_pulse_at(&server, PREVIEW_ID, &digest, initial_iat, 4);
+        let (_, connected) = tokio::join!(
+            register(&server, &lease, 200),
+            gateway.connect(&lease, &initial, true)
+        );
+        assert!(claims()["iat"].as_u64().unwrap() >= initial_iat);
+        let (send, connection) = connected.unwrap();
+
+        let refresh_iat = claims()["iat"].as_u64().unwrap() + 2;
+        let refresh = preview_pulse_at(&server, PREVIEW_ID, &digest, refresh_iat, 3);
+        let (response, _) = post(&send, "/v1/pulse", Some(&refresh)).await;
+        assert_eq!(response.status(), 204);
+        assert!(claims()["iat"].as_u64().unwrap() >= refresh_iat);
+
+        let expiry = refresh_iat + 3;
+        let near_expiry = UNIX_EPOCH + Duration::from_secs(expiry) - Duration::from_millis(750);
+        if let Ok(left) = near_expiry.duration_since(SystemTime::now()) {
+            delay(left).await;
+        }
+        let too_late = preview_pulse_at(&server, PREVIEW_ID, &digest, expiry, 5);
+        let mut client = send.ready().await.unwrap();
+        let request = http::Request::post("/v1/pulse").body(()).unwrap();
+        let (response, mut stream) = client.send_request(request, false).unwrap();
+        stream.send_data(Bytes::from(too_late), true).unwrap();
+        assert!(
+            response.await.is_err(),
+            "renewed past previous signed expiry"
+        );
+        connection.await.unwrap();
+        suspend(&server, ID);
+    })
+    .await
+    .expect("preview pulse timing fixture timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

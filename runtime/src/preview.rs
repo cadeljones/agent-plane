@@ -43,6 +43,7 @@ const REPLAY_LIMIT: usize = 128;
 const STREAMS_PER_ROUTE: usize = 8;
 const UPLOAD_MAX: usize = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const PULSE_TIMEOUT: Duration = Duration::from_secs(3);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const LIVENESS_CHECK: Duration = Duration::from_millis(250);
 const ALPN: &[u8] = b"ap-preview/1";
@@ -129,25 +130,24 @@ impl Grant {
         Ok(grant)
     }
 
-    fn pulse(
+    async fn pulse(
         &self,
         body: &[u8],
         digest: &str,
         key: &ed25519_dalek::VerifyingKey,
     ) -> Result<Deadline> {
         let pulse: Pulse = lease::signed(compact(body, PULSE_MAX)?, key, "ap-preview-pulse+jwt")?;
-        let now = lease::now()?;
         ensure!(
             pulse.aud == self.aud
                 && pulse.sub == self.jti
                 && pulse.lease_sha256 == digest
                 && self.iat <= pulse.iat
-                && pulse.iat <= now
-                && now < pulse.exp
+                && pulse.iat < pulse.exp
                 && pulse.exp <= self.exp
                 && pulse.exp - pulse.iat <= 15,
             "invalid preview pulse"
         );
+        lease::wait_for_issue(pulse.iat).await?;
         Deadline::at(pulse.exp)
     }
 }
@@ -340,11 +340,13 @@ async fn connect(
     io.write_u32(token.len().try_into()?).await?;
     io.write_all(token.as_bytes()).await?;
     io.flush().await?;
-    let pulse = grant.pulse(
-        &framed_read(&mut io, PULSE_MAX).await?,
-        digest,
-        &runtime.key,
-    )?;
+    let pulse = grant
+        .pulse(
+            &framed_read(&mut io, PULSE_MAX).await?,
+            digest,
+            &runtime.key,
+        )
+        .await?;
     let connection = h2::server::Builder::new()
         .max_concurrent_streams((STREAMS_PER_ROUTE + 2) as u32)
         .initial_window_size(64 * 1024)
@@ -394,11 +396,10 @@ impl Active {
                 _ = sleep_until(expiry) => return Ok(()),
                 _ = check.tick() => if self.check(runtime).is_err() { return Ok(()); },
                 Some(result) = pulses.next(), if !pulses.is_empty() => {
-                    let (body, mut response): (Result<Vec<u8>>, SendResponse<Bytes>) = result;
+                    let (verified, mut response): (Result<Deadline>, SendResponse<Bytes>) = result;
                     let Ok(old) = self.check(runtime) else { return Ok(()); };
-                    let verified = body.and_then(|body| self.grant.pulse(&body, &self.digest, &runtime.key));
                     let status = match verified {
-                        Ok(next) => {
+                        Ok(next) if next.live() => {
                             if next.wall > old.wall {
                                 *self.pulse.lock().map_err(|_| anyhow::anyhow!("preview deadline lock poisoned"))? = next;
                             }
@@ -418,7 +419,9 @@ impl Active {
                         continue;
                     }
                     match request.uri().path_and_query().map(|path| path.as_str()) {
-                        Some("/v1/pulse") if pulses.is_empty() => pulses.push(pulse_body(request.into_body(), response)),
+                        Some("/v1/pulse") if pulses.is_empty() => {
+                            pulses.push(self.refresh(runtime, request.into_body(), response));
+                        }
                         Some("/v1/stream") if streams.len() < STREAMS_PER_ROUTE => {
                             match runtime.previews.streams.clone().try_acquire_owned() {
                                 Ok(permit) => streams.push(self.stream(runtime, request.into_body(), response, permit)),
@@ -433,17 +436,36 @@ impl Active {
         }
     }
 
+    async fn refresh(
+        &self,
+        runtime: &Runtime,
+        body: RecvStream,
+        response: SendResponse<Bytes>,
+    ) -> (Result<Deadline>, SendResponse<Bytes>) {
+        let result = timeout(PULSE_TIMEOUT, async {
+            self.grant
+                .pulse(&pulse_body(body).await?, &self.digest, &runtime.key)
+                .await
+        })
+        .await
+        .context("preview pulse timed out")
+        .and_then(|result| result);
+        (result, response)
+    }
+
     async fn stream(
         &self,
         runtime: &Runtime,
         body: RecvStream,
         mut response: SendResponse<Bytes>,
-        _permit: OwnedSemaphorePermit,
+        permit: OwnedSemaphorePermit,
     ) {
         let Ok(mut out) = reply(&mut response, StatusCode::OK, false) else {
             return;
         };
-        if self.check(runtime).is_err() || self.relay(runtime, body, &mut out).await.is_err() {
+        if self.check(runtime).is_err()
+            || self.relay(runtime, body, &mut out, permit).await.is_err()
+        {
             out.send_reset(Reason::CANCEL);
         }
     }
@@ -453,15 +475,26 @@ impl Active {
         runtime: &Runtime,
         body: RecvStream,
         out: &mut SendStream<Bytes>,
+        permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         let (mut child, _cancel) = self.target.exec(runtime, self.grant.exp, self.grant.port)?;
-        let stdin = child.stdin.take().context("missing preview stdin")?;
-        let stdout = child.stdout.take().context("missing preview stdout")?;
-        relay_io(body, out, stdin, stdout).await?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let reap = tokio::spawn(async move {
+            let _permit = permit;
+            child.wait().await
+        });
+        relay_io(
+            body,
+            out,
+            stdin.context("missing preview stdin")?,
+            stdout.context("missing preview stdout")?,
+        )
+        .await?;
         let exit = tokio::select! {
             biased;
             reset = poll_fn(|cx| out.poll_reset(cx)) => anyhow::bail!("preview stream reset: {:?}", reset?),
-            exit = timeout(UPLOAD_TIMEOUT, child.wait()) => exit??,
+            exit = timeout(UPLOAD_TIMEOUT, reap) => exit???,
         };
         ensure!(exit.success(), "preview guest relay failed");
         out.send_data(Bytes::new(), true)?;
@@ -477,27 +510,18 @@ fn reply(
     Ok(response.send_response(Response::builder().status(status).body(())?, end)?)
 }
 
-async fn pulse_body(
-    mut input: RecvStream,
-    response: SendResponse<Bytes>,
-) -> (Result<Vec<u8>>, SendResponse<Bytes>) {
-    let result = timeout(HANDSHAKE_TIMEOUT, async {
-        let mut body = Vec::new();
-        while let Some(bytes) = input.data().await {
-            let bytes = bytes?;
-            ensure!(
-                body.len() + bytes.len() <= PULSE_MAX,
-                "preview pulse too large"
-            );
-            body.extend_from_slice(&bytes);
-            input.flow_control().release_capacity(bytes.len())?;
-        }
-        Ok(body)
-    })
-    .await
-    .context("preview pulse timed out")
-    .and_then(|r| r);
-    (result, response)
+async fn pulse_body(mut input: RecvStream) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(bytes) = input.data().await {
+        let bytes = bytes?;
+        ensure!(
+            body.len() + bytes.len() <= PULSE_MAX,
+            "preview pulse too large"
+        );
+        body.extend_from_slice(&bytes);
+        input.flow_control().release_capacity(bytes.len())?;
+    }
+    Ok(body)
 }
 
 async fn relay_io(

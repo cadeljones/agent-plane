@@ -691,7 +691,21 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     ensure!(engine.is_absolute(), "invalid smolvm path");
     let is_workspace = job.join("workspace").try_exists()?;
     let gate = File::open(job.join("gate"))?;
-    if is_workspace {
+    if preview {
+        if unsafe { libc::fcntl(PREVIEW_CANCEL_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
+        loop {
+            ensure!(!preview_cancelled()?, "preview canceled");
+            let left = deadline.duration_since(SystemTime::now())?;
+            match gate.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => sleep(left.min(Duration::from_millis(10))),
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    } else if is_workspace {
         gate.lock()?;
     } else {
         gate.try_lock()?;
@@ -744,11 +758,6 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
             } else {
                 let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
                 let limit = if preview {
-                    if unsafe { libc::fcntl(PREVIEW_CANCEL_FD, libc::F_SETFD, libc::FD_CLOEXEC) }
-                        < 0
-                    {
-                        return Err(io::Error::last_os_error().into());
-                    }
                     ensure!(!preview_cancelled()?, "preview canceled");
                     roles = CliRoles::free_preview(job)?;
                     deadline
