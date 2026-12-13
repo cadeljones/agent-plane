@@ -711,6 +711,92 @@ fn inference_rejects_paths_incompatible_with_private_socket_forwarding() {
 }
 
 #[test]
+fn upgrade_harnesses_exchanges_the_installed_set_only_when_idle() {
+    use std::os::unix::fs::MetadataExt;
+    let lab = lab();
+    let root = lab.path().join("cluster");
+    let bundle = lab.path().join("bundle");
+    let replacement = lab.path().join("replacement");
+    put(
+        &root,
+        "agent.json",
+        r#"{"ports":{"http":14646,"rpc":14647,"serf":14648}}"#,
+    );
+    put(&root, "token", &Uuid::nil().to_string());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    controls(&bundle);
+    runtime(&bundle);
+    put(
+        &bundle,
+        "hosted.json",
+        r#"{"pi":"fixture","claude":"fixture"}"#,
+    );
+    put(&bundle, "harnesses/claude.tar", "claude archive");
+    let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
+    let appliance = Appliance::open(root).unwrap();
+    let upgrade = |running| services.upgrade(&appliance, "harnesses", &replacement, running);
+    let dir = services.dir.join("runtime/harnesses");
+    let inode = || fs::metadata(&dir).unwrap().ino();
+    let before = inode();
+    let key = fs::read(dir.join("host.key")).unwrap();
+    put(&replacement, GUEST, "new guest");
+    put(&replacement, "harnesses/pi.tar", "new pi");
+    put(&replacement, "harnesses/host.key", "not the host identity");
+    assert!(
+        upgrade(false)
+            .unwrap_err()
+            .to_string()
+            .contains("claude.tar")
+    );
+    assert_eq!(inode(), before);
+    put(&replacement, "harnesses/claude.tar", "new claude");
+    assert!(
+        upgrade(true)
+            .unwrap_err()
+            .to_string()
+            .contains("stop the appliance")
+    );
+    let lock = File::create(services.dir.join("runtime/runtime.lock")).unwrap();
+    lock.try_lock().unwrap();
+    for role in ["harnesses", "runtime"] {
+        let err = services
+            .upgrade(&appliance, role, &replacement, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("runtime lock"), "{err:#}");
+    }
+    drop(lock);
+    put(&services.dir, "runtime/jobs/pending/claim", "active");
+    assert!(
+        upgrade(false)
+            .unwrap_err()
+            .to_string()
+            .contains("unfinished work")
+    );
+    put(&services.dir, "runtime/jobs/pending/result", "finished");
+    put(&dir, "boot/extra", "keep");
+    assert!(
+        upgrade(false)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected entry")
+    );
+    assert_eq!(fs::read(dir.join("boot/extra")).unwrap(), b"keep");
+    fs::remove_file(dir.join("boot/extra")).unwrap();
+    assert_eq!(inode(), before);
+    upgrade(false).unwrap();
+    assert_ne!(inode(), before);
+    assert_eq!(fs::read(dir.join("host.key")).unwrap(), key);
+    assert_eq!(
+        fs::read(dir.join("boot/ap-harness-guest")).unwrap(),
+        b"new guest"
+    );
+    assert_eq!(fs::read(dir.join("pi.tar")).unwrap(), b"new pi");
+    assert_eq!(fs::read(dir.join("claude.tar")).unwrap(), b"new claude");
+    assert_eq!(mode(&dir.join("pi.tar")), 0o600);
+    assert_eq!(mode(&dir.join("boot/ap-harness-guest")), 0o700);
+}
+
+#[test]
 fn upgrade_model_replaces_only_the_archive_and_requires_inference_to_be_enabled() {
     let lab = lab();
     let bundle = lab.path().join("bundle");

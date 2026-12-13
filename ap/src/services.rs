@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::Read,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -723,19 +723,32 @@ impl Services {
         running: bool,
     ) -> Result<()> {
         ensure!(
-            self.roles().contains(&role) && role != "preview-ingress",
-            "expected dispatcher, broker, provisioner, runtime or a configured model or preview gateway"
+            role == "harnesses" || (self.roles().contains(&role) && role != "preview-ingress"),
+            "expected dispatcher, broker, provisioner, runtime, harnesses or a configured model or preview gateway"
         );
-        if role == "runtime" {
+        if matches!(role, "runtime" | "harnesses") {
             ensure!(
                 !matches!(self.placement, Placement::Remote(_)),
-                "upgrade runtime on the worker host"
+                "upgrade {role} on the worker host"
             );
-            ensure!(
-                !running,
-                "stop the appliance before replacing the host runtime"
-            );
+            ensure!(!running, "stop the appliance before replacing {role}");
+            let lock = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(self.dir.join("runtime/runtime.lock"))?;
+            lock.try_lock()
+                .context("cannot acquire the runtime lock; check for a surviving runtime")?;
             self.require_idle()?;
+            if role == "harnesses" {
+                Hosted::upgrade_runtime_assets(bundle, &self.dir)?;
+            } else {
+                stage_artifact(bundle, &self.dir, role)?;
+            }
+            println!("{role}: staged for next start");
+            return Ok(());
         }
         let previous = if running {
             appliance.task_start(role)?
