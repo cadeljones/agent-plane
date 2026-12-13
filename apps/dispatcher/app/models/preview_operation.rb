@@ -14,14 +14,14 @@ class PreviewOperation < ActiveRecord::Base
     record
   end
 
-  def confirm!(result, duration)
+  def confirm!(result, duration, request_expiry)
     with_lock do
-      raise Conflict if revoked_at
+      raise Conflict if revoked_at || sandbox_operation.lock!.status != "running"
       expiry = result["expires_at"]
       expected = {"preview_id" => preview_id, "sandbox_id" => sandbox_operation.sandbox_id,
         "port" => port, "audience" => "operator", "expires_at" => expiry, "status" => "connected"}
       now = Time.now.to_i
-      unless result.eql?(expected) && expiry.is_a?(Integer) && expiry.between?(now + 1, now + duration + 2) &&
+      unless result.eql?(expected) && expiry.is_a?(Integer) && expiry.between?(now + 1, [now + 2, request_expiry - 1].min + duration) &&
           (!expires_at || expires_at == expiry)
         raise BrokerClient::Unconfirmed
       end

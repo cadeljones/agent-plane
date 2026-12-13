@@ -22,7 +22,7 @@ class PreviewsController < OperatorController
     workspace = workspaces(claims).find_by(sandbox_id: claims["sub"], status: "running")
     raise OperatorJws::Invalid unless workspace
     operation = PreviewOperation.reserve!(workspace, claims, @launch_token)
-    render json: operation.confirm!(broker.preview(@launch_token), duration)
+    render json: operation.confirm!(broker.preview(@launch_token), duration, claims.fetch("exp"))
   end
 
   def revoke

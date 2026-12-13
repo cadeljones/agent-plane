@@ -155,7 +155,7 @@ class BrokerClient
       response = error.response
     end
     raise Unconfirmed unless bytes.force_encoding(Encoding::UTF_8).valid_encoding?
-    body = JSON.parse(bytes, allow_duplicate_key: false, max_nesting: 4)
+    body = JSON.parse(bytes, allow_comments: false, allow_duplicate_key: false, max_nesting: 4)
     raise Unconfirmed unless body.is_a?(Hash)
 
     [response.status, body]

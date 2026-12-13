@@ -75,6 +75,38 @@ class PreviewsApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "a late first confirmation cannot extend the original authorization or race suspension" do
+    with_broker do
+      reply nil
+      submit(token)
+      assert_response :bad_gateway
+      travel 350.seconds do
+        reply 200, @result.merge("expires_at" => Time.now.to_i + 50)
+        submit(token)
+        assert_response :bad_gateway
+        assert_nil PreviewOperation.sole.expires_at
+      end
+      preview = PreviewOperation.sole
+      preview.sandbox_operation
+      @workspace.update!(status: "suspended")
+      assert_raises(PreviewOperation::Conflict) { preview.confirm!(@result, 300, @claims.fetch("exp")) }
+      assert_nil preview.reload.expires_at
+    end
+  end
+
+  test "comments cannot disguise non-JSON preview receipts" do
+    with_broker do
+      reply 200, "/*note*/#{JSON.generate(@result)}"
+      submit(token)
+      assert_response :bad_gateway
+      assert_nil PreviewOperation.sole.expires_at
+      reply 200, "/*note*/#{JSON.generate(preview_id: ID, status: "revoked")}"
+      revoke(revoke_token)
+      assert_response :bad_gateway
+      assert_nil PreviewOperation.sole.revoked_at
+    end
+  end
+
   test "rejects contradictory or overbroad receipts without returning secrets" do
     with_broker do
       [{"preview_id" => SESSION}, {"sandbox_id" => ID}, {"port" => 3000.0}, {"audience" => "public"},
