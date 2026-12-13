@@ -92,6 +92,14 @@ impl Lab {
             .unwrap()
     }
 
+    fn start_snapshot(&self, project: &str) -> Child {
+        self.ap(&["snapshot", project])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
     fn start_cancel(&self, id: &str) -> Child {
         self.ap(&["cancel", id])
             .stdout(Stdio::piped())
@@ -459,6 +467,179 @@ fn run_sigint_does_not_request_cancellation() {
     let output = lab.finish_without_another_request(child);
     assert_eq!(output.status.signal(), Some(libc::SIGINT));
     assert_eq!(output.stderr, format!("Sandbox: {ID}\n").as_bytes());
+}
+
+#[test]
+fn snapshot_requires_the_exact_nonblank_configured_project() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let help = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("snapshot PROJECT"));
+    assert!(help.contains("from its default branch with setup only"));
+    assert!(help.contains("repository code that runs in the guest, not on the host"));
+    for project in ["", " ", "Example", "example ", REPO] {
+        failure(
+            lab.finish_without_another_request(lab.start_snapshot(project)),
+            "PROJECT must exactly match the nonblank project in client.json",
+        );
+    }
+    let path = lab.home.path().join("client.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["project"] = json!(" ");
+    fs::write(path, config.to_string()).unwrap();
+    failure(
+        lab.finish_without_another_request(lab.start_snapshot(" ")),
+        "PROJECT must exactly match the nonblank project in client.json",
+    );
+}
+
+#[test]
+fn snapshot_signs_build_claims_and_reports_the_result_after_waiting() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut child = lab.start_snapshot("example");
+    let (request, body) = lab.request("POST /v1/sandboxes");
+    let envelope: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        envelope,
+        json!({"launch": envelope["launch"].as_str().unwrap()})
+    );
+    let claims = signed_claims(&body, &key, "JWT");
+    let jti = claims["jti"].as_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::try_parse(jti).unwrap().simple().to_string(),
+        jti
+    );
+    let issued = claims["iat"].as_u64().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!((before - 2..=now - 2).contains(&issued));
+    assert_eq!(
+        claims,
+        json!({
+            "aud": "lab-broker", "jti": jti, "project": "example", "compartment": "lab",
+            "policy_revision": "revision-1", "iat": issued, "exp": issued + 120,
+            "repository": REPO, "snapshot": "build", "cpus": 1, "memory_mib": 512, "lease_seconds": 300,
+        })
+    );
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id": ID, "status": "running"}),
+    );
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let status_path = format!("GET /v1/sandboxes/{ID}");
+    let (request, _) = lab.request(&status_path);
+    let mut early = String::new();
+    stderr.read_line(&mut early).unwrap();
+    assert_eq!(
+        early,
+        format!("Sandbox: {ID}; use ap sandbox {ID} to check status and output\n")
+    );
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id": ID, "status": "running"}),
+    );
+    let (request, _) = lab.request(&status_path);
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({
+            "sandbox_id": ID, "status": "exited", "exit_code": 0, "stdout": "setup output\n", "stderr": "",
+        }),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"setup output\n");
+    let mut remaining = String::new();
+    stderr.read_to_string(&mut remaining).unwrap();
+    assert_eq!(remaining, "Snapshot build succeeded.\n");
+}
+
+#[test]
+fn snapshot_surfaces_failed_setup_and_expiration() {
+    let lab = Lab::new();
+    lab.signing_key();
+    for (result, exit_code, stdout, message) in [
+        (
+            json!({"sandbox_id": ID, "status": "exited", "exit_code": 17, "stdout": "setup log\n", "stderr": "setup error\n"}),
+            17,
+            &b"setup log\n"[..],
+            "Snapshot build failed (exit code 17).\nsetup error\n",
+        ),
+        (
+            json!({"sandbox_id": ID, "status": "expired"}),
+            1,
+            &b""[..],
+            "expired without a result",
+        ),
+    ] {
+        let child = lab.start_snapshot("example");
+        let (request, _) = lab.request("POST /v1/sandboxes");
+        respond(request, "200 OK", "", json!({"sandbox_id": ID}));
+        let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+        respond(request, "200 OK", "", result);
+        let output = lab.finish_without_another_request(child);
+        assert_eq!(output.status.code(), Some(exit_code));
+        assert_eq!(output.stdout, stdout);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(&format!("ap sandbox {ID}")), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
+fn snapshot_does_not_retry_an_ambiguous_launch() {
+    let lab = Lab::new();
+    lab.signing_key();
+    for disconnected in [false, true] {
+        let child = lab.start_snapshot("example");
+        let (request, _) = lab.request("POST /v1/sandboxes");
+        let message = if disconnected {
+            drop(request);
+            "Dispatcher launch request failed"
+        } else {
+            respond(request, "503 Service Unavailable", "", json!({}));
+            "Dispatcher launch returned HTTP 503"
+        };
+        failure(lab.finish_without_another_request(child), message);
+    }
+}
+
+#[test]
+fn snapshot_sigint_does_not_request_cancellation() {
+    let lab = Lab::new();
+    lab.signing_key();
+    let child = lab.start_snapshot("example");
+    let (request, _) = lab.request("POST /v1/sandboxes");
+    respond(request, "200 OK", "", json!({"sandbox_id": ID}));
+    let (_request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+    assert_eq!(
+        unsafe { libc::kill(child.id().try_into().unwrap(), libc::SIGINT) },
+        0
+    );
+    let output = lab.finish_without_another_request(child);
+    assert_eq!(output.status.signal(), Some(libc::SIGINT));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains(&format!("ap sandbox {ID}"))
+    );
 }
 
 #[test]

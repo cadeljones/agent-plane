@@ -718,19 +718,64 @@ pub fn run(home: &Path, uid: u32, repository: &str, command: &str) -> Result<Exi
         repository == config.repository,
         "--github must match the repository in client.json"
     );
-    let dispatcher = Dispatcher::open(&home, &config)?;
-    let mut claims = config.allocation()?;
-    claims["command"] = json!(command);
-    let id = dispatcher.submit(SANDBOXES, &home.sign(claims, "JWT")?, "launch")?;
-    writeln!(io::stderr().lock(), "Sandbox: {id}")?;
-    let status = dispatcher.wait(&id, WAIT_LIMIT, true, None)?;
+    launch_standalone(&home, &config, StandaloneLaunch::Command(command))
+}
+
+pub fn snapshot(home: &Path, uid: u32, project: &str) -> Result<ExitCode> {
+    let home = ClientHome::open(home, uid)?;
+    let config = home.config()?;
     ensure!(
-        matches!(
-            status,
-            SandboxStatus::Exited { .. } | SandboxStatus::Expired
-        ),
-        "unexpected standalone sandbox status"
+        !project.trim().is_empty() && project == config.project,
+        "PROJECT must exactly match the nonblank project in client.json"
     );
+    ensure!(
+        valid_repository(&config.repository),
+        "client.json repository must be a GitHub owner/repo"
+    );
+    launch_standalone(&home, &config, StandaloneLaunch::Snapshot)
+}
+
+enum StandaloneLaunch<'a> {
+    Command(&'a str),
+    Snapshot,
+}
+
+fn launch_standalone(
+    home: &ClientHome,
+    config: &ClientConfig,
+    launch: StandaloneLaunch<'_>,
+) -> Result<ExitCode> {
+    let dispatcher = Dispatcher::open(home, config)?;
+    let mut claims = config.allocation()?;
+    match launch {
+        StandaloneLaunch::Command(command) => claims["command"] = json!(command),
+        StandaloneLaunch::Snapshot => claims["snapshot"] = json!("build"),
+    }
+    let id = dispatcher.submit(SANDBOXES, &home.sign(claims, "JWT")?, "launch")?;
+    match launch {
+        StandaloneLaunch::Command(_) => writeln!(io::stderr().lock(), "Sandbox: {id}")?,
+        StandaloneLaunch::Snapshot => writeln!(
+            io::stderr().lock(),
+            "Sandbox: {id}; use ap sandbox {id} to check status and output"
+        )?,
+    }
+    let status = dispatcher.wait(&id, WAIT_LIMIT, true, None)?;
+    match (&launch, &status) {
+        (StandaloneLaunch::Snapshot, SandboxStatus::Exited { exit_code: 0, .. }) => {
+            writeln!(io::stderr().lock(), "Snapshot build succeeded.")?;
+        }
+        (StandaloneLaunch::Snapshot, SandboxStatus::Exited { exit_code, .. }) => {
+            writeln!(
+                io::stderr().lock(),
+                "Snapshot build failed (exit code {exit_code})."
+            )?;
+        }
+        (StandaloneLaunch::Snapshot, SandboxStatus::Expired) => {
+            bail!("snapshot build sandbox {id} expired without a result");
+        }
+        (StandaloneLaunch::Command(_), SandboxStatus::Exited { .. } | SandboxStatus::Expired) => (),
+        _ => bail!("unexpected standalone sandbox status"),
+    }
     report(&id, status)
 }
 
