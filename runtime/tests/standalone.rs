@@ -2128,6 +2128,63 @@ fn real_command_cancel_stops_the_vm_with_a_stalled_supervisor() {
 }
 
 #[test]
+#[ignore = "requires AP_SMOLVM"]
+fn standalone_runs_repository_hooks_before_the_command() {
+    let (dir, vm) = engine(
+        r#"
+if [ "$1" = machine ]; then
+  for arg do
+    shift
+    if [ "$prev" = -ec ]; then
+      arg="$(cat "$events/checkout")
+$arg"
+    fi
+    set -- "$@" "$arg"
+    prev=$arg
+  done
+fi
+exec "$events/smolvm" "$@"
+"#,
+    );
+    std::os::unix::fs::symlink(real_engine(), dir.path().join("smolvm")).unwrap();
+    let server = one_slot(vm);
+    for (n, setup, resume, code, logs, output) in [
+        (
+            1,
+            0,
+            0,
+            17,
+            "setup\nresume\ndiagnostic\n",
+            "setup\nresume\n",
+        ),
+        (2, 31, 0, 31, "setup\n.agents/setup failed\n", ""),
+        (3, 0, 32, 32, "setup\nresume\n.agents/resume failed\n", ""),
+    ] {
+        fs::write(
+            dir.path().join("checkout"),
+            format!(
+                r#"git() {{
+  test "$1" = clone
+  mkdir -p /workspace/repo/.agents
+  printf '#!/bin/sh\necho setup\necho setup >>trace\nexit {setup}\n' >/workspace/repo/.agents/setup
+  printf '#!/bin/sh\necho resume\necho resume >>trace\nexit {resume}\n' >/workspace/repo/.agents/resume
+  chmod +x /workspace/repo/.agents/*
+}}"#
+            ),
+        )
+        .unwrap();
+        let mut data = workload(n, 1, 512);
+        data["command"] = json!("cat trace; echo diagnostic >&2; exit 17");
+        let signed = server.sign(&data);
+        server.request(TOKEN, Some(&signed), 200);
+        let result = server.wait_for(data["sub"].as_str().unwrap());
+        assert_eq!(result["stderr"], logs, "{result}");
+        assert_eq!(result["stdout"], output, "{result}");
+        assert_eq!(result["exit_code"], code, "{result}");
+    }
+}
+
+#[test]
 #[ignore = "requires AP_SMOLVM and outbound HTTPS"]
 fn standalone_public_repository_survives_runtime_restart() {
     let mut server = Server::new(real_engine());

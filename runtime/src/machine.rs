@@ -20,6 +20,15 @@ test "$(wc -c </tmp/ap-command)" = "$2"
 printf 'ap:guest-ready\n' >&2
 git clone --quiet --depth 1 "$1" /workspace/repo </dev/null
 cd /workspace/repo
+for hook in .agents/setup .agents/resume; do
+    if test -f "$hook"; then
+        "$hook" </dev/null >&2 || {
+            status=$?
+            echo "$hook failed" >&2
+            exit "$status"
+        }
+    fi
+done
 exec /bin/sh /tmp/ap-command </dev/null"#;
 
 #[derive(Deserialize, Serialize)]
