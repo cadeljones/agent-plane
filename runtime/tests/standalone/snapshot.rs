@@ -41,12 +41,14 @@ fn snapshot_authority_is_scoped_and_distinct_from_commands_and_workspaces() {
     );
 }
 
+const CACHE: &str = if cfg!(target_os = "macos") {
+    "Library/Caches"
+} else {
+    ".cache"
+};
+
 fn fixture() -> (TempDir, PathBuf) {
-    let cache = if cfg!(target_os = "macos") {
-        "Library/Caches"
-    } else {
-        ".cache"
-    };
+    let cache = CACHE;
     let script = format!(
         r#"
 case "$1:$2" in
@@ -60,11 +62,24 @@ case "$1:$2" in
     d={cache}/smolvm/vms/26f8567f25691822
     mkdir -p "$d"
     printf box >"$d/name"
-    if ! test -e snapshot-pin; then
-      for disk in storage overlay; do
-        dd if=/dev/null of="$d/$disk.raw" bs=1048576 seek=2048 2>/dev/null || exit 1
-        printf 1 >"$d/$disk.formatted"
-      done
+    case "$8" in
+      local:*)
+        printf '%s\n' "$8" >>"$events/prepared-creates"
+        test -f "{cache}/smolvm-image-archives/${{8#local:}}/archive.tar" || exit 1;;
+      *)
+        if ! test -e snapshot-pin; then
+          for disk in storage overlay; do
+            dd if=/dev/null of="$d/$disk.raw" bs=1048576 seek=2048 2>/dev/null || exit 1
+            printf 1 >"$d/$disk.formatted"
+          done
+        fi;;
+    esac;;
+  machine:start)
+    if test -f "$events/prepared-creates"; then
+      id=${{SMOLVM_BOOT_BINARY%/*}}
+      d={cache}/smolvm/vms/26f8567f25691822
+      test "$(cat "$d/storage.formatted")$(cat "$d/overlay.formatted")" = 11 || exit 1
+      dd if="$d/storage.raw" of="$events/start-${{id##*/}}" bs=1 count=1 2>/dev/null || exit 1
     fi;;
   machine:exec)
     for last do :; done
@@ -72,12 +87,132 @@ case "$1:$2" in
       printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
     elif test -e "$events/fail-setup"; then
       exit 42
+    elif test -f "$events/prepared-creates"; then
+      case "$last" in
+        *'.agents/setup </dev/null; fi; sync'*)
+          seed=S
+          if test -f "$events/rebuild"; then seed=T; fi
+          printf '%s' "$seed" | dd of={cache}/smolvm/vms/26f8567f25691822/storage.raw bs=1 conv=notrunc 2>/dev/null || exit 1;;
+      esac
     fi;;
 esac
 {WORKSPACE_ENGINE}
 "#
     );
     engine(&script)
+}
+
+fn prepared_server(vm: PathBuf) -> (Server, PathBuf) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"archive"));
+    let share = dir.path().join("public-images").join(&digest);
+    fs::create_dir_all(&share).unwrap();
+    let archive = share.join("archive.tar");
+    fs::write(&archive, b"archive").unwrap();
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&share, fs::Permissions::from_mode(0o500)).unwrap();
+    let base = dir.path().join("sandbox-base");
+    fs::create_dir(&base).unwrap();
+    for disk in ["storage", "overlay"] {
+        let path = base.join(format!("{disk}.raw"));
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(2 << 30).unwrap();
+        file.write_all_at(b"B", 0).unwrap();
+        file.write_all_at(&[0x53, 0xef], 1080).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::write(base.join(format!("{disk}.formatted")), "1").unwrap();
+    }
+    let config = json!({"host_id":"lab","smolvm":vm,"sandbox_sha256":digest,"sandbox_base":true});
+    fs::write(dir.path().join("runtime.json"), config.to_string()).unwrap();
+    let sealed = Command::new(env!("CARGO_BIN_EXE_ap-runtime"))
+        .arg(dir.path())
+        .arg("seal-sandbox-base")
+        .output()
+        .unwrap();
+    assert!(sealed.status.success(), "{sealed:?}");
+    (Server::with_dir(config, dir), archive)
+}
+
+#[test]
+fn prepared_base_branches_privately_prefers_scoped_snapshot_and_wakes_its_own_disk() {
+    use std::os::unix::fs::FileExt;
+
+    let (_dir, vm) = fixture();
+    let (server, archive) = prepared_server(vm);
+    start_workspace(&server, ID, None);
+    let cloned = workspace_disk(&server)
+        .join(CACHE)
+        .join("smolvm/vms/26f8567f25691822/storage.raw");
+    let source = server.dir.path().join("sandbox-base/storage.raw");
+    let inode = fs::metadata(&cloned).unwrap().ino();
+    assert_ne!(inode, fs::metadata(&source).unwrap().ino());
+    assert_eq!(fs::metadata(&source).unwrap().nlink(), 1);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&cloned)
+        .unwrap()
+        .write_all_at(b"W", 0)
+        .unwrap();
+    suspend(&server, ID);
+
+    assert_eq!(finished(&launch_build(&server, 1))["exit_code"], 0);
+    fs::File::create(server.events.join("rebuild")).unwrap();
+    assert_eq!(finished(&launch_build(&server, 2))["exit_code"], 0);
+    for (n, data, seed) in [(3, scoped_command(3), b'T'), (4, workload(4, 1, 512), b'B')] {
+        server.request(TOKEN, Some(&server.sign(&data)), 200);
+        let id = format!("{n:032x}");
+        assert_eq!(finished(&job(&server).with_file_name(&id))["exit_code"], 0);
+        assert_eq!(
+            fs::read(server.events.join(format!("start-{id}"))).unwrap(),
+            [seed]
+        );
+    }
+    let mut byte = [0];
+    fs::File::open(source)
+        .unwrap()
+        .read_exact_at(&mut byte, 0)
+        .unwrap();
+    assert_eq!(byte, [b'B']);
+
+    fs::remove_file(server.dir.path().join("sandbox-base/seal")).unwrap();
+    start_workspace(&server, WAKE, Some(ID));
+    assert_eq!(fs::metadata(cloned).unwrap().ino(), inode);
+    assert_eq!(
+        fs::read(server.events.join(format!("start-{WAKE}"))).unwrap(),
+        b"W"
+    );
+    let creates = fs::read_to_string(server.events.join("prepared-creates")).unwrap();
+    assert_eq!(creates.lines().count(), 5);
+    assert!(creates.lines().all(|line| line.starts_with("local:")));
+    suspend(&server, WAKE);
+    lifecycle(&server, WAKE, "archive", 200);
+    assert!(!workspace_disk(&server).exists());
+    fs::set_permissions(archive.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn changed_prepared_archive_fails_closed_before_create_or_legacy_run() {
+    let (_dir, vm) = fixture();
+    let (mut server, archive) = prepared_server(vm);
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&archive, b"replace").unwrap();
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o400)).unwrap();
+    server.request(TOKEN, Some(&server.sign(&claims())), 200);
+    assert_eq!(finished(&job(&server))["exit_code"], 125);
+    assert!(!server.events.join("prepared-creates").exists());
+    server.process.kill().unwrap();
+    server.process.wait().unwrap();
+    let failed = Command::new(env!("CARGO_BIN_EXE_ap-runtime"))
+        .arg(server.dir.path())
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("sandbox base seal mismatch"));
+    fs::set_permissions(archive.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn launch_build(server: &Server, n: u32) -> PathBuf {
