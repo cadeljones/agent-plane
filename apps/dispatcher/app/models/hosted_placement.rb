@@ -1,0 +1,66 @@
+class HostedPlacement < ActiveRecord::Base
+  SCOPE_FIELDS = %w[owner broker_id project compartment policy_revision repository].freeze
+  METADATA_FIELDS = %w[session_id harness_id status harness interface model_id sandbox_id resume_from].freeze
+  TERMINAL_STATUSES = %w[suspended exited expired].freeze
+  STATUS_ADVANCES = {
+    "starting" => %w[running stopping] + TERMINAL_STATUSES,
+    "running" => %w[stopping] + TERMINAL_STATUSES,
+    "stopping" => TERMINAL_STATUSES
+  }.freeze
+
+  class Conflict < StandardError; end
+
+  scope :confirmed, -> { where.not(harness_id: nil) }
+
+  def self.reserve!(launch, bindings)
+    attributes = launch.placement
+    session = where(broker_id: bindings.fetch("broker_id"), session_id: attributes.fetch("session_id"))
+
+    transaction do
+      existing = find_by(broker_id: bindings.fetch("broker_id"), operation_id: launch.operation_id)
+      first = session.order(:id).first
+      raise OperatorJws::Invalid if [existing, first].compact.any? { |record| record.slice(*SCOPE_FIELDS) != bindings }
+      raise Conflict if existing && existing.launch_digest != launch.digest
+      raise OperatorJws::Invalid unless existing || launch.fresh?
+
+      previous = session.confirmed.order(:id).last
+      if existing&.harness_id
+        raise Conflict unless existing == previous
+      elsif previous
+        unless previous.harness == attributes["harness"] && previous.model_id == attributes["model_id"] &&
+            previous.sandbox_id.nil? == attributes["sandbox_id"].nil?
+          raise OperatorJws::Invalid
+        end
+        raise Conflict unless previous.harness_id == attributes["resume_from"] && TERMINAL_STATUSES.include?(previous.status)
+      elsif attributes["resume_from"]
+        raise OperatorJws::Invalid
+      end
+
+      if attributes["sandbox_id"] && !SandboxOperation.confirmed.exists?(bindings.merge(attributes.slice("sandbox_id", "session_id")))
+        raise OperatorJws::Invalid
+      end
+      existing || create!(bindings.merge(attributes, operation_id: launch.operation_id, launch_digest: launch.digest, status: "starting"))
+    end
+  end
+
+  def record_result!(result)
+    with_lock do
+      latest = self.class.confirmed.where(broker_id: broker_id, session_id: session_id).order(:id).last
+      raise Conflict unless harness_id ? latest == self : latest&.harness_id == resume_from
+
+      returned_id, returned_status = result.values_at("harness_id", "status")
+      raise BrokerClient::Unconfirmed if harness_id && harness_id != returned_id
+
+      self.harness_id = returned_id
+      self.status = returned_status if STATUS_ADVANCES.fetch(status, []).include?(returned_status)
+      save!
+      metadata
+    end
+  rescue ActiveRecord::RecordNotUnique
+    raise BrokerClient::Unconfirmed
+  end
+
+  def metadata
+    slice(*METADATA_FIELDS)
+  end
+end

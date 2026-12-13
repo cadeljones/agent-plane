@@ -91,7 +91,7 @@ fn install_shares_a_unique_host_key_only_with_local_broker_and_runtime() {
         let root = home.path().join("cluster");
         fs::create_dir(&root).unwrap();
         let services = Services::install(&root, &bundle, REPO, None).unwrap();
-        let spec = services.job(3, Uuid::new_v4());
+        let spec = services.job("dispatcher", Uuid::new_v4());
         let dir = services.dir;
         let enabled = !models["pi"].is_null();
         assert_eq!(spec.to_string().contains("/tmp/panes.sock"), enabled);
@@ -244,4 +244,513 @@ fn worker_installs_required_remote_assets_and_refuses_enrollment_changes() {
     legacy_worker.verify_worker(&legacy).unwrap();
     assert!(!legacy_worker.dir.join("runtime/harnesses").exists());
     assert!(legacy_worker.verify_worker(&receive()).is_err());
+}
+
+const PI_URL: &str = "https://server.example/v1/chat/completions";
+const CLAUDE_URL: &str = "https://other.example/v1/messages";
+
+fn inference_manifest() -> Value {
+    json!({"session_request_limit":100,"pi":{"url":PI_URL,"model":"upstream-model"}})
+}
+
+fn inference_bundle(bundle: &Path) {
+    controls(bundle);
+    runtime(bundle);
+    put(bundle, "harnesses/claude.tar", "claude archive");
+    put(bundle, "hosted.json", MODEL_FILE);
+    put(bundle, "inference.json", &inference_manifest().to_string());
+    put(bundle, "model.tar", "model image");
+}
+
+fn job_config(services: &Services, role: &str) -> Value {
+    services.job(role, Uuid::nil())["TaskGroups"][0]["Tasks"][0]["Config"].clone()
+}
+
+fn flag_values<'a>(config: &'a Value, flag: &str) -> Vec<&'a str> {
+    config["args"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .filter(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str().unwrap())
+        .collect()
+}
+
+fn worker_target() -> Worker {
+    serde_json::from_value(json!({
+        "host":"worker.local","port":22,"user":"worker","identity":"/key",
+        "known_hosts":"/hosts","ap":"/bin/ap","home":"/home/worker/plane","bundle":"/release"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn inference_requires_exactly_the_hosted_harnesses_and_a_regular_model_archive() {
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    let root = lab.path().join("cluster");
+    fs::create_dir(&root).unwrap();
+    inference_bundle(&bundle);
+    for hosted in [
+        None,
+        Some(r#"{"claude":"local/model"}"#),
+        Some(r#"{"pi":"local/model","claude":"local/claude"}"#),
+    ] {
+        if let Some(hosted) = hosted {
+            put(&bundle, "hosted.json", hosted);
+        } else {
+            fs::remove_file(bundle.join("hosted.json")).unwrap();
+        }
+        let error = Services::install(&root, &bundle, REPO, None).err().unwrap();
+        assert!(error.to_string().contains("hosted.json"), "{error:#}");
+        assert!(!root.join("services").exists());
+    }
+    put(&bundle, "hosted.json", MODEL_FILE);
+    fs::remove_file(bundle.join("model.tar")).unwrap();
+    for replacement in [None, Some(""), Some("symlink")] {
+        match replacement {
+            Some("symlink") => symlink("broker.tar", bundle.join("model.tar")).unwrap(),
+            Some(bytes) => put(&bundle, "model.tar", bytes),
+            None => (),
+        }
+        let error = Services::install(&root, &bundle, REPO, None).err().unwrap();
+        assert!(
+            error.to_string().contains("bundle file model.tar"),
+            "{error:#}"
+        );
+        assert!(!root.join("services").exists());
+        if replacement.is_some() {
+            fs::remove_file(bundle.join("model.tar")).unwrap();
+        }
+    }
+    fs::remove_file(bundle.join("inference.json")).unwrap();
+    symlink("missing.json", bundle.join("inference.json")).unwrap();
+    assert!(Services::install(&root, &bundle, REPO, None).is_err());
+    assert!(!root.join("services").exists());
+}
+
+#[test]
+fn inference_rejects_ambiguous_https_urls_and_malformed_manifests() {
+    let lab = lab();
+    let dir = lab.path();
+    for url in [
+        "http://server.example/v1/chat/completions",
+        "https://server.example/v1/messages",
+        "https://server.example/v1/chat/completions/",
+        "https://server.example/v1/chat/completions?",
+        "https://server.example/v1/chat/completions#fragment",
+        "https://server.example/a/../v1/chat/completions",
+        "https://server.example/v1/chat/%63ompletions",
+        "https://user@server.example/v1/chat/completions",
+        "https://@server.example/v1/chat/completions",
+        "https://*.example/v1/chat/completions",
+        "https://server.example./v1/chat/completions",
+        "https://server..example/v1/chat/completions",
+        "https://-server.example/v1/chat/completions",
+        "https://server%2eexample/v1/chat/completions",
+        "https://server.example\\/v1/chat/completions",
+        "https://server.example\t/v1/chat/completions",
+        "https://server.example:0/v1/chat/completions",
+        "https://server.example:65536/v1/chat/completions",
+        "https://server.example:/v1/chat/completions",
+        "https://localhost/v1/chat/completions",
+        "https://foo.localhost/v1/chat/completions",
+        "https://127.0.0.1/v1/chat/completions",
+        "https://0x7f.0x1/v1/chat/completions",
+        "https://[::1]/v1/chat/completions",
+    ] {
+        let mut manifest = inference_manifest();
+        manifest["pi"]["url"] = json!(url);
+        put(dir, "inference.json", &manifest.to_string());
+        let error = Inference::load(dir).err().unwrap();
+        assert!(
+            error.to_string().contains("upstream URL"),
+            "{url}: {error:#}"
+        );
+    }
+    for manifest in [
+        "{}".to_owned(),
+        r#"{"session_request_limit":100}"#.to_owned(),
+        r#"[100, {"url":"https://server.example/v1/chat/completions","model":"model"}]"#.to_owned(),
+        format!(r#"{{"session_request_limit":100,"pi":["{PI_URL}","model"]}}"#),
+        format!(
+            r#"{{"session_request_limit":100,"pi":{{"url":"{PI_URL}","model":"x","model":"y"}}}}"#
+        ),
+        inference_manifest()
+            .to_string()
+            .replace("\"pi\"", "\"unknown\""),
+    ] {
+        put(dir, "inference.json", &manifest);
+        assert!(Inference::load(dir).is_err(), "{manifest}");
+    }
+    for (field, value) in [
+        ("session_request_limit", json!(0)),
+        ("session_request_limit", json!(1_000_001)),
+        ("session_request_limit", json!(-1)),
+        ("session_request_limit", json!("100")),
+        ("session_request_limit", json!(1.5)),
+        ("claude", Value::Null),
+        ("pi", json!({"url":PI_URL,"model":"not a model"})),
+        ("pi", json!({"url":PI_URL,"model":"a".repeat(201)})),
+        (
+            "pi",
+            json!({"url":PI_URL,"model":"model","credential":"secret"}),
+        ),
+    ] {
+        let mut manifest = inference_manifest();
+        manifest[field] = value;
+        put(dir, "inference.json", &manifest.to_string());
+        assert!(Inference::load(dir).is_err(), "{manifest}");
+    }
+}
+
+#[test]
+fn inference_isolates_gateway_mounts_credentials_and_broker_egress_across_reload() {
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    inference_bundle(&bundle);
+    for (models, pi, claude, hosts, limit) in [
+        (
+            json!({"pi":"local/pi"}),
+            Some(PI_URL),
+            None,
+            vec!["server.example"],
+            1,
+        ),
+        (
+            json!({"claude":"local/claude"}),
+            None,
+            Some(CLAUDE_URL),
+            vec!["other.example"],
+            1_000_000,
+        ),
+        (
+            json!({"pi":"local/pi","claude":"local/claude"}),
+            Some(PI_URL),
+            Some(CLAUDE_URL),
+            vec!["server.example", "other.example"],
+            100,
+        ),
+        (
+            json!({"pi":"local/pi","claude":"local/claude"}),
+            Some(PI_URL),
+            Some("https://SERVER.EXAMPLE:8443/v1/messages"),
+            vec!["server.example"],
+            100,
+        ),
+    ] {
+        let home = tempfile::tempdir_in(lab.path()).unwrap();
+        let root = home.path().join("cluster");
+        fs::create_dir(&root).unwrap();
+        put(&bundle, "hosted.json", &models.to_string());
+        let mut manifest = json!({"session_request_limit":limit});
+        for (harness, url) in [("pi", pi), ("claude", claude)] {
+            if let Some(url) = url {
+                manifest[harness] = json!({"url":url,"model":format!("upstream/{harness}")});
+            }
+        }
+        put(&bundle, "inference.json", &manifest.to_string());
+        let installed = Services::install(&root, &bundle, REPO, None).unwrap();
+        let services = Services::load(&root).unwrap().unwrap();
+        let dir = &services.dir;
+        let broker = settings(dir, "broker");
+        let gateway = fs::read_to_string(dir.join(GATEWAY_TOKEN)).unwrap();
+        assert_eq!(gateway.len(), 64);
+        assert!(
+            gateway
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        assert_eq!(mode(&dir.join(GATEWAY_TOKEN)), 0o600);
+        assert_eq!(fs::read_dir(dir.join("model/config")).unwrap().count(), 1);
+        assert!(!dir.join("model/data").exists());
+        assert_eq!(broker["BROKER_GATEWAY_TOKEN"], gateway);
+        assert_ne!(broker["BROKER_DISPATCHER_TOKEN"], gateway);
+        assert_ne!(broker["BROKER_PROVISIONER_TOKEN"], gateway);
+        assert_eq!(broker["BROKER_SESSION_REQUEST_LIMIT"], limit.to_string());
+        assert_eq!(mode(&dir.join("model.tar")), 0o600);
+        assert_eq!(
+            fs::read_to_string(dir.join("model.tar")).unwrap(),
+            "model image"
+        );
+        for (harness, url) in [("PI", pi), ("CLAUDE", claude)] {
+            let key = harness.to_ascii_lowercase();
+            assert_eq!(broker[format!("BROKER_{harness}_MODEL")], models[&key]);
+            assert_eq!(broker[format!("BROKER_{harness}_UPSTREAM_URL")], json!(url));
+            assert_eq!(
+                broker[format!("BROKER_{harness}_UPSTREAM_MODEL")],
+                manifest[&key]["model"]
+            );
+        }
+        assert_eq!(
+            services.roles(),
+            ["runtime", "provisioner", "broker", "model", "dispatcher"]
+        );
+        for &role in services.roles() {
+            let config = job_config(&services, role);
+            assert_eq!(config, job_config(&installed, role));
+            assert_eq!(
+                flag_values(&config, "--allow-host"),
+                if role == "broker" {
+                    hosts.clone()
+                } else {
+                    vec![]
+                }
+            );
+            for flag in ["--net", "--allow-host-pattern", "--allow-cidr", "--port"] {
+                assert!(flag_values(&config, flag).is_empty(), "{role}: {flag}");
+            }
+            assert!(!config.to_string().contains(&gateway));
+        }
+        for role in ["provisioner", "dispatcher"] {
+            let settings = settings(dir, role).to_string();
+            assert!(!settings.contains(&gateway));
+            assert!(!settings.contains("UPSTREAM"));
+        }
+        let job = services.job("model", Uuid::nil());
+        assert_eq!(job["ID"], "ap-model");
+        assert_eq!(job["Type"], "service");
+        let config = job_config(&services, "model");
+        assert_eq!(flag_values(&config, "--cpus"), ["1"]);
+        assert_eq!(flag_values(&config, "--mem"), ["768"]);
+        assert_eq!(
+            flag_values(&config, "--volume"),
+            [format!(
+                "{}/model/config:/config:ro:uid=1000,gid=0",
+                dir.display()
+            )]
+        );
+        assert_eq!(
+            flag_values(&config, "--mount-socket"),
+            [format!("{}/broker.sock:/tmp/broker.sock", dir.display())]
+        );
+        assert_eq!(
+            flag_values(&config, "--expose-socket"),
+            [format!(
+                "/tmp/gateway.sock:{}/runtime/gateway.sock",
+                dir.display()
+            )]
+        );
+        assert_eq!(flag_values(&config, "--"), ["/app/gateway"]);
+        assert!(
+            flag_values(&job_config(&services, "dispatcher"), "--mount-socket")
+                .contains(&format!("{}/broker.sock:/tmp/broker.sock", dir.display()).as_str())
+        );
+    }
+}
+
+#[test]
+fn inference_adds_only_the_gateway_reverse_forward_to_remote_workers() {
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    inference_bundle(&bundle);
+    for enabled in [true, false] {
+        let home = tempfile::tempdir_in(lab.path()).unwrap();
+        let root = home.path().join("cluster");
+        fs::create_dir(&root).unwrap();
+        if !enabled {
+            fs::remove_file(bundle.join("inference.json")).unwrap();
+        }
+        Services::install(&root, &bundle, REPO, Some(worker_target())).unwrap();
+        let services = Services::load(&root).unwrap().unwrap();
+        let dir = &services.dir;
+        let config = job_config(&services, "runtime");
+        assert_eq!(config["command"], "/usr/bin/ssh");
+        assert_eq!(
+            config["args"].as_array().unwrap().last().unwrap(),
+            "worker.local"
+        );
+        assert_eq!(
+            flag_values(&config, "-L"),
+            [format!(
+                "{}/runtime/runtime.sock:/home/worker/plane/cluster/services/runtime/runtime.sock",
+                dir.display()
+            )]
+        );
+        let expected = format!(
+            "/home/worker/plane/cluster/services/runtime/gateway.sock:{}/runtime/gateway.sock",
+            dir.display()
+        );
+        assert_eq!(
+            flag_values(&config, "-R"),
+            if enabled {
+                vec![expected.as_str()]
+            } else {
+                vec![]
+            }
+        );
+        assert!(
+            config["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("-oExitOnForwardFailure=yes"))
+        );
+        assert_eq!(dir.join("model.tar").exists(), enabled);
+        assert_eq!(services.roles().contains(&"model"), enabled);
+        assert!(!dir.join("ap-runtime").exists());
+        let enrollment = Enrollment::load(dir, BROKER_HOST_KEY).unwrap();
+        let bytes = serde_json::to_vec(&enrollment).unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(!wire.contains("upstream"));
+        assert!(!wire.contains(PI_URL));
+        if enabled {
+            assert!(!wire.contains(&fs::read_to_string(dir.join(GATEWAY_TOKEN)).unwrap()));
+        }
+        let worker_root = home.path().join("worker");
+        fs::create_dir(&worker_root).unwrap();
+        let worker =
+            Services::worker(&worker_root, &bundle, Enrollment::decode(&bytes).unwrap()).unwrap();
+        assert_eq!(worker.roles(), ["runtime"]);
+        assert!(!worker.dir.join("model.tar").exists());
+        assert!(!worker.dir.join("inference.json").exists());
+        assert!(!worker.dir.join(GATEWAY_TOKEN).exists());
+    }
+}
+
+#[test]
+fn inference_rejects_paths_incompatible_with_private_socket_forwarding() {
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    inference_bundle(&bundle);
+    let parent = lab.path().join("cluster");
+    let longest_home = 99 - parent.join("services/dispatcher.sock").as_os_str().len();
+    let long = lab
+        .path()
+        .join("a".repeat(longest_home - 1))
+        .join("cluster");
+    let escaped = lab.path().join("back\\slash").join("cluster");
+    for (root, reason) in [(&long, "model gateway socket"), (&escaped, "backslashes")] {
+        fs::create_dir_all(root).unwrap();
+        let error = Services::install(root, &bundle, REPO, Some(worker_target()))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(reason), "{error:#}");
+        assert!(!root.join("services").exists());
+    }
+}
+
+#[test]
+fn upgrade_model_replaces_only_the_archive_and_requires_inference_to_be_enabled() {
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    let replacement = lab.path().join("replacement");
+    inference_bundle(&bundle);
+    put(&replacement, "model.tar", "updated image");
+    for enabled in [true, false] {
+        let home = tempfile::tempdir_in(lab.path()).unwrap();
+        let root = home.path().join("cluster");
+        put(
+            &root,
+            "agent.json",
+            r#"{"ports":{"http":14646,"rpc":14647,"serf":14648}}"#,
+        );
+        put(&root, "token", &Uuid::nil().to_string());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        if !enabled {
+            fs::remove_file(bundle.join("inference.json")).unwrap();
+        }
+        let appliance = Appliance::open(root.clone()).unwrap();
+        let services = Services::install(&root, &bundle, REPO, None).unwrap();
+        let dir = &services.dir;
+        let broker = settings(dir, "broker");
+        if enabled {
+            let token = fs::read(dir.join(GATEWAY_TOKEN)).unwrap();
+            let config = job_config(&services, "model");
+            assert!(
+                services
+                    .upgrade(&appliance, "model", lab.path(), false)
+                    .is_err()
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("model.tar")).unwrap(),
+                "model image"
+            );
+            services
+                .upgrade(&appliance, "model", &replacement, false)
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("model.tar")).unwrap(),
+                "updated image"
+            );
+            assert_eq!(fs::read(dir.join(GATEWAY_TOKEN)).unwrap(), token);
+            assert_eq!(job_config(&services, "model"), config);
+        } else {
+            assert!(
+                services
+                    .upgrade(&appliance, "model", &replacement, false)
+                    .is_err()
+            );
+            assert!(!dir.join("model.tar").exists());
+            assert!(!dir.join(GATEWAY_TOKEN).exists());
+            assert!(flag_values(&job_config(&services, "broker"), "--allow-host").is_empty());
+            assert!(broker.get("BROKER_GATEWAY_TOKEN").is_none());
+        }
+        assert_eq!(settings(dir, "broker"), broker);
+    }
+}
+
+#[test]
+fn model_readiness_checks_authenticated_and_unsigned_get_health() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+    };
+
+    let lab = lab();
+    let bundle = lab.path().join("bundle");
+    let root = lab.path().join("cluster");
+    fs::create_dir(&root).unwrap();
+    inference_bundle(&bundle);
+    let services = Services::install(&root, &bundle, REPO, None).unwrap();
+    for (statuses, success) in [
+        (vec![204, 401], true),
+        (vec![204, 204], false),
+        (vec![200], false),
+    ] {
+        let socket = services.socket("model");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let gateway = fs::read_to_string(services.dir.join(GATEWAY_TOKEN)).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for (i, status) in statuses.into_iter().enumerate() {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(err) => panic!("gateway readiness request not received: {err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let lines: Vec<_> = BufReader::new(&mut stream)
+                    .lines()
+                    .map(|line| line.unwrap())
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert_eq!(lines[0], "GET /health HTTP/1.1");
+                assert_eq!(
+                    lines.iter().find(|line| line.starts_with("authorization:")),
+                    (i == 0)
+                        .then(|| format!("authorization: Bearer {gateway}"))
+                        .as_ref()
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let result = services.check("model", Duration::ZERO);
+        server.join().unwrap();
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        fs::remove_file(socket).unwrap();
+    }
 }

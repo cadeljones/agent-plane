@@ -317,6 +317,14 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
       get "#{PATH}/#{NEXT_SANDBOX_ID}", headers: AUTH
       assert_response :ok
       assert_equal exited.merge(output, "session_id" => SESSION_ID, "resume_from" => SANDBOX_ID), response.parsed_body
+
+      reply 200, exited.merge(output, "recover_from" => NEXT_SANDBOX_ID)
+      get "#{PATH}/#{NEXT_SANDBOX_ID}", headers: AUTH
+      assert_response :bad_gateway
+      reply 200, exited.merge(output, "recover_from" => SANDBOX_ID)
+      get "#{PATH}/#{NEXT_SANDBOX_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal SANDBOX_ID, response.parsed_body.fetch("recover_from")
     end
   end
 

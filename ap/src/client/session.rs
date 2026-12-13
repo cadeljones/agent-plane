@@ -77,7 +77,7 @@ impl Selection {
             "--interface must be tui or rpc for pi, or tui or stream-json for claude"
         );
         ensure!(
-            crate::hosted::valid_model(&self.model_id),
+            crate::hosted::valid_model_id(&self.model_id),
             "invalid hosted model ID"
         );
         Ok(())
