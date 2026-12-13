@@ -16,7 +16,10 @@ use axum::{
 use ed25519_dalek::{VerifyingKey, pkcs8::DecodePublicKey};
 use lease::{Lease, valid_id};
 use machine::Output;
-use reservations::{Claim, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, finish, reconcile};
+use reservations::{
+    Claim, Completion, MAX_CPUS, MAX_MEMORY_MIB, Reservations, durable, finish, read_result,
+    reconcile,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -94,23 +97,28 @@ async fn status(State(runtime): State<Arc<Runtime>>, Path(id): Path<String>) -> 
         return Err(StatusCode::NOT_FOUND);
     }
     let claim = Claim::read(&job).map_err(internal)?;
-    let output = reconcile(&job, &claim, &runtime.boot).map_err(internal)?;
+    let is_workspace = job.join("workspace").is_file();
+    let mut result = reconcile(&job, &claim, &runtime.boot).map_err(internal)?;
+    if is_workspace
+        && result.is_none()
+        && !workspace::available(&job, &claim, &runtime.boot).map_err(internal)?
+    {
+        result = read_result(&job).map_err(internal)?;
+        if result.is_none() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    let status = match &result {
+        Some(result) if result.suspended && job.join("archived").is_file() => "archived",
+        Some(result) if result.suspended => "suspended",
+        Some(_) => "exited",
+        None if is_workspace && !job.join("ready").is_file() => "starting",
+        None => "running",
+    };
     Ok(Json(Sandbox {
         sandbox_id: id,
-        status: if output.is_some() {
-            if job.join("archived").is_file() {
-                "archived"
-            } else if job.join("suspended").is_file() {
-                "suspended"
-            } else {
-                "exited"
-            }
-        } else if job.join("workspace").is_file() && !job.join("ready").is_file() {
-            "starting"
-        } else {
-            "running"
-        },
-        output,
+        status,
+        output: result.map(|r| r.output),
     }))
 }
 
@@ -173,23 +181,26 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str) -> Result<()> {
             "lease does not match its claim"
         );
         if let Some(space) = &lease.workspace {
-            workspace::run(&job, &config.smolvm, &lease, space).await
+            workspace::run(&job, &config.smolvm, &lease, space).await?;
+            Ok(Completion::suspended())
         } else {
-            machine::run(&job, &config.smolvm, lease).await
+            Ok(Completion::exited(
+                machine::run(&job, &config.smolvm, lease).await?,
+            ))
         }
     };
-    let output = match start.await {
-        Ok(output) => output,
+    let result = match start.await {
+        Ok::<_, anyhow::Error>(result) => result,
         Err(error) => {
             eprintln!("sandbox {id}: {error}");
-            Output::failure(if lease::now()? >= claim.exp {
+            Completion::exited(Output::failure(if lease::now()? >= claim.exp {
                 "compute lease expired"
             } else {
                 "sandbox failed to start"
-            })
+            }))
         }
     };
-    while !finish(&job, &claim, true, &output)? {
+    while !finish(&job, &claim, true, &result)? {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(())
@@ -240,7 +251,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     let lock = File::create("runtime.lock")?;
     lock.try_lock()
         .context("another runtime owns this directory")?;
-    for dir in ["jobs", "pending", engine::IMAGE_CACHE] {
+    for dir in ["jobs", "pending", "spaces", engine::IMAGE_CACHE] {
         fs::create_dir_all(dir)?;
         ensure!(
             fs::symlink_metadata(dir)?.is_dir(),

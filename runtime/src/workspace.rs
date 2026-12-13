@@ -2,7 +2,7 @@ use crate::{
     ApiResult, Launch, Runtime, engine, internal,
     lease::{Lease, LifecycleGrant, Workspace, valid_id},
     machine::{self, Output},
-    reservations::durable,
+    reservations::{Claim, durable, ending, read_result, supervisor_live},
     status,
 };
 use anyhow::{Context, Result, ensure};
@@ -16,19 +16,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
+    io,
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::{
-    io::AsyncWriteExt,
-    net::UnixListener,
-    process::Command,
-    sync::Mutex,
-    time::{sleep, timeout},
-};
+use tempfile::{NamedTempFile, TempDir};
+use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command, sync::Mutex, time::sleep};
 
 const REPO: &str = "/workspace/repo";
 const SCRIPT: &str = include_str!("tool.py");
@@ -70,6 +67,35 @@ struct Owner {
     memory_mib: u32,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Placement {
+    id: String,
+    previous: Option<String>,
+    owner: Owner,
+    disk: engine::State,
+}
+
+impl Placement {
+    fn read(dir: &Path) -> Result<Self> {
+        let placement: Self = serde_json::from_slice(&fs::read(dir.join("placement"))?)?;
+        ensure!(
+            valid_id(&placement.id) && placement.previous.as_deref().is_none_or(valid_id),
+            "invalid workspace placement"
+        );
+        Ok(placement)
+    }
+
+    fn write(&self, dir: &Path, lock: &File) -> Result<()> {
+        let mut file = NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, self)?;
+        durable(file.as_file())?;
+        file.persist(dir.join("placement"))?;
+        durable(lock)?;
+        Ok(())
+    }
+}
+
 struct Guest {
     smolvm: PathBuf,
     state: PathBuf,
@@ -96,11 +122,26 @@ pub async fn suspend(
     if !job.join("workspace").is_file() {
         return Err(StatusCode::NOT_FOUND);
     }
-    if !job.join("ready").is_file() {
+    if read_result(&job)
+        .map_err(internal)?
+        .is_some_and(|r| r.suspended)
+        && !job.join("archived").is_file()
+    {
+        return status(State(runtime), RoutePath(id)).await;
+    }
+    let claim = Claim::read(&job).map_err(internal)?;
+    if !job.join("ready").is_file()
+        || !available(&job, &claim, &runtime.boot).map_err(internal)?
+        || ending(&job).map_err(internal)?
+    {
         return Err(StatusCode::CONFLICT);
     }
     File::create(job.join("suspend")).map_err(internal)?;
     status(State(runtime), RoutePath(id)).await
+}
+
+pub fn available(job: &Path, claim: &Claim, boot: &str) -> Result<bool> {
+    Ok(claim.boot == boot && crate::lease::now()? < claim.exp && supervisor_live(job)?)
 }
 
 pub async fn archive(
@@ -120,7 +161,10 @@ pub async fn archive(
     if !job.join("workspace").is_file() {
         return Err(StatusCode::NOT_FOUND);
     }
-    if !job.join("result").is_file() || !job.join("suspended").is_file() {
+    if !read_result(&job)
+        .map_err(internal)?
+        .is_some_and(|r| r.suspended)
+    {
         return Err(StatusCode::CONFLICT);
     }
     if job.join("archived").is_file() {
@@ -133,32 +177,52 @@ pub async fn archive(
     status(State(runtime), RoutePath(id)).await
 }
 
-fn discard(job: &Path, placement: &str) -> Result<(), StatusCode> {
-    let workspace = fs::read_to_string(job.join("workspace")).map_err(internal)?;
-    if !valid_id(&workspace) {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    let dir = Path::new("spaces").join(workspace);
-    let lock = File::open(&dir).map_err(internal)?;
+fn discard(job: &Path, id: &str) -> Result<(), StatusCode> {
+    let dir = workspace_dir(job).map_err(internal)?;
+    let lock = engine::open_directory(&dir).map_err(internal)?;
     lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
-    if fs::read_to_string(dir.join("placement")).map_err(internal)? != placement {
+    if job.join("archived").is_file() {
+        return Ok(());
+    }
+    let placement = Placement::read(&dir).map_err(internal)?;
+    if placement.id != id {
         return Err(StatusCode::CONFLICT);
     }
-    File::create(job.join("archiving")).map_err(internal)?;
-    durable(&File::open(job).map_err(internal)?).map_err(internal)?;
-    let disk = dir.join("vm");
-    if disk.try_exists().map_err(internal)? {
-        fs::remove_dir_all(disk).map_err(internal)?;
-        durable(&lock).map_err(internal)?;
-    }
+    remove_disk(&dir, &lock, &placement.disk, &job.join("archiving")).map_err(internal)?;
     fs::rename(job.join("archiving"), job.join("archived")).map_err(internal)?;
     durable(&File::open(job).map_err(internal)?).map_err(internal)?;
     Ok(())
 }
 
+fn remove_disk(dir: &Path, lock: &File, state: &engine::State, intent: &Path) -> Result<()> {
+    let vm = dir.join("vm");
+    match state.open(&vm) {
+        Ok(_owned) => {
+            if !intent.try_exists()? {
+                durable(&File::create_new(intent)?)?;
+                durable(&File::open(
+                    intent.parent().context("missing intent directory")?,
+                )?)?;
+            }
+            fs::remove_dir_all(&vm)?;
+        }
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && intent.try_exists()? =>
+        {
+            ()
+        }
+        Err(error) => return Err(error),
+    }
+    durable(lock)?;
+    Ok(())
+}
+
 impl Guest {
     fn command(&self, operation: &str) -> Command {
-        let mut cmd = Command::new(&self.smolvm);
+        let mut cmd = Command::new(self.job.join(engine::ENTRY));
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.state)
@@ -168,7 +232,7 @@ impl Guest {
             .current_dir(&self.state)
             .args(["machine", operation, "--name", "box", "--state-dir"])
             .arg(&self.state)
-            .kill_on_drop(true);
+            .process_group(0);
         cmd
     }
 
@@ -201,15 +265,12 @@ impl Guest {
         let stdout = child.stdout.take().context("missing guest stdout")?;
         let stderr = child.stderr.take().context("missing guest stderr")?;
         let send = async move { input.write_all(&data).await };
-        let (exit, sent, out, err) = timeout(Duration::from_secs(left + 2), async {
-            tokio::join!(
-                child.wait(),
-                send,
-                machine::drain(stdout),
-                machine::drain(stderr)
-            )
-        })
-        .await?;
+        let (exit, sent, out, err) = tokio::join!(
+            child.wait(),
+            send,
+            machine::drain(stdout),
+            machine::drain(stderr)
+        );
         sent?;
         Ok(Output {
             exit_code: exit?.code().unwrap_or(125),
@@ -273,7 +334,7 @@ impl Guest {
                 &[
                     "/bin/sh",
                     "-ec",
-                    r#"if test -f "$1"; then exec "$1"; fi"#,
+                    r#"if test -f "$1"; then "$1"; fi; sync"#,
                     "sh",
                     path,
                 ],
@@ -313,10 +374,57 @@ async fn tool(
     Ok(Json(output))
 }
 
-fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<(PathBuf, File)> {
-    let root = std::env::current_dir()?.join("spaces");
-    fs::create_dir_all(&root)?;
-    let dir = root.join(&space.id);
+fn runtime_dir(job: &Path) -> Result<&Path> {
+    job.parent()
+        .and_then(Path::parent)
+        .context("missing runtime directory")
+}
+
+fn workspace_dir(job: &Path) -> Result<PathBuf> {
+    let id = fs::read_to_string(job.join("workspace"))?;
+    ensure!(valid_id(&id), "invalid workspace ID");
+    Ok(runtime_dir(job)?.join("spaces").join(id))
+}
+
+fn tool_socket(job: &Path) -> Result<PathBuf> {
+    Ok(runtime_dir(job)?
+        .join("tools")
+        .join(job.file_name().context("missing placement ID")?))
+}
+
+pub fn open_vm(job: &Path) -> Result<PathBuf> {
+    let dir = workspace_dir(job)?;
+    let _directory = engine::open_directory(&dir)?;
+    let placement = Placement::read(&dir)?;
+    ensure!(
+        job.file_name()
+            .is_some_and(|id| id == placement.id.as_str()),
+        "workspace placement changed"
+    );
+    let vm = dir.join("vm");
+    placement.disk.open(&vm)?;
+    Ok(vm)
+}
+
+fn mark(job: &Path, name: &str) -> Result<()> {
+    durable(&File::create_new(job.join(name))?)?;
+    durable(&File::open(job)?)?;
+    Ok(())
+}
+
+fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<PathBuf> {
+    let _gate = engine::try_gate(job)?.context("workspace finalization in progress")?;
+    ensure!(
+        !ending(job)? && crate::lease::now()? < lease.exp,
+        "workspace lease ended"
+    );
+    let dir = workspace_dir(job)?;
+    ensure!(
+        dir.file_name().is_some_and(|id| id == space.id.as_str()),
+        "workspace claim mismatch"
+    );
+    let root = dir.parent().context("missing spaces directory")?;
+    let spaces = engine::open_directory(root)?;
     let owner = Owner {
         session_id: space.session_id.clone(),
         project: space.project.clone(),
@@ -325,37 +433,97 @@ fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<(PathBuf, Fil
         cpus: lease.cpus,
         memory_mib: lease.memory_mib,
     };
-    if space.resume_from.is_none() {
-        fs::create_dir(&dir)?;
-        fs::write(dir.join("owner"), serde_json::to_vec(&owner)?)?;
-        durable(&File::open(dir.join("owner"))?)?;
-        fs::create_dir(dir.join("vm"))?;
-    }
-    let lock = File::open(&dir)?;
-    lock.try_lock()?;
-    let stored: Owner = serde_json::from_slice(&fs::read(dir.join("owner"))?)?;
-    ensure!(stored == owner, "workspace owner mismatch");
     if let Some(previous) = &space.resume_from {
-        let prior = job.parent().context("missing job root")?.join(previous);
+        let lock = engine::open_directory(&dir)?;
+        lock.try_lock()?;
+        let mut placement = Placement::read(&dir)?;
+        ensure!(placement.owner == owner, "workspace owner mismatch");
+        let prior = job.with_file_name(previous);
         ensure!(
-            prior.join("result").is_file()
-                && prior.join("suspended").is_file()
+            placement.id == *previous
+                && read_result(&prior)?.is_some()
+                && prior.join("ready").is_file()
                 && !prior.join("archiving").try_exists()?
-                && !prior.join("archived").try_exists()?
-                && fs::read_to_string(dir.join("placement"))? == *previous
-                && dir.join("vm").is_dir(),
+                && !prior.join("archived").try_exists()?,
             "stale or unavailable placement"
         );
+        placement.disk.open(&dir.join("vm"))?;
+        placement.id.clone_from(&lease.sub);
+        placement.previous = Some(previous.clone());
+        mark(job, "acquiring")?;
+        placement.write(&dir, &lock)?;
+    } else {
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(_) => anyhow::bail!("workspace already exists"),
+        }
+        let pending = TempDir::new_in(root)?;
+        let vm = pending.path().join("vm");
+        fs::create_dir(&vm)?;
+        let placement = Placement {
+            id: lease.sub.clone(),
+            previous: None,
+            owner,
+            disk: engine::State::record(&vm)?,
+        };
+        placement.write(pending.path(), &File::open(pending.path())?)?;
+        mark(job, "acquiring")?;
+        fs::rename(pending.path(), &dir)?;
+        durable(&spaces)?;
     }
-    Ok((dir, lock))
+    Ok(dir.join("vm"))
 }
 
-pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) -> Result<Output> {
-    let (dir, _lock) = acquire(job, lease, space)?;
+pub fn cleanup(job: &Path) -> Result<bool> {
+    let endpoint = tool_socket(job)?;
+    match fs::symlink_metadata(&endpoint) {
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_socket(),
+                "unexpected workspace endpoint"
+            );
+            fs::remove_file(&endpoint)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    if !job.join("acquiring").try_exists()? || job.join("ready").try_exists()? {
+        return Ok(true);
+    }
+    let dir = workspace_dir(job)?;
+    let lock = match engine::open_directory(&dir) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.into()),
+    };
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let mut placement = Placement::read(&dir)?;
+    if !job
+        .file_name()
+        .is_some_and(|id| id == placement.id.as_str())
+    {
+        return Ok(true);
+    }
+    if let Some(previous) = placement.previous.take() {
+        placement.id = previous;
+        placement.write(&dir, &lock)?;
+    } else {
+        remove_disk(&dir, &lock, &placement.disk, &job.join("discarding"))?;
+    }
+    Ok(true)
+}
+
+pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) -> Result<()> {
+    let state = acquire(job, lease, space)?;
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let guest = Arc::new(Guest {
         smolvm: smolvm.to_owned(),
-        state: dir.join("vm"),
+        state,
         job: job.to_owned(),
         token: space.token_sha256.clone(),
         deadline,
@@ -363,59 +531,57 @@ pub async fn run(job: &Path, smolvm: &Path, lease: &Lease, space: &Workspace) ->
     });
     let serve = async {
         guest.prepare(lease, space).await?;
-        let endpoint = Path::new("tools").join(&lease.sub);
-        fs::create_dir_all("tools")?;
+        let endpoint = tool_socket(job)?;
+        fs::create_dir_all(endpoint.parent().context("missing tools directory")?)?;
         let listener = UnixListener::bind(&endpoint)?;
         let app = Router::new()
             .route("/v1/tools", post(tool))
             .layer(DefaultBodyLimit::max(512 * 1024))
             .with_state(guest.clone());
-        let placement = tempfile::NamedTempFile::new_in(&dir)?;
-        fs::write(placement.path(), &lease.sub)?;
-        durable(placement.as_file())?;
-        placement.persist(dir.join("placement"))?;
-        durable(&File::open(&dir)?)?;
-        File::create_new(job.join("ready"))?;
+        {
+            let _gate = engine::try_gate(job)?.context("workspace finalization in progress")?;
+            ensure!(
+                !ending(job)? && SystemTime::now() < deadline,
+                "workspace lease ended"
+            );
+            ensure!(
+                engine::vm_live(job)?,
+                "workspace VM stopped before readiness"
+            );
+            mark(job, "ready")?;
+        }
         tokio::select! {
             result=axum::serve(listener,app)=>{result?;anyhow::bail!("tool listener stopped")},
             result=wait_for_suspend(&guest)=>result,
         }
     };
-    let result = tokio::select! {
-        result=serve=>result,
-        _=machine::expiry(deadline)=>Ok(()),
+    let run = async {
+        let result = serve.await;
+        if engine::vm_live(job)? {
+            guest.manage("stop", &[]).await?;
+            while engine::vm_live(job)? {
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+        result
     };
-    if job.join("ready").is_file() {
-        fs::remove_file(Path::new("tools").join(&lease.sub))?;
+    tokio::select! {
+        biased;
+        _=machine::expiry(deadline)=>anyhow::bail!("compute lease expired"),
+        result=run=>result,
     }
-    if engine::idle_gate(job, true)?.is_none() {
-        timeout(Duration::from_secs(15), guest.manage("stop", &[])).await??;
-    }
-    result?;
-    ensure!(
-        job.join("ready").is_file(),
-        "workspace did not become ready"
-    );
-    File::create_new(job.join("suspended"))?;
-    durable(&File::open(job)?)?;
-    Ok(Output {
-        exit_code: 0,
-        stdout: String::new(),
-        stderr: String::new(),
-    })
 }
 
 async fn wait_for_suspend(guest: &Guest) -> Result<()> {
-    let job = &guest.job;
     loop {
         sleep(Duration::from_millis(250)).await;
-        if job.join("suspend").try_exists()? {
+        ensure!(
+            engine::vm_live(&guest.job)?,
+            "workspace VM stopped unexpectedly"
+        );
+        if guest.job.join("suspend").try_exists()? {
             let _idle = guest.busy.lock().await;
             return Ok(());
         }
-        ensure!(
-            engine::idle_gate(job, true)?.is_none(),
-            "workspace VM stopped unexpectedly"
-        );
     }
 }

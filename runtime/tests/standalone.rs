@@ -696,20 +696,24 @@ fn wait_status(server: &Server, id: &str, status: &str) {
     }
 }
 
-fn suspend(server: &Server, id: &str) {
+fn lifecycle(server: &Server, id: &str, operation: &str, expected: u16) -> Value {
     let now = claims()["iat"].as_u64().unwrap();
     let grant = server.sign_as(
-        "ap-suspend+jwt",
+        &format!("ap-{operation}+jwt"),
         &json!({"sub":id,"aud":"lab","iat":now,"exp":now+30}),
     );
     server.http(
         "runtime.sock",
         TOKEN,
         "POST",
-        &format!("/v1/sandboxes/{id}/suspend"),
+        &format!("/v1/sandboxes/{id}/{operation}"),
         &json!({"lease":grant}).to_string(),
-        200,
-    );
+        expected,
+    )
+}
+
+fn suspend(server: &Server, id: &str) {
+    lifecycle(server, id, "suspend", 200);
     wait_status(server, id, "suspended");
 }
 
@@ -723,6 +727,331 @@ fn workspace(id: &str, previous: Option<&str>, token: &str) -> Value {
     data["workspace"] = json!({"id":ID,"session_id":"cccccccccccccccccccccccccccccccc","project":"octocat","compartment":"lab",
         "token_sha256":format!("{:x}",Sha256::digest(token.as_bytes())),"resume_from":previous});
     data
+}
+
+const WAKE: &str = "22222222222222222222222222222222";
+const NEXT: &str = "33333333333333333333333333333333";
+const LATER: &str = "44444444444444444444444444444444";
+const TOOL_TOKEN: &str = "workspace-tool-token";
+
+fn fake_workspace() -> (TempDir, PathBuf) {
+    engine(
+        r#"
+case "$1:$2" in
+  machine:create)
+    printf 'unpushed edits\n' >storage.raw
+    if test -f "$events/block-create"; then
+      sleep 120 &
+      printf '%s\n' "$$" "$!" >"$events/create-group"
+      wait
+    fi
+    if test -f "$events/leave-create-helper"; then
+      sleep 120 &
+      printf '%s\n' "$!" >"$events/create-helper"
+    fi;;
+  machine:start)
+    rm -f vm.pid
+    "$SMOLVM_BOOT_BINARY" _boot-vm-owned fake-config fake-token </dev/null >/dev/null 2>&1 &
+    for i in $(seq 1 100); do
+      test ! -s vm.pid || exit 0
+      sleep 0.02
+    done
+    exit 1;;
+  machine:exec)
+    cat >/dev/null
+    if test -f "$events/fail-checkout"; then exit 1; fi
+    for last do :; done
+    if test "$last" = .agents/resume; then
+      if test -f "$events/fail-resume"; then exit 1; fi
+      if test -f "$events/block-resume"; then
+        printf '%s\n' "$$" >"$events/resume-cli"
+        exec sleep 120
+      fi
+    fi;;
+  machine:stop) kill "$(cat vm.pid)";;
+  _boot-vm-owned:*)
+    printf '%s\n' "$$" >vm.pid
+    exec sleep 120;;
+  *) exit 1;;
+esac
+"#,
+    )
+}
+
+fn workspace_disk(server: &Server) -> PathBuf {
+    server.dir.path().join("spaces").join(ID).join("vm")
+}
+
+fn workspace_supervisor(server: &Server, id: &str) -> u32 {
+    child_pid(server.process.id(), |cmd| {
+        cmd.get(1..) == Some(&[".", "supervise", id])
+    })
+}
+
+fn assert_process_stopped(pid: i32) {
+    let status = process_state(pid);
+    assert!(
+        status.trim().is_empty() || status.trim_start().starts_with('Z'),
+        "process {pid}: {status}"
+    );
+}
+
+fn workspace_lease(id: &str, previous: Option<&str>, seconds: u64) -> Value {
+    let mut data = workspace(id, previous, TOOL_TOKEN);
+    data["exp"] = json!(data["iat"].as_u64().unwrap() + seconds);
+    data
+}
+
+fn start_workspace(server: &Server, id: &str, previous: Option<&str>) {
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(id, previous, 30))),
+        200,
+    );
+    wait_status(server, id, "running");
+}
+
+fn workspace_result(server: &Server, id: &str) -> Value {
+    let result = server.dir.path().join("jobs").join(id).join("result");
+    let start = Instant::now();
+    while !result.is_file() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "job {id} did not finalize"
+        );
+        sleep(Duration::from_millis(25));
+    }
+    server.request_for(TOKEN, id, None, 200)
+}
+
+#[test]
+fn pending_wake_blocks_stale_archive_and_another_wake_until_its_vm_stops() {
+    let (_dir, vm) = fake_workspace();
+    let server = Server::new(vm);
+    start_workspace(&server, ID, None);
+    suspend(&server, ID);
+    fs::File::create(server.events.join("block-resume")).unwrap();
+    let wake = server.sign(&workspace_lease(WAKE, Some(ID), 6));
+    server.request(TOKEN, Some(&wake), 200);
+    let cli = wait_for_pids(&server.events.join("resume-cli"), 1)[0];
+    let vmm = fs::read_to_string(workspace_disk(&server).join("vm.pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    lifecycle(&server, ID, "archive", 409);
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, WAKE) as i32, libc::SIGKILL) },
+        0
+    );
+    server.request_for(TOKEN, WAKE, None, 503);
+    lifecycle(&server, ID, "archive", 409);
+    assert!(!process_state(vmm).trim().is_empty());
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(NEXT, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, NEXT)["exit_code"], 125);
+    assert_eq!(
+        fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    assert_eq!(
+        workspace_result(&server, WAKE)["stderr"],
+        "sandbox supervisor lost"
+    );
+    assert_process_stopped(vmm);
+    assert_process_stopped(cli);
+    fs::remove_file(server.events.join("block-resume")).unwrap();
+    start_workspace(&server, LATER, Some(ID));
+    suspend(&server, LATER);
+    lifecycle(&server, ID, "archive", 409);
+    assert_eq!(
+        lifecycle(&server, LATER, "archive", 200)["status"],
+        "archived"
+    );
+}
+
+#[test]
+fn expired_ready_workspace_has_one_terminal_result_and_can_be_recovered() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    let signed = server.sign(&workspace_lease(ID, None, 6));
+    server.request(TOKEN, Some(&signed), 200);
+    wait_status(&server, ID, "running");
+    let supervisor = workspace_supervisor(&server, ID);
+    let stopped = Stopped::new(supervisor);
+    let terminal = workspace_result(&server, ID);
+    assert_eq!(
+        terminal,
+        json!({"sandbox_id":ID,"status":"exited","exit_code":125,"stdout":"","stderr":"compute lease expired"})
+    );
+    assert_eq!(
+        server.request(TOKEN, Some(&signed), 200)["status"],
+        "exited"
+    );
+    drop(stopped);
+    let start = Instant::now();
+    while !process_state(supervisor as i32).trim().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(workspace_result(&server, ID), terminal);
+    lifecycle(&server, ID, "archive", 409);
+    start_workspace(&server, WAKE, Some(ID));
+    assert_eq!(
+        fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    suspend(&server, WAKE);
+    assert_eq!(workspace_result(&server, ID), terminal);
+}
+
+#[test]
+fn failed_fresh_checkout_reclaims_workspace_disk_but_failed_resume_keeps_it() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm.clone());
+    fs::File::create(server.events.join("fail-checkout")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, ID)["exit_code"], 125);
+    assert!(!workspace_disk(&server).exists());
+    fs::remove_file(server.events.join("fail-checkout")).unwrap();
+
+    let server = one_slot(vm);
+    start_workspace(&server, ID, None);
+    suspend(&server, ID);
+    fs::File::create(server.events.join("fail-resume")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(WAKE, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, WAKE)["exit_code"], 125);
+    assert_eq!(
+        fs::read_to_string(workspace_disk(&server).join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    assert_eq!(lifecycle(&server, ID, "archive", 200)["status"], "archived");
+}
+
+#[test]
+fn wake_and_archive_refuse_replacement_vm_directories_and_symlinks() {
+    let (_dir, vm) = fake_workspace();
+    let server = Server::new(vm);
+    start_workspace(&server, ID, None);
+    suspend(&server, ID);
+    let disk = workspace_disk(&server);
+    let owned = disk.with_file_name("owned");
+    fs::rename(&disk, &owned).unwrap();
+    fs::create_dir(&disk).unwrap();
+    fs::write(disk.join("foreign"), "keep").unwrap();
+    let wake = server.sign(&workspace_lease(WAKE, Some(ID), 30));
+    server.request(TOKEN, Some(&wake), 200);
+    assert_eq!(workspace_result(&server, WAKE)["exit_code"], 125);
+    lifecycle(&server, ID, "archive", 500);
+    assert_eq!(fs::read_to_string(disk.join("foreign")).unwrap(), "keep");
+    fs::rename(&disk, owned.with_file_name("replacement")).unwrap();
+    std::os::unix::fs::symlink(&owned, &disk).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(NEXT, Some(ID), 30))),
+        200,
+    );
+    assert_eq!(workspace_result(&server, NEXT)["exit_code"], 125);
+    lifecycle(&server, ID, "archive", 500);
+    assert!(fs::symlink_metadata(&disk).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(owned.join("storage.raw")).unwrap(),
+        "unpushed edits\n"
+    );
+    fs::remove_file(&disk).unwrap();
+    fs::rename(owned, &disk).unwrap();
+    assert_eq!(lifecycle(&server, ID, "archive", 200)["status"], "archived");
+    assert!(!disk.exists());
+}
+
+#[test]
+fn lost_workspace_supervisor_reaps_create_group_and_failed_disk_on_restart() {
+    let (_dir, vm) = fake_workspace();
+    let mut server = one_slot(vm);
+    fs::File::create(server.events.join("block-create")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 30))),
+        200,
+    );
+    let pids = wait_for_pids(&server.events.join("create-group"), 2);
+    let stopped = Stopped::new(pids[0] as u32);
+    assert!(job(&server).join("cli").is_file());
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, ID) as i32, libc::SIGKILL) },
+        0
+    );
+    server.restart();
+    assert_eq!(
+        workspace_result(&server, ID)["stderr"],
+        "sandbox supervisor lost"
+    );
+    for pid in pids {
+        assert_process_stopped(pid);
+    }
+    drop(stopped);
+    assert!(!workspace_disk(&server).exists());
+    fs::remove_file(server.events.join("block-create")).unwrap();
+    let lease = server.sign(&workload(2, 1, 512));
+    server.request(TOKEN, Some(&lease), 200);
+    assert_eq!(server.wait_for(&format!("{:032x}", 2))["exit_code"], 125);
+}
+
+#[test]
+fn workspace_cli_cleans_up_its_group_even_if_the_command_exits_first() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    fs::File::create(server.events.join("leave-create-helper")).unwrap();
+    server.request(
+        TOKEN,
+        Some(&server.sign(&workspace_lease(ID, None, 8))),
+        200,
+    );
+    let helper = wait_for_pids(&server.events.join("create-helper"), 1)[0];
+    wait_status(&server, ID, "running");
+    assert_process_stopped(helper);
+    suspend(&server, ID);
+}
+
+#[test]
+fn workspace_cli_deadline_kills_its_group_without_runtime_or_supervisor() {
+    let (_dir, vm) = fake_workspace();
+    let server = one_slot(vm);
+    fs::File::create(server.events.join("block-create")).unwrap();
+    let data = workspace_lease(ID, None, 5);
+    server.request(TOKEN, Some(&server.sign(&data)), 200);
+    let pids = wait_for_pids(&server.events.join("create-group"), 2);
+    let stopped = (
+        Stopped::new(pids[0] as u32),
+        Stopped::new(workspace_supervisor(&server, ID)),
+        Stopped::new(server.process.id()),
+    );
+    let expires = UNIX_EPOCH + Duration::from_secs(data["exp"].as_u64().unwrap());
+    sleep(
+        (expires + Duration::from_millis(300))
+            .duration_since(SystemTime::now())
+            .unwrap(),
+    );
+    for pid in pids {
+        assert_process_stopped(pid);
+    }
+    drop(stopped);
+    assert_eq!(
+        workspace_result(&server, ID)["stderr"],
+        "compute lease expired"
+    );
+    assert!(!workspace_disk(&server).exists());
 }
 
 #[test]
@@ -820,6 +1149,122 @@ fn workspace_tools_follow_the_signed_placement_across_suspend_and_wake() {
     server.request(TOKEN, Some(&stale), 200);
     assert_eq!(server.wait_for(third)["exit_code"], 125);
     assert!(!disk.exists());
+}
+
+fn workspace_tool(
+    server: &Server,
+    id: &str,
+    token: &str,
+    tool: &str,
+    args: Value,
+    expected: u16,
+) -> Value {
+    server.http(
+        &format!("tools/{id}"),
+        token,
+        "POST",
+        "/v1/tools",
+        &json!({"tool":tool,"arguments":args}).to_string(),
+        expected,
+    )
+}
+
+#[test]
+#[ignore = "requires AP_SMOLVM and outbound HTTPS"]
+fn real_workspace_recovers_unpushed_edits_after_expiry_and_supervisor_loss() {
+    let server = one_slot(real_engine());
+    let first = server.sign(&workspace_lease(ID, None, 18));
+    server.request(TOKEN, Some(&first), 200);
+    wait_status(&server, ID, "running");
+    let edit = workspace_tool(
+        &server,
+        ID,
+        TOOL_TOKEN,
+        "edit",
+        json!({"path":"README","oldText":"World","newText":"expiry"}),
+        200,
+    );
+    assert_eq!(edit["exit_code"], 0, "{edit}");
+    let stopped = Stopped::new(workspace_supervisor(&server, ID));
+    let expired = workspace_result(&server, ID);
+    assert_eq!(expired["status"], "exited");
+    assert_eq!(expired["stderr"], "compute lease expired");
+    drop(stopped);
+
+    let wake_token = "workspace-tool-token-after-expiry";
+    let mut wake = workspace(WAKE, Some(ID), wake_token);
+    wake["exp"] = json!(wake["iat"].as_u64().unwrap() + 13);
+    server.request(TOKEN, Some(&server.sign(&wake)), 200);
+    wait_status(&server, WAKE, "running");
+    workspace_tool(
+        &server,
+        WAKE,
+        TOOL_TOKEN,
+        "read",
+        json!({"path":"README"}),
+        401,
+    );
+    let recovered = workspace_tool(
+        &server,
+        WAKE,
+        wake_token,
+        "read",
+        json!({"path":"README"}),
+        200,
+    );
+    assert_eq!(recovered["stdout"], "Hello expiry!\n");
+    let write = workspace_tool(
+        &server,
+        WAKE,
+        wake_token,
+        "write",
+        json!({"path":"new/unsent","content":"kept\n"}),
+        200,
+    );
+    assert_eq!(write["exit_code"], 0, "{write}");
+    assert_eq!(
+        unsafe { libc::kill(workspace_supervisor(&server, WAKE) as i32, libc::SIGKILL) },
+        0
+    );
+    let start = Instant::now();
+    while UnixStream::connect(server.dir.path().join("tools").join(WAKE)).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        sleep(Duration::from_millis(10));
+    }
+    server.request_for(TOKEN, WAKE, None, 503);
+    lifecycle(&server, WAKE, "suspend", 409);
+    let latest_token = "workspace-tool-token-after-loss";
+    let next = server.sign(&workspace(NEXT, Some(WAKE), latest_token));
+    server.request(TOKEN, Some(&next), 503);
+    let lost = workspace_result(&server, WAKE);
+    assert_eq!(lost["status"], "exited");
+    assert_eq!(lost["stderr"], "sandbox supervisor lost");
+    server.request(TOKEN, Some(&next), 200);
+    wait_status(&server, NEXT, "running");
+    workspace_tool(
+        &server,
+        NEXT,
+        wake_token,
+        "read",
+        json!({"path":"README"}),
+        401,
+    );
+    let recovered = workspace_tool(
+        &server,
+        NEXT,
+        latest_token,
+        "bash",
+        json!({"command":"cat README new/unsent"}),
+        200,
+    );
+    assert_eq!(recovered["stdout"], "Hello expiry!\nkept\n");
+    suspend(&server, NEXT);
+    assert_eq!(
+        lifecycle(&server, NEXT, "archive", 200)["status"],
+        "archived"
+    );
+    assert_eq!(workspace_result(&server, ID), expired);
+    assert_eq!(workspace_result(&server, WAKE), lost);
 }
 
 fn child_pid(parent: u32, matches: impl Fn(&[&str]) -> bool) -> u32 {

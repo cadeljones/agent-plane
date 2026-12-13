@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -8,6 +9,7 @@ tool = request["tool"]
 args = request["arguments"]
 if tool == "bash":
     result = subprocess.run(["/bin/sh", "-c", args["command"]], stdin=subprocess.DEVNULL)
+    os.sync()
     sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
 
 root = pathlib.Path.cwd()
@@ -17,6 +19,7 @@ if root not in path.parents:
 if tool == "write":
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(args["content"].encode())
+    os.sync()
 else:
     with path.open("rb") as stream:
         data = stream.read(262145)
@@ -29,5 +32,6 @@ else:
         if not old or data.count(old) != 1:
             sys.exit("edit must match exactly once")
         path.write_bytes(data.replace(old, args["newText"].encode(), 1))
+        os.sync()
     else:
         sys.exit("unknown file operation")
