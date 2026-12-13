@@ -46,7 +46,7 @@ class PlacementController < ActionController::API
     raw = request.body.read(65_537)
     return render_error(:invalid_request, 400) unless raw && raw.bytesize <= 65_536
 
-    body = JSON.parse(raw, allow_duplicate_key: false)
+    body = JSON.parse(raw, allow_comments: action_name != "cancel", allow_duplicate_key: false)
     return render_error(:invalid_request, 400) unless body.is_a?(Hash) && body.keys == ["lease"]
 
     @compact = body.fetch("lease")

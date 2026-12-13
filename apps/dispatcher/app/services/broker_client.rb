@@ -48,6 +48,16 @@ class BrokerClient
     result
   end
 
+  def cancel(sandbox_id, token)
+    status, body = submit_launch("#{@uri}/#{sandbox_id}/cancel", token)
+    unless status == 200 && body.keys.sort == %w[sandbox_id status] && body["sandbox_id"] == sandbox_id &&
+        %w[running exited].include?(body["status"])
+      raise Unconfirmed
+    end
+
+    body
+  end
+
   def show(sandbox_id, workspace:)
     status, body = exchange(:get, "#{@uri}/#{sandbox_id}")
     raise Unconfirmed unless status == 200 && body["sandbox_id"] == sandbox_id

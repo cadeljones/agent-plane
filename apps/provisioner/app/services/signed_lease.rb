@@ -12,16 +12,17 @@ class SignedLease
     raise Invalid unless claims.fetch("iat") <= now && now < claims.fetch("exp")
   end
 
-  def self.decode_grant(compact, configuration, type)
+  def self.decode_grant(compact, configuration, type, allow_comments: true)
     raise Invalid unless compact.is_a?(String) && compact.bytesize <= 65_524 && COMPACT_JWS.match?(compact)
 
     header, payload, signature = compact.split(".")
     signature_bytes = decode(signature)
     raise Invalid unless signature_bytes.bytesize == 64 &&
       configuration.lease_public_key.verify(nil, signature_bytes, "#{header}.#{payload}")
-    raise Invalid unless JSON.parse(decode(header), allow_duplicate_key: false) == {"alg" => "EdDSA", "typ" => type}
+    grant_json_options = {allow_comments: allow_comments, allow_duplicate_key: false}
+    raise Invalid unless JSON.parse(decode(header), **grant_json_options) == {"alg" => "EdDSA", "typ" => type}
 
-    claims = JSON.parse(decode(payload), allow_duplicate_key: false)
+    claims = JSON.parse(decode(payload), **grant_json_options)
     raise Invalid unless claims.is_a?(Hash) && claims["aud"] == configuration.runtime_id
 
     claims

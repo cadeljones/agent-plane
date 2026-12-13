@@ -13,6 +13,13 @@ class SandboxLease < SignedLease
     verify_window(claims, 60)
   end
 
+  def self.verify_cancel(compact, configuration, sandbox_id)
+    claims = decode_grant(compact, configuration, "ap-cancel+jwt", allow_comments: false)
+    raise Invalid unless claims.keys.sort == %w[aud exp iat sub] && claims["sub"] == sandbox_id
+
+    verify_window(claims, 60)
+  end
+
   def self.verify(compact, configuration)
     claims = decode_grant(compact, configuration, "JWT")
     case claims.keys.sort
