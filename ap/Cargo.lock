@@ -17,6 +17,7 @@ dependencies = [
  "ed25519-dalek",
  "http",
  "libc",
+ "pem",
  "rcgen",
  "reqwest",
  "rustix",

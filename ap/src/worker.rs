@@ -181,6 +181,8 @@ pub struct Worker {
 #[serde(deny_unknown_fields)]
 pub struct Enrollment {
     pub host_id: Uuid,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nomad: bool,
     pub broker: String,
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,6 +223,11 @@ impl Enrollment {
         let config: Value = serde_json::from_slice(&fs::read(runtime.join("runtime.json"))?)?;
         Ok(Self {
             host_id: serde_json::from_value(config["host_id"].clone())?,
+            nomad: config
+                .get("nomad")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or(false),
             broker: fs::read_to_string(runtime.join("broker.pem"))?,
             token: fs::read_to_string(runtime.join("provisioner.token"))?,
             hosted: Hosted::load(dir, hosted_key_path)?,
