@@ -126,7 +126,7 @@ class BrokerClient
     transport = @socket ? {transport: "unix", addresses: [@socket]} : {}
     session = HTTPX.plugin(:stream).with(
       **transport, debug_level: 1, debug_redact: true, decompress_response_body: false,
-      http1_class: BoundedHttp1, max_response_body_size: MAX_REPLY_BYTES,
+      http1_class: BoundedHttp1, max_response_body_size: MAX_REPLY_BYTES, ssl: {alpn_protocols: ["http/1.1"]},
       timeout: {connect_timeout: 3, total_request_timeout: 25},
       headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"}
     )
