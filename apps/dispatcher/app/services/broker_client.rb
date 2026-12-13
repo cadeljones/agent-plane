@@ -5,6 +5,8 @@ class BrokerClient
   MAX_REPLY_BYTES = 4 * 1024 * 1024
   COMMAND_STATUSES = %w[running expired exited].freeze
   WORKSPACE_STATUSES = %w[starting running suspended archived exited expired].freeze
+  HARNESS_STATUSES = %w[starting running stopping suspended exited expired].freeze
+  HARNESS_SUSPEND_STATUSES = %w[stopping suspended exited expired].freeze
   LIFECYCLE_STATUSES = {
     "suspend" => %w[starting running suspended],
     "archive" => %w[archived]
@@ -30,6 +32,7 @@ class BrokerClient
 
   def initialize(configuration)
     @uri = configuration.broker_uri
+    @harness_uri = @uri.merge("/v1/harnesses")
     @token = configuration.broker_token
     @socket = configuration.broker_socket
   end
@@ -59,19 +62,48 @@ class BrokerClient
     result
   end
 
+  def launch_harness(token)
+    harness_result(*submit_launch(@harness_uri, token))
+  end
+
+  def show_harness(harness_id)
+    harness_result(*exchange(:get, "#{@harness_uri}/#{harness_id}"), expected_id: harness_id)
+  end
+
+  def suspend_harness(harness_id, token)
+    harness_result(*submit_launch("#{@harness_uri}/#{harness_id}/suspend", token), expected_id: harness_id,
+      allowed_statuses: HARNESS_SUSPEND_STATUSES)
+  end
+
   private
+
+  def harness_result(http_status, body, expected_id: nil, allowed_statuses: HARNESS_STATUSES)
+    harness_id, status = body.values_at("harness_id", "status")
+    unless http_status == 200 && harness_id.is_a?(String) && OperatorJws::ID.match?(harness_id) &&
+        (!expected_id || harness_id == expected_id) && allowed_statuses.include?(status)
+      raise Unconfirmed
+    end
+
+    body.slice("harness_id", "status")
+  end
 
   def placement_statuses(workspace)
     workspace ? WORKSPACE_STATUSES : COMMAND_STATUSES
   end
 
   def post_launch(uri, token, allowed_statuses)
-    status, body = exchange(:post, uri, json: {launch: token})
-    error = body["error"]
-    raise RequestRejected.new(error, status) if POST_ERRORS.fetch(status, []).include?(error)
+    status, body = submit_launch(uri, token)
     raise Unconfirmed unless status == 200
 
     sandbox_result(body, allowed_statuses)
+  end
+
+  def submit_launch(uri, token)
+    status, body = exchange(:post, uri, json: {launch: token})
+    error = body["error"]
+    raise RequestRejected.new(error, status) if POST_ERRORS.fetch(status, []).include?(error)
+
+    [status, body]
   end
 
   def sandbox_result(body, allowed_statuses)

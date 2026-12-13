@@ -13,7 +13,7 @@ module Dispatcher
     config.consider_all_requests_local = false
     config.active_record.dump_schema_after_migration = false
     config.action_controller.wrap_parameters_by_default = false
-    config.filter_parameters += %i[authorization launch launch_digest stdout stderr]
+    config.filter_parameters += %i[authorization launch launch_digest pane_token stdout stderr]
     config.log_level = :warn
     config.logger = ActiveSupport::Logger.new($stdout) if Rails.env.production?
   end

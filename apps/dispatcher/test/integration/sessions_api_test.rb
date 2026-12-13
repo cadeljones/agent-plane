@@ -1,0 +1,397 @@
+require "test_helper"
+require "timeout"
+
+class SessionsApiTest < ActionDispatch::IntegrationTest
+  include SandboxFixtures
+
+  self.use_transactional_tests = false
+  setup { [HostedPlacement, SandboxOperation].each(&:delete_all) }
+  teardown { [HostedPlacement, SandboxOperation].each(&:delete_all) }
+
+  PATH = "/v1/sessions"
+  BROKER_PATH = "/v1/harnesses"
+  AUTH = {"Authorization" => "Bearer #{OPERATOR_TOKEN}"}.freeze
+  SESSION_ID = "a" * 32
+  HARNESS_ID = "b" * 32
+  NEXT_HARNESS_ID = "c" * 32
+  NEXT_OPERATION_ID = "d" * 32
+  PANE_TOKEN = Base64.urlsafe_encode64(SecureRandom.random_bytes(64), padding: false)
+
+  test "launches and inspects a harness-only session, persisting signed metadata but no credentials" do
+    with_broker(unix: true) do
+      token = sign_hosted
+      reply 200, receipt("starting").merge("session_id" => "ignore", "model_id" => "ignore", "authorization" => "ignore")
+      submit(token)
+      assert_response :ok
+      assert_equal metadata("starting"), response.parsed_body
+      assert_forwarded("POST", BROKER_PATH, token)
+      assert_empty SandboxOperation.all
+
+      reply 200, receipt("running").merge("pane_token" => PANE_TOKEN)
+      get "#{PATH}/#{SESSION_ID}", headers: AUTH
+      assert_response :ok
+      assert_equal metadata("running"), response.parsed_body
+      assert_equal "no-store", response.headers["Cache-Control"]
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+
+      reply 200, receipt("starting")
+      submit(token)
+      assert_response :ok
+      assert_equal metadata("running"), response.parsed_body
+      assert_forwarded("POST", BROKER_PATH, token)
+
+      reply 200, receipt("running", id: NEXT_HARNESS_ID)
+      submit(token)
+      assert_response :bad_gateway
+      assert_forwarded("POST", BROKER_PATH, token)
+
+      record = HostedPlacement.sole
+      assert_equal ["operator", "test-broker", OPERATION_ID, Digest::SHA256.hexdigest(token)],
+        record.values_at(:owner, :broker_id, :operation_id, :launch_digest)
+      [token, PANE_TOKEN, OPERATOR_TOKEN, BROKER_TOKEN].each do |secret|
+        refute_includes record.attributes.values, secret
+        refute_includes response.body, secret
+      end
+    end
+  end
+
+  test "requires an existing confirmed scoped operator workspace for the signed session and uses broker harness metadata" do
+    with_broker do
+      claims = hosted_claims.merge("sandbox_id" => SANDBOX_ID, "harness" => "claude", "interface" => "stream-json", "model_id" => "claude-test")
+      token = sign_hosted(claims)
+      submit(token)
+      assert_response :forbidden
+      assert @broker_requests.empty?
+
+      workspace = launch_claims.except("command").merge("workspace" => {"session_id" => SESSION_ID, "resume_from" => nil})
+      workspace_token = sign(workspace)
+      reply 200, {"sandbox_id" => SANDBOX_ID, "status" => "running"}
+      post "/v1/sandboxes", params: {launch: workspace_token}, as: :json, headers: AUTH
+      assert_response :ok
+      assert_forwarded("POST", "/v1/sandboxes", workspace_token)
+
+      stored = SandboxOperation.sole
+      {owner: "other", broker_id: "other", project: "other", repository: "other/repo", compartment: "other",
+       policy_revision: "other", session_id: nil, sandbox_id: nil}.each do |field, value|
+        original = stored[field]
+        stored.update!(field => value)
+        submit(token)
+        assert_response :forbidden
+        stored.update!(field => original)
+      end
+      assert_empty HostedPlacement.all
+      assert @broker_requests.empty?
+
+      reply 200, receipt("running").merge("pane_token" => PANE_TOKEN)
+      submit(token)
+      assert_response :ok
+      assert_equal metadata("running").merge(claims.slice("sandbox_id", "harness", "interface", "model_id")), response.parsed_body
+      assert_forwarded("POST", BROKER_PATH, token)
+      assert_equal 1, SandboxOperation.count
+    end
+  end
+
+  test "rejects unsigned or mismatched placement authority and expired new launches" do
+    with_broker do
+      post PATH, params: {launch: sign_hosted}, headers: {"Authorization" => "Bearer #{BROKER_TOKEN}"}, as: :json
+      assert_response :unauthorized
+      assert_equal "Bearer", response.headers["WWW-Authenticate"]
+      get "#{PATH}/#{SESSION_ID}"
+      assert_response :unauthorized
+      get PATH
+      assert_response :unauthorized
+      post "#{PATH}?extra=1", params: {launch: sign_hosted}, headers: AUTH, as: :json
+      assert_response :bad_request
+      post PATH, params: '{"launch":"a","launch":"b"}', headers: AUTH.merge("Content-Type" => "application/json")
+      assert_response :bad_request
+
+      travel_to Time.current do
+        now = Time.now.to_i
+        claims = hosted_claims(now)
+        %w[aud project repository compartment policy_revision].each do |claim|
+          submit(sign_hosted(claims.merge(claim => "other")))
+          assert_response :forbidden
+        end
+        invalid = [claims.except("sandbox_id"), claims.merge("command" => "unused"), claims.merge("iat" => now + 1),
+          claims.merge("iat" => now - 60, "exp" => now), claims.merge("iat" => now, "exp" => now + 301),
+          claims.merge("lease_seconds" => 3601), claims.merge("lease_seconds" => 1.0), claims.merge("interface" => "stream-json"),
+          claims.merge("model_id" => 1), claims.merge("harness" => "other")]
+        %w[jti session_id sandbox_id resume_from].each { |field| invalid << claims.merge(field => "A" * 32) }
+        (invalid.map { |claim| sign_hosted(claim) } + [sign(claims), sign_hosted(claims, key: OpenSSL::PKey.generate_key("ED25519"))]).each do |token|
+          submit(token)
+          assert_response :forbidden
+        end
+      end
+      assert_empty HostedPlacement.all
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "recovers an unconfirmed operation after the authorization deadline only for the original scope and owner" do
+    with_broker do
+      token = sign_hosted
+      reply nil
+      submit(token)
+      assert_response :bad_gateway
+      assert_forwarded("POST", BROKER_PATH, token)
+      assert_nil HostedPlacement.sole.harness_id
+      get PATH, headers: AUTH
+      assert_equal({"sessions" => [], "next_after" => nil}, response.parsed_body)
+      get "#{PATH}/#{SESSION_ID}", headers: AUTH
+      assert_response :not_found
+      assert @broker_requests.empty?
+
+      ActiveRecord::Base.connection_pool.disconnect!
+      reset!
+      travel 61.seconds do
+        record = HostedPlacement.sole
+        {owner: "other", project: "other"}.each do |field, value|
+          original = record[field]
+          record.update!(field => value)
+          submit(token)
+          assert_response :forbidden
+          record.update!(field => original)
+        end
+        submit(sign_hosted(hosted_claims.merge("interface" => "tui")))
+        assert_response :conflict
+        assert @broker_requests.empty?
+
+        reply 200, receipt("expired")
+        submit(token)
+        assert_response :ok
+        assert_equal metadata("expired"), response.parsed_body
+        assert_forwarded("POST", BROKER_PATH, token)
+      end
+      assert_equal 1, HostedPlacement.count
+    end
+  end
+
+  test "binds suspend to the latest confirmed target and preserves status and session lineage across wake" do
+    with_broker do
+      initial = sign_hosted
+      reply 200, receipt("running").merge("pane_token" => PANE_TOKEN)
+      submit(initial)
+      assert_response :ok
+      assert_forwarded("POST", BROKER_PATH, initial)
+
+      stop = sign_suspend
+      post "#{PATH}/#{SESSION_ID}/suspend", params: {launch: stop}, as: :json
+      assert_response :unauthorized
+      claims = suspend_claims
+      %w[aud project repository compartment policy_revision session_id sub].each do |field|
+        suspend(sign_suspend(claims.merge(field => NEXT_HARNESS_ID)))
+        assert_response :forbidden
+      end
+      [initial, sign_suspend(claims.merge("jti" => OPERATION_ID)), sign_suspend(claims.merge("exp" => claims["iat"] + 61)),
+       sign_suspend(claims, key: OpenSSL::PKey.generate_key("ED25519"))].each do |token|
+        suspend(token)
+        assert_response :forbidden
+      end
+      travel 59.seconds do
+        suspend(stop)
+        assert_response :forbidden
+      end
+      assert @broker_requests.empty?
+
+      reply 200, receipt("suspended", id: NEXT_HARNESS_ID)
+      suspend(stop)
+      assert_response :bad_gateway
+      assert_forwarded("POST", "#{BROKER_PATH}/#{HARNESS_ID}/suspend", stop)
+      assert_equal "running", HostedPlacement.sole.status
+
+      reply 200, receipt("stopping")
+      suspend(stop)
+      assert_response :ok
+      assert_equal metadata("stopping"), response.parsed_body
+      assert_forwarded("POST", "#{BROKER_PATH}/#{HARNESS_ID}/suspend", stop)
+      reply 200, receipt("running")
+      get "#{PATH}/#{SESSION_ID}", headers: AUTH
+      assert_equal metadata("stopping"), response.parsed_body
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+
+      wake_claims = hosted_claims.merge("jti" => NEXT_OPERATION_ID, "resume_from" => HARNESS_ID, "interface" => "tui")
+      wake = sign_hosted(wake_claims)
+      submit(wake)
+      assert_response :conflict
+      assert @broker_requests.empty?
+
+      reply 200, receipt("suspended")
+      get "#{PATH}/#{SESSION_ID}", headers: AUTH
+      assert_equal metadata("suspended"), response.parsed_body
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+      [wake_claims.merge("model_id" => "local/other"), wake_claims.merge("harness" => "claude"),
+       wake_claims.merge("sandbox_id" => SANDBOX_ID)].each do |updated|
+        submit(sign_hosted(updated))
+        assert_response :forbidden
+      end
+
+      reply 200, receipt("running")
+      submit(wake)
+      assert_response :bad_gateway
+      assert_forwarded("POST", BROKER_PATH, wake)
+      reply 200, receipt("running", id: NEXT_HARNESS_ID).merge("pane_token" => PANE_TOKEN)
+      submit(wake)
+      assert_response :ok
+      latest = metadata("running", id: NEXT_HARNESS_ID).merge("resume_from" => HARNESS_ID, "interface" => "tui")
+      assert_equal latest, response.parsed_body
+      assert_forwarded("POST", BROKER_PATH, wake)
+
+      suspend(stop)
+      assert_response :forbidden
+      submit(initial)
+      assert_response :conflict
+      assert @broker_requests.empty?
+      get PATH, headers: AUTH
+      assert_equal({"sessions" => [latest], "next_after" => nil}, response.parsed_body)
+      assert_equal "suspended", HostedPlacement.find_by!(harness_id: HARNESS_ID).status
+    end
+  end
+
+  test "does not apply a delayed inspect reply to a superseded placement" do
+    with_broker do
+      reply 200, receipt("suspended")
+      submit(sign_hosted)
+      assert_response :ok
+      @broker_requests.pop(true)
+      previous = HostedPlacement.sole
+      client = open_session
+      inspect = Thread.new { client.get("#{PATH}/#{SESSION_ID}", headers: AUTH) }
+      request = Timeout.timeout(5) { @broker_requests.pop }
+      assert_equal ["GET", "#{BROKER_PATH}/#{HARNESS_ID}"], request.first(2)
+
+      wake = HostedLaunch.new(sign_hosted(hosted_claims.merge("jti" => NEXT_OPERATION_ID, "resume_from" => HARNESS_ID)),
+        Rails.application.config.x.dispatcher)
+      replacement = HostedPlacement.reserve!(wake, previous.slice(*HostedPlacement::SCOPE_FIELDS))
+      replacement.record_result!(receipt("running", id: NEXT_HARNESS_ID))
+      reply 200, receipt("running")
+      inspect.value
+      assert_equal 409, client.response.status
+      assert_equal({"error" => "operation_conflict"}, client.response.parsed_body)
+      assert_equal "suspended", previous.reload.status
+      assert_equal "running", replacement.reload.status
+    ensure
+      inspect&.kill
+      inspect&.join
+    end
+  end
+
+  test "paginates confirmed current session metadata by a stable cursor within the owner scope" do
+    with_broker do
+      defaults = Rails.application.config.x.dispatcher.launch_bindings.except("aud").merge(
+        owner: "operator", broker_id: "test-broker", launch_digest: "digest", status: "expired", harness: "pi", interface: "rpc", model_id: "local/model"
+      )
+      rows = 105.times.map do |number|
+        id = "%032x" % (number + 1)
+        defaults.merge(operation_id: id, session_id: id, harness_id: id)
+      end
+      rows[0][:owner] = "other"
+      rows[1][:broker_id] = "other"
+      rows[2]["project"] = "other"
+      rows[3][:harness_id] = nil
+      ids = HostedPlacement.insert_all!(rows, returning: [:id]).rows.flatten
+      next_cursor = ids[-2]
+      get "#{PATH}?after=0", headers: AUTH
+      assert_response :ok
+      page = response.parsed_body
+      assert_equal rows[4, 100].map { |row| row[:session_id] }, page.fetch("sessions").pluck("session_id")
+      assert_equal next_cursor, page.fetch("next_after")
+
+      root = HostedPlacement.find(ids[4])
+      HostedPlacement.create!(defaults.merge(operation_id: NEXT_OPERATION_ID, session_id: root.session_id,
+        harness_id: NEXT_HARNESS_ID, resume_from: root.harness_id, status: "running"))
+      get "#{PATH}?after=#{next_cursor}", headers: AUTH
+      assert_equal [rows.last[:session_id]], response.parsed_body.fetch("sessions").pluck("session_id")
+      assert_nil response.parsed_body.fetch("next_after")
+      get PATH, headers: AUTH
+      assert_equal NEXT_HARNESS_ID, response.parsed_body.fetch("sessions").first.fetch("harness_id")
+      get "#{PATH}/#{rows.first[:session_id]}", headers: AUTH
+      assert_response :not_found
+      suspend(sign_suspend, session_id: rows.first[:session_id])
+      assert_response :not_found
+      get "#{PATH}?after=#{2**64}", headers: AUTH
+      assert_equal({"sessions" => [], "next_after" => nil}, response.parsed_body)
+      %w[-1 1.5 invalid].each do |cursor|
+        get "#{PATH}?after=#{cursor}", headers: AUTH
+        assert_response :bad_request
+      end
+      assert @broker_requests.empty?
+    end
+  end
+
+  test "refuses malformed and wrong-target broker receipts and does not expose broker error details" do
+    with_broker do
+      token = sign_hosted
+      [receipt("reserved"), receipt("running", id: "B" * 32), {"status" => "running"},
+       '{"harness_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":"running","status":"exited"}'].each do |invalid|
+        reply 200, invalid
+        submit(token)
+        assert_response :bad_gateway
+        assert_nil HostedPlacement.sole.harness_id
+        assert_forwarded("POST", BROKER_PATH, token)
+      end
+      reply 409, {"error" => "capacity_exhausted", "pane_token" => PANE_TOKEN}
+      submit(token)
+      assert_response :conflict
+      assert_equal({"error" => "capacity_exhausted"}, response.parsed_body)
+      assert_forwarded("POST", BROKER_PATH, token)
+
+      fresh = sign_hosted(hosted_claims.merge("jti" => NEXT_OPERATION_ID))
+      reply 200, receipt("running")
+      submit(fresh)
+      assert_response :ok
+      assert_forwarded("POST", BROKER_PATH, fresh)
+      submit(token)
+      assert_response :conflict
+      assert @broker_requests.empty?
+
+      reply 200, receipt("expired", id: NEXT_HARNESS_ID)
+      get "#{PATH}/#{SESSION_ID}", headers: AUTH
+      assert_response :bad_gateway
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+      assert_equal "running", HostedPlacement.confirmed.sole.status
+    end
+  end
+
+  private
+
+  def hosted_claims(now = Time.now.to_i)
+    launch_claims(now).except("command", "cpus", "memory_mib").merge("session_id" => SESSION_ID, "harness" => "pi", "interface" => "rpc",
+      "model_id" => "local/model", "resume_from" => nil, "sandbox_id" => nil)
+  end
+
+  def sign_hosted(claims = hosted_claims, key: SIGNING_KEY)
+    sign(claims, header: {alg: "EdDSA", typ: "ap-host+jwt"}, key: key)
+  end
+
+  def suspend_claims(now = Time.now.to_i)
+    hosted_claims(now).slice("aud", "compartment", "policy_revision", "project", "repository", "session_id").merge(
+      "sub" => HARNESS_ID, "iat" => now - 1, "exp" => now + 59)
+  end
+
+  def sign_suspend(claims = suspend_claims, key: SIGNING_KEY)
+    sign(claims, header: {alg: "EdDSA", typ: "ap-host-suspend+jwt"}, key: key)
+  end
+
+  def submit(token)
+    post PATH, params: {launch: token}, headers: AUTH, as: :json
+  end
+
+  def suspend(token, session_id: SESSION_ID)
+    post "#{PATH}/#{session_id}/suspend", params: {launch: token}, headers: AUTH, as: :json
+  end
+
+  def receipt(status, id: HARNESS_ID)
+    {"harness_id" => id, "status" => status}
+  end
+
+  def metadata(status, id: HARNESS_ID)
+    receipt(status, id: id).merge(hosted_claims.slice("session_id", "harness", "interface", "model_id", "sandbox_id", "resume_from"))
+  end
+
+  def assert_forwarded(method, path, token = nil)
+    actual_method, actual_path, headers, body = @broker_requests.pop(true)
+    assert_equal [method, path], [actual_method, actual_path]
+    assert_equal "Bearer #{BROKER_TOKEN}", headers.fetch("authorization")
+    assert_equal({"launch" => token}, JSON.parse(body)) if token
+  end
+end
