@@ -2,4 +2,4 @@
 extend-exclude = ["vendor/"]
 
 [default]
-extend-ignore-re = ["--inh-caps=-all"]
+extend-ignore-re = ["--inh-caps=-all", "CapInh"]

@@ -20,7 +20,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
-    process::{Child, ChildStdin},
+    process::Child,
     sync::{Mutex, Notify},
     task::JoinHandle,
     time::timeout,
@@ -74,7 +74,7 @@ impl History {
 
 struct Channel {
     token: String,
-    input: Mutex<Option<ChildStdin>>,
+    input: Mutex<Option<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
     history: Mutex<History>,
     changed: Notify,
     drained: Notify,
@@ -96,12 +96,21 @@ impl Drop for Pane {
 impl Pane {
     pub fn start(child: &mut Child, job: &Path, token: String) -> Result<Self> {
         let input = child.stdin.take().context("missing pane input")?;
-        let mut output = child.stdout.take().context("missing pane output")?;
+        let output = child.stdout.take().context("missing pane output")?;
+        Self::open(input, output, job, token)
+    }
+
+    pub fn open(
+        input: impl tokio::io::AsyncWrite + Send + Unpin + 'static,
+        mut output: impl tokio::io::AsyncRead + Send + Unpin + 'static,
+        job: &Path,
+        token: String,
+    ) -> Result<Self> {
         let listener = UnixListener::bind(engine::State::path(job).join("pane"))?;
         std::fs::write(job.join("pane-hash"), Sha256::digest(token.as_bytes()))?;
         let channel = Arc::new(Channel {
             token,
-            input: Mutex::new(Some(input)),
+            input: Mutex::new(Some(Box::new(input))),
             history: Mutex::default(),
             changed: Notify::new(),
             drained: Notify::new(),
@@ -240,7 +249,7 @@ mod tests {
             .unwrap();
         let channel = Arc::new(Channel {
             token: "pane-token".into(),
-            input: Mutex::new(child.stdin.take()),
+            input: Mutex::new(Some(Box::new(child.stdin.take().unwrap()))),
             history: Mutex::new(History {
                 bytes: VecDeque::from(b"before".to_vec()),
                 end: 6,

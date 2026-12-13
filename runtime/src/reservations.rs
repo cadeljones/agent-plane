@@ -214,6 +214,9 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     if harness_suspended && !pending.try_exists()? {
         stage_completion(job, claim, &Completion::suspended())?;
     }
+    if harness && !crate::harness::docker::cleaned(job)? {
+        return Ok(false);
+    }
     if same_boot && harness {
         if !engine::stop_ephemeral_cli(job)? {
             return Ok(false);

@@ -27,7 +27,6 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{UnixListener, UnixStream},
-    process::Command,
     sync::{Semaphore, SemaphorePermit},
     task::{JoinHandle, JoinSet},
     time::{Timeout, timeout},
@@ -310,20 +309,8 @@ async fn serve(
     }
 }
 
-fn mount(
-    vm: &mut Command,
-    home: &Path,
-    name: &str,
-    path: &str,
-    route: Route,
-    limit: usize,
-) -> Result<Listener> {
-    let socket = home.join(name);
-    let listener = UnixListener::bind(&socket)?;
-    vm.args([
-        "--mount-socket",
-        &format!("{}:/run/agent-plane/{name}.sock", socket.display()),
-    ]);
+fn listen(socket: &Path, path: &str, route: Route, limit: usize) -> Result<Listener> {
+    let listener = UnixListener::bind(socket)?;
     Ok(Listener(tokio::spawn(serve(
         listener,
         route,
@@ -332,13 +319,7 @@ fn mount(
     ))))
 }
 
-pub fn model(
-    vm: &mut Command,
-    home: &Path,
-    job: &Path,
-    grant: &Grant,
-    token: String,
-) -> Result<Listener> {
+pub fn model(socket: &Path, job: &Path, grant: &Grant, token: String) -> Result<Listener> {
     let suffix = if grant.harness == "pi" {
         "chat/completions"
     } else {
@@ -356,19 +337,11 @@ pub fn model(
         permits: Semaphore::new(16),
         suspend: job.join("suspend"),
     };
-    mount(
-        vm,
-        home,
-        "model",
-        &format!("/v1/{suffix}"),
-        route,
-        8 * 1024 * 1024,
-    )
+    listen(socket, &format!("/v1/{suffix}"), route, 8 * 1024 * 1024)
 }
 
 pub fn tools(
-    vm: &mut Command,
-    home: &Path,
+    socket: &Path,
     job: &Path,
     workspace: Workspace,
     incoming: String,
@@ -382,7 +355,7 @@ pub fn tools(
         permits: Semaphore::new(1),
         suspend: job.join("suspend"),
     };
-    mount(vm, home, "sandbox", "/v1/tools", route, 512 * 1024)
+    listen(socket, "/v1/tools", route, 512 * 1024)
 }
 
 #[cfg(test)]

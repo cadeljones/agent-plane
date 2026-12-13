@@ -48,6 +48,7 @@ struct Config {
     max_cpus: Option<u32>,
     max_memory_mib: Option<u32>,
     sandbox_sha256: Option<String>,
+    docker: Option<harness::docker::Docker>,
     #[serde(default)]
     sandbox_base: bool,
     #[serde(default)]
@@ -423,6 +424,9 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         base::open(config.prepared_image_digest()?)?;
     } else {
         config.sandbox_image()?;
+    }
+    if let Some(docker) = &config.docker {
+        docker.preflight().await?;
     }
     let boot = engine::boot_id()?;
     let executable = env::current_exe()?;

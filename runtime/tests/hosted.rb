@@ -113,6 +113,14 @@ def suspend
   wait_for(path, "suspended")
   request("#{path}/pane", {offset: nil, input: "", eof: false}, token: @pane, expected: 410)
   raise "engine state retained" unless Dir.empty?("jobs/#{@id}/engine")
+  if @docker
+    receipt = JSON.parse(File.read("jobs/#{@id}/removed-container"))
+    raise "missing container identity" unless receipt.fetch("id").match?(/\A[0-9a-f]{64}\z/)
+    UNIXSocket.open(@docker.fetch("socket")) do |socket|
+      socket.write("GET /v1.47/containers/#{receipt.fetch('id')}/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      raise "container retained" unless socket.gets.split[1] == "404"
+    end
+  end
 end
 
 def gateway(server, previous)
@@ -222,8 +230,20 @@ def exercise
   end
 end
 
+def test_directory(&block)
+  return Dir.mktmpdir("ap-hosted-", "/tmp", &block) unless ENV.key?("AP_TEST_DOCKER")
+
+  @docker = JSON.parse(File.read(ENV.fetch("AP_TEST_DOCKER")))
+  dir = File.realpath(ENV.fetch("AP_TEST_RUNTIME_DIR"))
+  stat = File.stat(dir)
+  raise "use a private test directory with only an empty sessions mount" unless
+    stat.owned? && stat.mode & 0o077 == 0 && Dir.children(dir) == ["sessions"] &&
+      !File.symlink?(File.join(dir, "sessions")) && Dir.empty?(File.join(dir, "sessions"))
+  yield dir
+end
+
 $stdout.sync = true
-Dir.mktmpdir("ap-hosted-", "/tmp") do |dir|
+test_directory do |dir|
   Dir.chdir(dir) do
     @key = OpenSSL::PKey.generate_key("ED25519")
     @service = SecureRandom.hex(32)
@@ -233,11 +253,13 @@ Dir.mktmpdir("ap-hosted-", "/tmp") do |dir|
     @workspace = encode(SecureRandom.random_bytes(64))
     File.write("broker.pem", @key.public_to_pem)
     File.write("provisioner.token", @service)
-    File.write("runtime.json", JSON.generate(host_id: "lab", smolvm: ENV.fetch("AP_SMOLVM")))
+    config = {host_id: "lab", smolvm: ENV.fetch("AP_SMOLVM")}
+    config[:docker] = @docker if @docker
+    File.write("runtime.json", JSON.generate(config))
     FileUtils.mkdir_p("harnesses/boot")
     File.write("harnesses/host.key", @host_key.unpack1("H*"))
     FileUtils.cp(ENV.fetch("GUEST"), "harnesses/boot/ap-harness-guest")
-    FileUtils.cp(ENV.fetch("PI_IMAGE"), "harnesses/pi.tar")
+    FileUtils.cp(ENV.fetch("PI_IMAGE"), "harnesses/pi.tar") unless @docker
     begin
       start
       exercise

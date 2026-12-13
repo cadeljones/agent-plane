@@ -1,4 +1,5 @@
 mod demand;
+pub(crate) mod docker;
 pub(crate) mod pane;
 mod relay;
 
@@ -328,6 +329,7 @@ async fn acquire(job: &Path, grant: &Grant, identity: &Bootstrap) -> Result<Path
             let pending = TempDir::new_in(&sessions)?;
             let volume = pending.path().join("data");
             fs::create_dir(&volume)?;
+            fs::set_permissions(&volume, fs::Permissions::from_mode(0o700))?;
             let record = Transcript {
                 owner,
                 generation,
@@ -375,6 +377,20 @@ async fn wait_for_suspend(job: &Path) -> Result<()> {
     Ok(())
 }
 
+enum Process {
+    Vm(tokio::process::Child),
+    Container(docker::Container),
+}
+
+impl Process {
+    async fn wait(&mut self) -> Result<i32> {
+        match self {
+            Self::Vm(child) => Ok(child.wait().await?.code().unwrap_or(125)),
+            Self::Container(container) => container.wait().await,
+        }
+    }
+}
+
 async fn run(
     job: &Path,
     config: &Config,
@@ -387,7 +403,7 @@ async fn run(
     let image = bundle.join(format!("{}.tar", grant.harness));
     let boot = bundle.join("boot");
     ensure!(
-        boot.join("ap-harness-guest").is_file() && image.is_file(),
+        boot.join("ap-harness-guest").is_file() && (config.docker.is_some() || image.is_file()),
         "missing trusted harness bundle"
     );
     ensure!(
@@ -412,57 +428,31 @@ async fn run(
     };
     let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":identity.tool_token.is_some(),"model_id":grant.model_id,"model_url":model_url});
     fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
-    let mut vm = machine::command(job, &config.smolvm);
-    let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
-    ensure!(seconds > 0, "lease too short");
-    vm.args(["machine", "run", "--image"])
-        .arg(image)
-        .args([
-            "--cpus",
-            "1",
-            "--mem",
-            "1536",
-            "--storage",
-            "2",
-            "--overlay",
-            "2",
-            "--user",
-            "0",
-            "--timeout",
-            &format!("{seconds}s"),
-            "-i",
-        ])
-        .args([
-            "-v",
-            &format!("{}:/boot-ap:ro", boot.display()),
-            "-v",
-            &format!("{}:/config:ro", settings.display()),
-            "-v",
-            &format!("{}:/data:rw", data.display()),
-        ]);
-    if grant.interface == "tui" {
-        vm.arg("-t");
-    }
     let permissions = fs::Permissions::from_mode(0o700);
-    let sockets = tempfile::Builder::new()
+    let relative = Path::new("jobs").join(&grant.sub);
+    let builder = &mut tempfile::Builder::new();
+    builder
         .prefix("ap-harness-")
-        .permissions(permissions.clone())
-        .tempdir_in("/tmp")?;
+        .permissions(permissions.clone());
+    let sockets = if config.docker.is_some() {
+        builder.tempdir_in(engine::State::path(&relative))?
+    } else {
+        builder.tempdir_in("/tmp")?
+    };
     fs::set_permissions(sockets.path(), permissions)?;
-    let control = UnixListener::bind(sockets.path().join("control"))?;
-    vm.args([
-        "--mount-socket",
-        &format!(
-            "{}/control:/run/agent-plane/control.sock",
-            sockets.path().display()
-        ),
-    ]);
+    let socket = |name: &str| {
+        if config.docker.is_some() {
+            sockets.path().join(format!("{name}.sock"))
+        } else {
+            sockets.path().join(name)
+        }
+    };
+    let control = UnixListener::bind(socket("control"))?;
     let tools = if let Some(token) = &identity.tool_token {
         let workspace = demand::Workspace::new(grant, &identity)?;
         fs::write(settings.join("session.token"), token)?;
         Some(relay::tools(
-            &mut vm,
-            sockets.path(),
+            &socket("sandbox"),
             job,
             workspace,
             token.clone(),
@@ -470,25 +460,72 @@ async fn run(
     } else {
         None
     };
-    let model = relay::model(&mut vm, sockets.path(), job, grant, identity.model_token)?;
+    let model = relay::model(&socket("model"), job, grant, identity.model_token)?;
     if job.join("suspend").try_exists()? {
         return Ok(Completion::suspended());
     }
-    let mut child = vm
-        .args([
-            "--",
-            "/boot-ap/ap-harness-guest",
-            &grant.harness,
-            &grant.interface,
-        ])
-        .spawn()?;
-    let stderr = child.stderr.take().context("missing harness stderr")?;
-    let _drain = tokio::spawn(machine::drain(stderr));
-    let mut pane = pane::Pane::start(
-        &mut child,
-        &Path::new("jobs").join(&grant.sub),
-        identity.pane_token,
-    )?;
+    let (mut process, mut pane) = if let Some(docker) = &config.docker {
+        let (container, pane) = timeout(
+            docker::LIMIT,
+            docker.launch(job, grant, &data, sockets.path(), identity.pane_token),
+        )
+        .await??;
+        (Process::Container(container), pane)
+    } else {
+        let mut vm = machine::command(job, &config.smolvm);
+        let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
+        ensure!(seconds > 0, "lease too short");
+        vm.args(["machine", "run", "--image"])
+            .arg(image)
+            .args([
+                "--cpus",
+                "1",
+                "--mem",
+                "1536",
+                "--storage",
+                "2",
+                "--overlay",
+                "2",
+                "--user",
+                "0",
+                "--timeout",
+                &format!("{seconds}s"),
+                "-i",
+            ])
+            .args([
+                "-v",
+                &format!("{}:/boot-ap:ro", boot.display()),
+                "-v",
+                &format!("{}:/config:ro", settings.display()),
+                "-v",
+                &format!("{}:/data:rw", data.display()),
+            ]);
+        if grant.interface == "tui" {
+            vm.arg("-t");
+        }
+        for name in ["control", "model", "sandbox"] {
+            if name != "sandbox" || tools.is_some() {
+                vm.args([
+                    "--mount-socket",
+                    &format!("{}:/run/agent-plane/{name}.sock", socket(name).display()),
+                ]);
+            }
+        }
+        let mut child = vm
+            .args([
+                "--",
+                "/boot-ap/ap-harness-guest",
+                &grant.harness,
+                &grant.interface,
+            ])
+            .spawn()?;
+        let stderr = child.stderr.take().context("missing harness stderr")?;
+        tokio::spawn(machine::drain(stderr));
+        let pane = pane::Pane::start(&mut child, &relative, identity.pane_token)?;
+        (Process::Vm(child), pane)
+    };
+    let exited = process.wait();
+    tokio::pin!(exited);
     let handshake = async {
         let (mut guest, _) = control.accept().await?;
         ensure!(guest.read_u8().await? == 1, "guest readiness failed");
@@ -500,7 +537,7 @@ async fn run(
             result?;
             return Ok(Completion::suspended());
         }
-        status = child.wait() => bail!("harness boot failed: {}",status?),
+        status = &mut exited => bail!("harness boot failed: {}",status?),
         result = handshake => result?,
     };
     {
@@ -509,7 +546,9 @@ async fn run(
             return Ok(Completion::suspended());
         }
         ensure!(
-            engine::vm_live(job)? && !ending(job)? && SystemTime::now() < deadline,
+            (config.docker.is_some() || engine::vm_live(job)?)
+                && !ending(job)?
+                && SystemTime::now() < deadline,
             "guest stopped"
         );
         durable(&File::create_new(job.join("ready"))?)?;
@@ -517,10 +556,10 @@ async fn run(
     tokio::select! {
         biased;
         result = wait_for_suspend(job) => result?,
-        status = child.wait() => {
+        status = &mut exited => {
             drop(model);
             drop(tools);
-            let code = status?.code().unwrap_or(125);
+            let code = status?;
             pane.finish().await?;
             return Ok(Completion::exited(Output{exit_code:code,stdout:String::new(),stderr:String::new()}));
         }
@@ -529,7 +568,7 @@ async fn run(
     drop(tools);
     let shutdown = async {
         guest.write_u8(0).await?;
-        ensure!(child.wait().await?.success(), "guest failed to suspend");
+        ensure!(exited.await? == 0, "guest failed to suspend");
         Ok::<_, anyhow::Error>(())
     };
     match timeout(GUEST_SHUTDOWN_GRACE, shutdown).await {
