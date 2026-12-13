@@ -8,6 +8,7 @@ class SandboxOperation < ActiveRecord::Base
   }.freeze
 
   scope :confirmed, -> { where.not(sandbox_id: nil) }
+  scope :workspaces, -> { where.not(session_id: nil) }
 
   def record_result!(result)
     with_lock do
@@ -18,17 +19,23 @@ class SandboxOperation < ActiveRecord::Base
       self.status = returned_status if status_advances?(returned_status)
       self.output ||= result.slice("exit_code", "stdout", "stderr") if result.key?("exit_code")
       save!
+      snapshot
     end
   rescue ActiveRecord::RecordNotUnique
     raise BrokerClient::Unconfirmed
   end
 
-  def workspace_metadata
-    session_id ? {"session_id" => session_id, "resume_from" => resume_from} : {}
+  def workspace?
+    !session_id.nil?
+  end
+
+  def sandbox_metadata
+    result = {"sandbox_id" => sandbox_id, "status" => status}
+    workspace? ? result.merge("session_id" => session_id, "resume_from" => resume_from) : result
   end
 
   def snapshot
-    result = {"sandbox_id" => sandbox_id, "status" => status}.merge(workspace_metadata)
+    result = sandbox_metadata
     status == "exited" && output ? result.merge(output) : result
   end
 
@@ -36,9 +43,10 @@ class SandboxOperation < ActiveRecord::Base
 
   def status_advances?(returned_status)
     return true unless status
-    return WORKSPACE_STATUS_ADVANCES.fetch(status, []).include?(returned_status) if session_id
+    return WORKSPACE_STATUS_ADVANCES.fetch(status, []).include?(returned_status) if workspace?
 
-    statuses = BrokerClient::STATUSES
-    statuses.index(returned_status) > statuses.index(status)
+    statuses = BrokerClient::COMMAND_STATUSES
+    current_index = statuses.index(status)
+    !current_index || statuses.index(returned_status) > current_index
   end
 end

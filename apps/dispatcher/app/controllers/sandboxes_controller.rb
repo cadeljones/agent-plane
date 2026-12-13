@@ -1,5 +1,6 @@
 class SandboxesController < ActionController::API
   MAX_BODY_BYTES = OperatorJws::MAX_TOKEN_BYTES + 128
+  WORKSPACE_PAGE_SIZE = 100
 
   before_action :authenticate_operator
   before_action :load_launch_token, only: %i[create suspend archive]
@@ -34,18 +35,19 @@ class SandboxesController < ActionController::API
     end
     return render_error("operation_conflict", 409) unless operation.launch_digest == launch.digest
 
-    result = broker.launch(@launch_token)
-    operation.record_result!(result)
-    render json: result
+    result = broker.launch(@launch_token, workspace: operation.workspace?)
+    render json: operation.record_result!(result).slice("sandbox_id", "status")
   end
 
   def show
     operation = find_sandbox
     return render_error("unknown_sandbox", 404) unless operation
 
-    result = broker.show(operation.sandbox_id)
-    operation.record_result!(result)
-    render json: result.merge(operation.workspace_metadata)
+    result = broker.show(operation.sandbox_id, workspace: operation.workspace?)
+    snapshot = operation.record_result!(result)
+    raise BrokerClient::Unconfirmed if snapshot["status"] == "exited" && !snapshot.key?("exit_code")
+
+    render json: snapshot
   end
 
   def suspend
@@ -58,6 +60,19 @@ class SandboxesController < ActionController::API
 
   def index
     render json: {sandboxes: operations.confirmed.order(:id).map(&:snapshot)}
+  end
+
+  def workspaces
+    after = request.query_parameters.fetch("after", "0")
+    return render_error("invalid_request", 400) unless after.is_a?(String) && /\A[0-9]+\z/.match?(after)
+
+    page = operations.confirmed.workspaces.where("id > ?", after.to_i).order(:id).limit(WORKSPACE_PAGE_SIZE + 1)
+      .select(:id, :sandbox_id, :status, :session_id, :resume_from).to_a
+    if page.size > WORKSPACE_PAGE_SIZE
+      page.pop
+      next_after = page.last.id
+    end
+    render json: {workspaces: page.map(&:sandbox_metadata), next_after: next_after}
   end
 
   private
@@ -84,8 +99,10 @@ class SandboxesController < ActionController::API
 
     SandboxLifecycle.verify!(@launch_token, configuration.operator_public_key, action: action, operation: operation)
     result = broker.lifecycle(action, operation.sandbox_id, @launch_token)
-    operation.record_result!(result)
-    render json: result
+    snapshot = operation.record_result!(result)
+    raise BrokerClient::Unconfirmed unless BrokerClient::LIFECYCLE_STATUSES.fetch(action).include?(snapshot["status"])
+
+    render json: snapshot.slice("sandbox_id", "status")
   end
 
   def find_sandbox
