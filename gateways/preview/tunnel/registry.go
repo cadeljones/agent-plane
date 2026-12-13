@@ -41,8 +41,7 @@ type Config struct {
 	GatewayCertificate tls.Certificate
 	BrokerPublicKey    ed25519.PublicKey
 	HostID             string
-	// Pulse must honor ctx so a canceled registration releases its slot.
-	Pulse func(ctx context.Context, lease string) (string, error)
+	Pulse              func(ctx context.Context, lease string) (string, error)
 }
 
 type Registry struct {
@@ -113,7 +112,6 @@ func NewRegistry(cfg Config) (*Registry, error) {
 	}, nil
 }
 
-// Serve owns the listener after startup. The caller must put the socket in a private directory.
 func (r *Registry) Serve(listener net.Listener) error {
 	if listener.Addr().Network() != "unix" {
 		return errors.New("preview tunnel requires a Unix stream listener")
@@ -279,7 +277,6 @@ func (r *Registry) pulse(ctx context.Context, lease string, claims leaseClaims) 
 func (r *Registry) refresh(rt *route, lease string, claims leaseClaims, expires time.Time) (time.Time, error) {
 	ctx, cancel := context.WithDeadline(rt.ctx, minTime(expires, time.Now().Add(pulseTimeout)))
 	defer cancel()
-	// Close the route on timeout even if the callback doesn't return.
 	stop := context.AfterFunc(ctx, func() { rt.cancel(ErrRouteUnavailable) })
 	defer stop()
 	pulse, until, err := r.pulse(ctx, lease, claims)

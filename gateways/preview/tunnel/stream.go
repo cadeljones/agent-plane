@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// Dial opens one HTTP/1 byte stream. ctx limits setup, not the returned connection's lifetime.
 func (r *Registry) Dial(ctx context.Context, previewID string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -47,7 +46,6 @@ func (rt *route) dial(openCtx context.Context) (net.Conn, error) {
 	stopOpen := context.AfterFunc(openCtx, func() { cancel(openCtx.Err()) })
 	defer stopOpen()
 
-	// Separate pipes preserve independent read/write deadlines and let either side be interrupted.
 	upReader, upWriter := net.Pipe()
 	downReader, downWriter := net.Pipe()
 	s := &stream{
