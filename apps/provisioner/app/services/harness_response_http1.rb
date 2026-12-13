@@ -4,6 +4,13 @@ class HarnessResponseHttp1 < HTTPX::Connection::HTTP1
   def initialize(buffer, pending, options)
     super
     @parser = Parser.new(self, options)
+    @remaining = options.max_response_body_size + 16 * 1024
+  end
+
+  def <<(data)
+    @remaining -= data.bytesize
+    raise HTTPX::Error, "response wire limit exceeded" if @remaining.negative?
+    super
   end
 
   class Parser < HTTPX::Parser::HTTP1

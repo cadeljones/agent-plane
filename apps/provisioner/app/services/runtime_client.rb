@@ -8,7 +8,7 @@ class RuntimeClient
   HARNESSES_PATH = "http://localhost/v1/harnesses"
   HARNESS_TRANSPORT = {
     debug: Logger.new(nil), body_threshold_size: Float::INFINITY, max_response_body_size: 4096,
-    http1_class: HarnessResponseHttp1, supported_compression_formats: ["identity"].freeze, decompress_response_body: false
+    http1_class: HarnessResponseHttp1, decompress_response_body: false
   }.freeze
 
   def initialize(configuration)
@@ -42,10 +42,12 @@ class RuntimeClient
   private
 
   def request(method, url, placement_id, harness: false, **options)
+    headers = {"Authorization" => @configuration.runtime_authorization, "Accept" => "application/json", "Connection" => "close"}
+    headers["Accept-Encoding"] = "identity" if harness
     session = HTTPX.with(
       transport: "unix", addresses: [@configuration.runtime_socket],
       debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 30},
-      headers: {"Authorization" => @configuration.runtime_authorization, "Accept" => "application/json", "Connection" => "close"},
+      headers: headers,
       **(harness ? HARNESS_TRANSPORT : {})
     )
     upstream = session.request(method, url, **options)
