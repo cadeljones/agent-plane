@@ -16,6 +16,8 @@ import (
 	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -31,6 +33,7 @@ var (
 	identity = regexp.MustCompile("^[0-9a-f]{32}$")
 	secret   = regexp.MustCompile("^[0-9a-f]{64}$")
 	proof    = regexp.MustCompile(`^v1\.[0-9]{1,12}\.[0-9a-f]{32}\.[0-9a-f]{64}$`)
+	modelID  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}$`)
 )
 
 type gateway struct {
@@ -38,6 +41,20 @@ type gateway struct {
 	upstream *http.Client
 	local    *http.Client
 	permits  chan struct{}
+	calls    sync.Map
+}
+
+type protocol struct {
+	route    string
+	provider string
+}
+
+type inferenceCall struct {
+	protocol  protocol
+	model     string
+	wireModel string
+	forwarded atomic.Bool
+	completed atomic.Bool
 }
 
 type exchange struct {
@@ -76,60 +93,84 @@ func refuse(w http.ResponseWriter, status int) {
 	http.Error(w, http.StatusText(status), status)
 }
 
-func readRequest(w http.ResponseWriter, r *http.Request) ([]byte, string, bool) {
-	if r.URL.RawQuery != "" || r.URL.RawPath != "" {
+func readRequest(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool) {
+	if r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.ForceQuery {
 		refuse(w, 400)
 		return nil, "", false
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
-	var request struct {
-		Model  string `json:"model"`
-		Stream bool   `json:"stream"`
-	}
-	if err != nil || json.Unmarshal(data, &request) != nil || request.Model == "" || !request.Stream {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequest))
+	decoder.UseNumber()
+	var request map[string]any
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF {
 		refuse(w, 400)
 		return nil, "", false
 	}
-	return data, request.Model, true
+	model, _ := request["model"].(string)
+	if !modelID.MatchString(model) || request["stream"] != true {
+		refuse(w, 400)
+		return nil, "", false
+	}
+	return request, model, true
 }
 
-func stream(w http.ResponseWriter, response *http.Response, err error) {
-	if err != nil {
-		refuse(w, 502)
-		return
+func encodeRequest(w http.ResponseWriter, request map[string]any, model string) ([]byte, bool) {
+	request["model"] = model
+	data, err := json.Marshal(request)
+	if err != nil || len(data) > maxRequest {
+		refuse(w, 400)
+		return nil, false
 	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 || strings.TrimSpace(strings.SplitN(response.Header.Get("Content-Type"), ";", 2)[0]) != "text/event-stream" {
-		log.Printf("upstream did not confirm inference: HTTP %d", response.StatusCode)
-		refuse(w, 502)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	controller := http.NewResponseController(w)
-	buf := make([]byte, 16384)
-	total := 0
-	for {
-		n, err := response.Body.Read(buf)
-		total += n
-		if total > maxStream {
-			panic(http.ErrAbortHandler)
-		}
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return
-			}
-			if controller.Flush() != nil {
-				return
+	return data, true
+}
+
+func hasRemoteContentSource(value any) bool {
+	switch value := value.(type) {
+	case []any:
+		for _, item := range value {
+			if hasRemoteContentSource(item) {
+				return true
 			}
 		}
-		if errors.Is(err, io.EOF) {
-			return
-		}
-		if err != nil {
-			panic(http.ErrAbortHandler)
+	case map[string]any:
+		for key, item := range value {
+			switch strings.ToLower(key) {
+			case "file_url":
+				return true
+			case "source":
+				if source, ok := item.(map[string]any); ok {
+					for name, kind := range source {
+						if strings.EqualFold(name, "type") && kind == "url" {
+							return true
+						}
+					}
+				}
+			}
+			if hasRemoteContentSource(item) {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+func unsupportedRequest(request map[string]any) bool {
+	for key, value := range request {
+		field := strings.ToLower(key)
+		switch field {
+		case "fallbacks", "mcp_servers":
+			return true
+		case "model", "stream":
+			if key != field {
+				return true
+			}
+		case "messages", "system":
+			if hasRemoteContentSource(value) {
+				return true
+			}
+		}
+	}
+	_, ok := request["messages"].([]any)
+	return !ok
 }
 
 func bearer(r *http.Request) string {
@@ -166,7 +207,7 @@ func (g *gateway) authorize(ctx context.Context, id, route, model, signed string
 	return grant, 200
 }
 
-func (g *gateway) ingress(route, provider string) http.HandlerFunc {
+func (g *gateway) ingress(p protocol) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		signed := bearer(r)
@@ -181,41 +222,73 @@ func (g *gateway) ingress(route, provider string) http.HandlerFunc {
 			refuse(w, 429)
 			return
 		}
-		data, model, ok := readRequest(w, r)
+		request, model, ok := readRequest(w, r)
 		if !ok {
 			return
 		}
-		grant, status := g.authorize(r.Context(), id, route, model, signed)
+		wireModel := strings.TrimPrefix(model, p.provider+"/")
+		if !modelID.MatchString(wireModel) || unsupportedRequest(request) {
+			refuse(w, 400)
+			return
+		}
+		data, ok := encodeRequest(w, request, p.provider+"/"+wireModel)
+		if !ok {
+			return
+		}
+		grant, status := g.authorize(r.Context(), id, p.route, model, signed)
 		if status != 200 {
 			refuse(w, status)
 			return
 		}
+		call := &inferenceCall{protocol: p, model: model, wireModel: wireModel}
+		if _, exists := g.calls.LoadOrStore(grant.Ticket, call); exists {
+			refuse(w, 502)
+			return
+		}
+		defer g.calls.Delete(grant.Ticket)
 		log.Printf("session=%s request=%d limit=%d", grant.Session, grant.Number, grant.Limit)
 		headers := map[string]string{"X-Bf-Direct-Key": "true", "Accept": "text/event-stream"}
-		if route == "messages" {
+		if p.route == "messages" {
 			headers["Anthropic-Version"] = "2023-06-01"
 		}
-		response, err := post(r.Context(), g.local, bifrost+"/"+provider+"/v1/"+route, data, grant.Ticket, headers)
-		stream(w, response, err)
+		response, err := post(r.Context(), g.local, bifrost+"/"+p.provider+"/v1/"+p.route, data, grant.Ticket, headers)
+		stream(w, response, err, p, call.completed.Load)
 	}
 }
 
-func (g *gateway) egress(route string) http.HandlerFunc {
+func (g *gateway) egress(p protocol) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ticket := bearer(r)
-		if route == "messages" {
+		if p.route == "messages" {
 			ticket = r.Header.Get("X-Api-Key")
 		}
 		if !secret.MatchString(ticket) {
 			refuse(w, 403)
 			return
 		}
-		data, _, ok := readRequest(w, r)
+		entry, ok := g.calls.Load(ticket)
+		if !ok {
+			refuse(w, 403)
+			return
+		}
+		call := entry.(*inferenceCall)
+		request, model, ok := readRequest(w, r)
 		if !ok {
 			return
 		}
-		response, err := post(r.Context(), g.upstream, broker+route, data, g.token, map[string]string{"X-Agent-Plane-Ticket": ticket})
-		stream(w, response, err)
+		if call.protocol != p || call.wireModel != model || !call.forwarded.CompareAndSwap(false, true) {
+			refuse(w, 403)
+			return
+		}
+		data, ok := encodeRequest(w, request, call.model)
+		if !ok {
+			return
+		}
+		response, err := post(r.Context(), g.upstream, broker+p.route, data, g.token, map[string]string{"X-Agent-Plane-Ticket": ticket})
+		stream(w, response, err, p, func() bool {
+			call.completed.Store(true)
+			return true
+		})
 	}
 }
 
@@ -234,9 +307,9 @@ func run() error {
 		return errors.New("invalid gateway token")
 	}
 	ingress, egress := http.NewServeMux(), http.NewServeMux()
-	for route, provider := range map[string]string{"chat/completions": "openai", "messages": "anthropic"} {
-		ingress.HandleFunc("POST /v1/harnesses/{id}/"+route, g.ingress(route, provider))
-		egress.HandleFunc("POST /v1/"+route, g.egress(route))
+	for _, p := range []protocol{{"chat/completions", "openai"}, {"messages", "anthropic"}} {
+		ingress.HandleFunc("POST /v1/harnesses/{id}/"+p.route, g.ingress(p))
+		egress.HandleFunc("POST /v1/"+p.route, g.egress(p))
 	}
 	ingress.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(g.token), []byte(bearer(r))) != 1 {

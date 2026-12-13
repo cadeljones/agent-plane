@@ -45,6 +45,12 @@ class Broker(BaseHTTPRequestHandler):
         assert self.headers.get("X-Agent-Plane-Ticket") == ticket
         assert body["model"] == model and body["stream"] is True
         assert body["messages"][-1]["content"] in ("test", [{"type": "text", "text": "test"}])
+        if scenario == "http_error":
+            self.reply(502, "private upstream diagnostic")
+            return
+        if scenario == "empty":
+            self.reply(200, "", "text/event-stream")
+            return
         content = ""
         if route == "chat/completions":
             for delta, reason in [({"role": "assistant", "content": "AP_READY"}, None), ({}, "stop")]:
@@ -55,8 +61,10 @@ class Broker(BaseHTTPRequestHandler):
                     "created": 1,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
                 }
-                content += "data: " + json.dumps(event) + "\n\n"
-            content += "data: [DONE]\n\n"
+                content += "".join(f"data: {line}\r\n" for line in json.dumps(event, indent=2).splitlines()) + "\r\n"
+            terminal = "data: [DONE]\n\n"
+            wrong_terminal = 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            error = 'data: {"error":{"message":"private upstream diagnostic"}}\n\n'
         else:
             events = [
                 ("message_start", {"message": {"id": "msg_test", "type": "message", "model": model,
@@ -65,11 +73,21 @@ class Broker(BaseHTTPRequestHandler):
                 ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "AP_READY"}}),
                 ("content_block_stop", {"index": 0}),
                 ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
-                ("message_stop", {}),
             ]
             for name, data in events:
                 content += f'event: {name}\ndata: {json.dumps({"type": name, **data})}\n\n'
-        self.reply(200, content, "text/event-stream")
+            terminal = 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            wrong_terminal = "data: [DONE]\n\n"
+            error = 'event: error\ndata: {"type":"error","error":{"message":"private upstream diagnostic"}}\n\n'
+        tails = {
+            "success": terminal,
+            "truncated": "",
+            "partial_terminal": terminal[:-1],
+            "wrong_terminal": wrong_terminal,
+            "provider_error": error + terminal,
+            "error_after_terminal": terminal + error,
+        }
+        self.reply(200, error + terminal if scenario == "provider_error_first" else content + tails[scenario], "text/event-stream")
 
 
 def request(path, token, body=None):
@@ -82,8 +100,16 @@ def request(path, token, body=None):
     reply = conn.getresponse()
     data = reply.read()
     conn.close()
-    assert not any(value.encode() in data for value in [service, signed, ticket])
+    assert not any(value in data for value in [service.encode(), signed.encode(), ticket.encode(), b"private upstream diagnostic"])
     return reply.status, data
+
+
+def model_proof(placement, route, model):
+    nonce = secrets.token_hex(16)
+    issued = str(int(time.time()))
+    message = "\n".join(["ap-model-request-v1", placement, route, model, issued, nonce])
+    digest = hmac.new(secrets.token_bytes(32), message.encode(), hashlib.sha256).hexdigest()
+    return f"v1.{issued}.{nonce}.{digest}"
 
 
 if __name__ == "__main__":
@@ -120,25 +146,59 @@ if __name__ == "__main__":
                 raise TimeoutError("gateway readiness")
             assert request("/health", ticket)[0] == 401
             assert request("/providers", service)[0] == 404
-            for route, model in [("chat/completions", "fixture"), ("messages", "claude-sonnet-4-6")]:
+            for route, model in [("chat/completions", "openai/gpt-4o"), ("messages", "anthropic/claude-sonnet-4-6")]:
+                terminal = b"data: [DONE]" if route == "chat/completions" else b"event: message_stop"
                 path = f"/v1/harnesses/{placement}/{route}"
-                nonce = secrets.token_hex(16)
-                issued = str(int(time.time()))
-                message = "\n".join(["ap-model-request-v1", placement, route, model, issued, nonce])
-                digest = hmac.new(secrets.token_bytes(32), message.encode(), hashlib.sha256).hexdigest()
-                signed = f"v1.{issued}.{nonce}.{digest}"
+                signed = model_proof(placement, route, model)
                 body = {"model": model, "stream": True, "messages": [{"role": "user", "content": "test"}], "max_tokens": 50}
                 calls = []
                 count = 1
                 assert request(path, service, body)[0] == 401 and not calls
+                for content in [
+                    [{"type": "file", "file": {"file_url": "https://document.invalid/example.txt"}}],
+                    [{"type": "document", "source": {"type": "url", "url": "https://document.invalid/example.pdf"}}],
+                ]:
+                    remote = {**body, "messages": [{"role": "user", "content": content}]}
+                    assert request(path, signed, remote)[0] == 400 and not calls
+                for field in ["fallbacks", "mcp_servers"]:
+                    assert request(path, signed, {**body, field: ["unavailable"]})[0] == 400 and not calls
+                assert request(path, signed, {**body, "Model": "other"})[0] == 400 and not calls
                 assert request(path, signed, {**body, "model": "other"})[0] == 403
-                status, data = request(path, signed, body)
-                print(route, status, calls, flush=True)
-                assert status == 200 and b"AP_READY" in data
-                assert calls[-1] == "/v1/inference/" + route
+                for scenario in [
+                    "success", "truncated", "partial_terminal", "wrong_terminal", "provider_error",
+                    "error_after_terminal", "provider_error_first", "empty", "http_error",
+                ]:
+                    calls.clear()
+                    ticket = secrets.token_hex(32)
+                    signed = model_proof(placement, route, model)
+                    status, data = request(path, signed, body)
+                    print(route, scenario, status, calls, flush=True)
+                    assert calls == ["/v1/inference/exchange", "/v1/inference/" + route]
+                    if scenario == "success":
+                        assert status == 200 and b"AP_READY" in data and terminal in data
+                        assert b'"error"' not in data
+                    else:
+                        assert terminal not in data
+                        if scenario in ("provider_error_first", "empty", "http_error"):
+                            assert status == 502 and data == b"Bad Gateway\n"
+                        else:
+                            assert status == 200 and b"AP_READY" in data and b"inference stream failed" in data
                 count = 2
+                calls.clear()
+                signed = model_proof(placement, route, model)
                 assert request(path, signed, body)[0] == 429
-                assert calls.count("/v1/inference/" + route) == 1
+                assert calls == ["/v1/inference/exchange"]
+                count, scenario = 1, "success"
+                bare_model = model.split("/", 1)[1]
+                alternate_provider = "anthropic" if route == "chat/completions" else "openai"
+                for model in [bare_model, f"{alternate_provider}/{bare_model}"]:
+                    ticket = secrets.token_hex(32)
+                    signed = model_proof(placement, route, model)
+                    calls.clear()
+                    status, data = request(path, signed, {**body, "model": model})
+                    print(route, model, status, calls, flush=True)
+                    assert status == 200 and b"AP_READY" in data and terminal in data
+                    assert calls == ["/v1/inference/exchange", "/v1/inference/" + route]
         finally:
             server.shutdown()
             server.server_close()
