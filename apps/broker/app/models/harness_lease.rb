@@ -32,7 +32,8 @@ class HarnessLease < ActiveRecord::Base
   end
 
   def sealed_tokens(settings)
-    tokens = {pane_token: token(settings, "pane"), model_token: token(settings, "model")}
+    generation = HarnessLease.where(session_id: session_id).count + 1
+    tokens = {generation: generation, pane_token: token(settings, "pane"), model_token: token(settings, "model")}
     if sandbox_id
       tokens[:tool_token] = token(settings, "session-tools")
       tokens[:workspace_token] = settings.workspace_token(session_id, sandbox_id)
