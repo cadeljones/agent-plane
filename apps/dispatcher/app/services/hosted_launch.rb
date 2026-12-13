@@ -10,11 +10,11 @@ class HostedLaunch
   attr_reader :operation_id, :digest, :placement
 
   def initialize(token, configuration)
-    claims = self.class.verify!(token, configuration, "ap-host+jwt", CLAIMS, 300)
+    claims = OperatorJws.verify_session!(token, configuration, "ap-host+jwt", CLAIMS, 300)
     @operation_id, @issued_at, @expires_at = claims.values_at("jti", "iat", "exp")
     harness, interface, model, seconds = claims.values_at("harness", "interface", "model_id", "lease_seconds")
-    unless INTERFACES[harness]&.include?(interface) && model.is_a?(String) && MODEL_ID.match?(model) && self.class.id?(operation_id) &&
-        claims.values_at("resume_from", "sandbox_id").all? { |value| value.nil? || self.class.id?(value) } &&
+    unless INTERFACES[harness]&.include?(interface) && model.is_a?(String) && MODEL_ID.match?(model) && OperatorJws.id?(operation_id) &&
+        claims.values_at("resume_from", "sandbox_id").all? { |value| value.nil? || OperatorJws.id?(value) } &&
         seconds.is_a?(Integer) && seconds.between?(1, 3600)
       raise OperatorJws::Invalid
     end
@@ -28,24 +28,10 @@ class HostedLaunch
   end
 
   def self.verify_suspend!(token, configuration, placement, now: Time.now.to_i)
-    claims = verify!(token, configuration, "ap-host-suspend+jwt", SUSPEND_CLAIMS, 60)
+    claims = OperatorJws.verify_session!(token, configuration, "ap-host-suspend+jwt", SUSPEND_CLAIMS, 60)
     unless claims.values_at("session_id", "sub") == [placement.session_id, placement.harness_id] &&
         claims["iat"] <= now && now < claims["exp"]
       raise OperatorJws::Invalid
     end
-  end
-
-  def self.verify!(token, configuration, type, keys, window)
-    claims = OperatorJws.verify(token, configuration.operator_public_key, type: type)
-    bindings = configuration.launch_bindings
-    unless claims.keys.sort == keys && claims.slice(*bindings.keys) == bindings && id?(claims["session_id"]) &&
-        OperatorJws.valid_window?(claims["iat"], claims["exp"], max_seconds: window)
-      raise OperatorJws::Invalid
-    end
-    claims
-  end
-
-  def self.id?(value)
-    value.is_a?(String) && OperatorJws::ID.match?(value)
   end
 end
