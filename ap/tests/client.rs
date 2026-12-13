@@ -1166,6 +1166,42 @@ fn defer_session(lab: &Lab, harness: &str, interface: &str) -> String {
 }
 
 #[test]
+fn defer_rejects_unusable_bindings_before_writing_an_intent() {
+    let lab = Lab::new();
+    let path = lab.home.path().join("client.json");
+    let config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, value, error) in [
+        (
+            "dispatcher_url",
+            "http://invalid.example",
+            "dispatcher_url must",
+        ),
+        ("dispatcher_url", "unix://relative", "dispatcher_url must"),
+        ("policy_revision", "  ", "launch bindings cannot be blank"),
+    ] {
+        let mut changed = config.clone();
+        changed[field] = json!(value);
+        fs::write(&path, changed.to_string()).unwrap();
+        let output = lab
+            .ap(&[
+                "new",
+                "--github",
+                REPO,
+                "--harness",
+                "pi",
+                "--interface",
+                "rpc",
+                "--defer",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        failure(output, error);
+        assert_eq!(fs::read_dir(lab.home.path()).unwrap().count(), 2);
+    }
+}
+
+#[test]
 fn new_defer_and_discard_are_local_and_leave_no_per_session_lock() {
     let lab = Lab::new();
     fs::remove_file(lab.home.path().join("operator.token")).unwrap();

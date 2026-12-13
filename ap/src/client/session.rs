@@ -960,9 +960,11 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
                 model_id: configured_model(&config, harness)?.to_owned(),
             };
             selection.validate()?;
+            config.validate_bindings()?;
             let id = Uuid::new_v4().simple().to_string();
             if defer {
                 interface.structured()?;
+                super::dispatcher_client(&config.dispatcher_url)?;
                 save_deferred(&home, &config, &id, selection)?;
                 return Ok(ExitCode::SUCCESS);
             }
