@@ -24,7 +24,7 @@ const (
 	protocol         = "ap-preview/1"
 	maxHandshakes    = 8
 	maxRoutes        = 64
-	maxStreams       = 16
+	maxStreams       = 8
 	handshakeTimeout = 5 * time.Second
 	streamTimeout    = 5 * time.Second
 	pulseInterval    = 4 * time.Second
@@ -110,6 +110,21 @@ func NewRegistry(cfg Config) (*Registry, error) {
 		config: cfg, tlsConfig: tlsConfig, h2: h2, ctx: ctx, cancel: cancel,
 		routes: make(map[string]*route),
 	}, nil
+}
+
+func (r *Registry) Active(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rt := r.routes[id]
+	if rt == nil || rt.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-rt.ready:
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *Registry) Serve(listener net.Listener) error {
