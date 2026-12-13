@@ -108,6 +108,8 @@ class RuntimeClient
         id_key = (kind == :harness) ? :harness_id : :sandbox_id
         queued_response(resource_id, id_key)
       end
+    elsif upstream.status == 404 && sandbox_show && @configuration.nomad? && upstream.to_s.empty?
+      Response.new(404, JSON.generate(error: :unknown_sandbox), "application/json")
     elsif (400..599).cover?(upstream.status)
       return rejection(upstream.status) if bounded
 
