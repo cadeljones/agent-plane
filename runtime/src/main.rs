@@ -1,3 +1,4 @@
+mod base;
 mod engine;
 mod harness;
 mod lease;
@@ -48,12 +49,21 @@ struct Config {
     max_memory_mib: Option<u32>,
     sandbox_sha256: Option<String>,
     #[serde(default)]
+    sandbox_base: bool,
+    #[serde(default)]
     nomad: bool,
 }
 
 impl Config {
     fn sandbox_identity(&self) -> &str {
         self.sandbox_sha256.as_deref().unwrap_or(machine::IMAGE)
+    }
+
+    fn prepared_image_digest(&self) -> Result<&str> {
+        ensure!(self.sandbox_base, "sandbox_base is not enabled");
+        self.sandbox_sha256
+            .as_deref()
+            .context("sandbox_base requires sandbox_sha256")
     }
 
     fn sandbox_image(&self) -> Result<String> {
@@ -210,7 +220,8 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
         kind: match (&lease.workspace, &lease.snapshot, &scope) {
             (Some(w), _, _) => Kind::Workspace(&w.id),
             (_, Some(s), Some(scope)) if s.build => Kind::Snapshot(scope),
-            (_, Some(_), _) => Kind::ScopedCommand,
+            (_, Some(_), _) => Kind::ManagedCommand,
+            _ if runtime.config.sandbox_base => Kind::ManagedCommand,
             _ => Kind::Command,
         },
     };
@@ -276,17 +287,28 @@ async fn supervise(config: Config, key: VerifyingKey, id: &str, signed: String) 
         }
         let lease = Lease::verify(&signed, &key, &config.host_id).await?;
         ensure!(lease.sub == id, "lease does not match job");
-        if let Some(scope) = snapshot::scope(&lease, &key, config.sandbox_identity())? {
-            if let Some(space) = &lease.workspace {
-                workspace::run(&job, &config, &lease, space, &scope).await?;
-                return Ok(Completion::suspended());
-            }
-            let base = snapshot::pin(&job, &engine::State::path(&job), &scope, &lease)?;
-            if lease.command.is_none() || base.is_some() {
-                return Ok(Completion::exited(
-                    workspace::standalone(&job, &config, &lease, &scope, base).await?,
-                ));
-            }
+        let scope = snapshot::scope(&lease, &key, config.sandbox_identity())?;
+        if let Some(space) = &lease.workspace {
+            workspace::run(
+                &job,
+                &config,
+                &lease,
+                space,
+                scope.as_deref().context("missing workspace scope")?,
+            )
+            .await?;
+            return Ok(Completion::suspended());
+        }
+        let pinned_commit = if let Some(scope) = &scope {
+            snapshot::pin(&job, &engine::State::path(&job), scope, &lease)?
+        } else {
+            None
+        };
+        if config.sandbox_base || lease.command.is_none() || pinned_commit.is_some() {
+            return Ok(Completion::exited(
+                workspace::standalone(&job, &config, &lease, scope.as_deref(), pinned_commit)
+                    .await?,
+            ));
         }
         Ok(Completion::exited(
             machine::run(&job, &config, lease).await?,
@@ -342,8 +364,23 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             && (1..=MAX_MEMORY_MIB).contains(&config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB)),
         "invalid runtime configuration"
     );
+    let mode = args.next();
+    if let Some(action @ ("prepare-sandbox-base" | "seal-sandbox-base")) =
+        mode.as_deref().and_then(|s| s.to_str())
+    {
+        ensure!(args.next().is_none(), "unexpected {action} arguments");
+        let lock = File::create("runtime.lock")?;
+        lock.try_lock()
+            .context("another runtime owns this directory")?;
+        engine::check_version(&config.smolvm)?;
+        let digest = config.prepared_image_digest()?;
+        if action == "prepare-sandbox-base" {
+            base::prepare(&config, digest).await?;
+        }
+        return base::seal(digest);
+    }
     let key = VerifyingKey::from_public_key_pem(&fs::read_to_string("broker.pem")?)?;
-    if let Some(mode) = args.next() {
+    if let Some(mode) = mode {
         let id = args.next().context("missing sandbox ID")?;
         let id = id.to_str().context("invalid sandbox ID")?;
         if mode == "allocated" && config.nomad {
@@ -381,8 +418,12 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             "unexpected runtime directory at {dir}"
         );
     }
-    config.sandbox_image()?;
     engine::check_version(&config.smolvm)?;
+    if config.sandbox_base {
+        base::open(config.prepared_image_digest()?)?;
+    } else {
+        config.sandbox_image()?;
+    }
     let boot = engine::boot_id()?;
     let executable = env::current_exe()?;
     durable(&File::open(".")?)?;

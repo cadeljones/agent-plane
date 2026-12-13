@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
-const DISKS: [&str; 2] = ["storage", "overlay"];
+pub(crate) const DISKS: [&str; 2] = ["storage", "overlay"];
 const SIZE: u64 = 2 << 30;
 
 #[derive(Serialize, Deserialize)]
@@ -61,7 +61,7 @@ fn catalog(scope: &str) -> Result<PathBuf> {
     Ok(root.join(scope))
 }
 
-fn metadata_file(path: &Path) -> Result<File> {
+pub(crate) fn metadata_file(path: &Path) -> Result<File> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -92,7 +92,7 @@ pub fn valid_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn disk(dir: &Path, name: &str) -> Result<File> {
+pub(crate) fn disk(dir: &Path, name: &str) -> Result<File> {
     let f = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -165,17 +165,15 @@ pub fn pin(job: &Path, state: &Path, scope: &str, lease: &Lease) -> Result<Optio
     Ok(Some(image.commit))
 }
 
-fn machine_dir(state: &Path) -> Result<PathBuf> {
-    let cache = if cfg!(target_os = "macos") {
-        "Library/Caches"
-    } else {
-        ".cache"
-    };
+pub(crate) fn machine_dir(state: &Path) -> Result<PathBuf> {
     let hash = format!("{:x}", Sha256::digest(b"box"));
-    let mut dir = state.to_path_buf();
-    for part in Path::new(cache)
+    let mut dir = engine::cache_path(state);
+    if cfg!(target_os = "macos") {
+        engine::open_directory(&state.join("Library"))?;
+    }
+    engine::open_directory(&dir)?;
+    for part in Path::new("smolvm/vms")
         .iter()
-        .chain(Path::new("smolvm/vms").iter())
         .chain(Path::new(&hash[..16]).iter())
     {
         dir.push(part);
@@ -200,7 +198,7 @@ fn verify_state(job: &Path, state: &Path, lease: &Lease) -> Result<()> {
     Ok(())
 }
 
-pub fn restore(job: &Path, state: &Path, lease: &Lease) -> Result<()> {
+pub fn restore(job: &Path, state: &Path, lease: &Lease, disks: Option<[File; 2]>) -> Result<()> {
     let _gate = engine::try_gate(job)?.context("sandbox is closing")?;
     ensure!(
         !ending(job)? && crate::lease::now()? < lease.exp,
@@ -208,17 +206,33 @@ pub fn restore(job: &Path, state: &Path, lease: &Lease) -> Result<()> {
     );
     verify_state(job, state, lease)?;
     let target = machine_dir(state)?;
-    let pin = state.join("snapshot-pin");
-    engine::open_directory(&pin)?;
-    for name in DISKS {
-        let source = disk(&pin, name)?;
+    let disks = match disks {
+        Some(disks) => disks,
+        None => {
+            let pin = state.join("snapshot-pin");
+            engine::open_directory(&pin)?;
+            [disk(&pin, DISKS[0])?, disk(&pin, DISKS[1])?]
+        }
+    };
+    for (name, source) in DISKS.into_iter().zip(disks) {
         let out = target.join(format!("{name}.raw"));
-        ensure!(
-            !out.try_exists()? && !target.join(format!("{name}.qcow2")).try_exists()?,
-            "machine already has a disk"
-        );
+        for path in [&out, &target.join(format!("{name}.qcow2"))] {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+                Ok(_) => anyhow::bail!("machine already has a disk"),
+            }
+        }
+        let original = source.metadata()?;
         clone_disk(source, &out)?;
-        durable(&disk(&target, name)?)?;
+        let cloned = disk(&target, name)?;
+        let meta = cloned.metadata()?;
+        ensure!(
+            meta.nlink() == 1 && (meta.dev(), meta.ino()) != (original.dev(), original.ino()),
+            "cloned disk is not private"
+        );
+        cloned.set_permissions(fs::Permissions::from_mode(0o600))?;
+        durable(&cloned)?;
         let mut marker = File::create_new(target.join(format!("{name}.formatted")))?;
         marker.write_all(b"1")?;
         durable(&marker)?;

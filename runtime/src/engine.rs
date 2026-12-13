@@ -21,7 +21,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const SMOLVM_VERSION: &[u8] = b"smolvm 1.41.0\n";
+pub const SMOLVM_VERSION: &str = "smolvm 1.41.0\n";
 pub const ENTRY: &str = "engine-entry";
 pub const IMAGE_CACHE: &str = "public-images";
 const CLI: &str = "cli";
@@ -98,16 +98,7 @@ impl State {
         let path = Self::path(job);
         fs::create_dir(&path)?;
         fs::create_dir(path.join("tmp"))?;
-        let cache = path.join(if cfg!(target_os = "macos") {
-            "Library/Caches"
-        } else {
-            ".cache"
-        });
-        fs::create_dir_all(&cache)?;
-        symlink(
-            env::current_dir()?.join(IMAGE_CACHE),
-            cache.join("smolvm-image-archives"),
-        )?;
+        link_image_cache(&path)?;
         Self::record(&path)
     }
 
@@ -168,6 +159,28 @@ impl State {
     }
 }
 
+pub fn cache_path(home: &Path) -> PathBuf {
+    home.join(if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    })
+}
+
+pub fn link_image_cache(home: &Path) -> Result<()> {
+    let cache = cache_path(home);
+    fs::create_dir_all(&cache)?;
+    symlink(
+        env::current_dir()?.join(IMAGE_CACHE),
+        cache.join("smolvm-image-archives"),
+    )?;
+    durable(&open_directory(&cache)?)?;
+    if cfg!(target_os = "macos") {
+        durable(&open_directory(&home.join("Library"))?)?;
+    }
+    Ok(())
+}
+
 pub fn open_directory(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
@@ -188,7 +201,7 @@ pub fn check_version(engine: &Path) -> Result<()> {
         .arg("--version")
         .output()?;
     ensure!(
-        output.status.success() && output.stdout == SMOLVM_VERSION,
+        output.status.success() && output.stdout == SMOLVM_VERSION.as_bytes(),
         "runtime requires smolvm 1.41.0 for deadline enforcement"
     );
     Ok(())

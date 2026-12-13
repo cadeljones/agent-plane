@@ -118,6 +118,26 @@ fn compute_installs_and_pins_only_its_own_sandbox_archive() {
     assert!(!local.join("services").exists());
     fs::remove_file(&input).unwrap();
     put(&bundle, "sandbox.tar", "local");
+    put(
+        &bundle,
+        "ap-runtime",
+        r#"#!/bin/sh
+set -eu
+d="$1/public-images/25bf8e1a2393f1108d37029b3df5593236c755742ec93465bbafa9b290bddcf6"
+mkdir -p "$d"
+mv "$1/sandbox.tar" "$d/archive.tar"
+chmod 500 "$d"
+exit 1
+"#,
+    );
+    assert!(Services::install(&local, &bundle, REPO, None, &[]).is_err());
+    assert!(!local.join("services").exists());
+    assert_eq!(fs::read_dir(&local).unwrap().count(), 0);
+    put(
+        &bundle,
+        "ap-runtime",
+        "#!/bin/sh\nset -eu\ntest \"$2\" = prepare-sandbox-base\ntest -f \"$1/runtime.json\"\nmv \"$1/sandbox.tar\" \"$1/prepared\"\n",
+    );
     let installed = Services::install(&local, &bundle, REPO, None, &[]).unwrap();
     let controller =
         Services::install(&control, &bundle, REPO, Some(worker_target()), &[]).unwrap();
@@ -132,11 +152,12 @@ fn compute_installs_and_pins_only_its_own_sandbox_archive() {
     assert!(worker.require_remote().is_err());
     for (services, expected) in [(&installed, "local"), (&worker, "worker")] {
         let runtime = services.dir.join("runtime");
-        let archive = runtime.join("sandbox.tar");
+        let archive = runtime.join("prepared");
         assert_eq!(mode(&archive), 0o400);
         assert_eq!(fs::read_to_string(archive).unwrap(), expected);
         let config: Value =
             serde_json::from_slice(&fs::read(runtime.join("runtime.json")).unwrap()).unwrap();
+        assert_eq!(config["sandbox_base"], true);
         assert_eq!(
             config["sandbox_sha256"],
             format!("{:x}", sha2::Sha256::digest(expected))

@@ -108,7 +108,6 @@ impl Placement {
 
 struct Guest {
     smolvm: PathBuf,
-    image: String,
     state: PathBuf,
     job: PathBuf,
     token: Option<String>,
@@ -255,6 +254,17 @@ fn guest_command(
 }
 
 impl Guest {
+    fn temporary(job: &Path, config: &crate::Config, deadline: SystemTime) -> Self {
+        Self {
+            smolvm: config.smolvm.clone(),
+            state: engine::State::path(job),
+            job: job.to_owned(),
+            token: None,
+            deadline,
+            busy: Mutex::new(()),
+        }
+    }
+
     fn command(&self, operation: &str) -> Command {
         guest_command(&self.job, &self.state, &self.smolvm, operation, false)
     }
@@ -302,12 +312,19 @@ impl Guest {
         })
     }
 
-    async fn create(&self, lease: &Lease, restore: bool) -> Result<()> {
+    async fn create(&self, config: &crate::Config, lease: &Lease, snapshot: bool) -> Result<()> {
+        let (image, disks) = if config.sandbox_base {
+            let digest = config.prepared_image_digest()?;
+            let disks = crate::base::open(digest)?;
+            (format!("local:{digest}"), (!snapshot).then_some(disks))
+        } else {
+            (config.sandbox_image()?, None)
+        };
         self.manage(
             "create",
             &[
                 "--image",
-                &self.image,
+                &image,
                 "--block-private",
                 "--allow-host",
                 "github.com",
@@ -326,8 +343,8 @@ impl Guest {
         )
         .await?;
 
-        if restore {
-            crate::snapshot::restore(&self.job, &self.state, lease)?;
+        if snapshot || disks.is_some() {
+            crate::snapshot::restore(&self.job, &self.state, lease, disks)?;
         }
         Ok(())
     }
@@ -388,11 +405,17 @@ printf '%s\n' "$new""#,
         checked_commit(result)
     }
 
-    async fn prepare(&self, lease: &Lease, space: &Workspace, scope: &str) -> Result<()> {
+    async fn prepare(
+        &self,
+        config: &crate::Config,
+        lease: &Lease,
+        space: &Workspace,
+        scope: &str,
+    ) -> Result<()> {
         let fresh = space.resume_from.is_none();
         let base = if fresh {
             let base = crate::snapshot::pin(&self.job, &self.state, scope, lease)?;
-            self.create(lease, base.is_some()).await?;
+            self.create(config, lease, base.is_some()).await?;
             base
         } else {
             None
@@ -624,7 +647,7 @@ fn mark(job: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<PathBuf> {
+fn acquire(job: &Path, lease: &Lease, space: &Workspace, prepared: bool) -> Result<PathBuf> {
     let _gate = engine::try_gate(job)?.context("workspace finalization in progress")?;
     ensure!(
         !ending(job)? && crate::lease::now()? < lease.exp,
@@ -673,6 +696,9 @@ fn acquire(job: &Path, lease: &Lease, space: &Workspace) -> Result<PathBuf> {
         let pending = TempDir::new_in(root)?;
         let vm = pending.path().join("vm");
         fs::create_dir(&vm)?;
+        if prepared {
+            engine::link_image_cache(&vm)?;
+        }
         let placement = Placement {
             id: lease.sub.clone(),
             previous: None,
@@ -739,39 +765,85 @@ fn checked_commit(output: Output) -> Result<String> {
     Ok(commit.to_owned())
 }
 
+pub async fn build_base(job: &Path, config: &crate::Config, digest: &str, exp: u64) -> Result<()> {
+    let deadline = UNIX_EPOCH + Duration::from_secs(exp);
+    let guest = Guest::temporary(job, config, deadline);
+    let build = async {
+        guest
+            .manage(
+                "create",
+                &[
+                    "--image",
+                    &format!("local:{digest}"),
+                    "--storage",
+                    "2",
+                    "--overlay",
+                    "2",
+                    "--cpus",
+                    "1",
+                    "--mem",
+                    "512",
+                    "--stop-on-exit",
+                    "--",
+                    "/bin/sleep",
+                    "180",
+                ],
+            )
+            .await?;
+
+        guest.manage("start", &[]).await?;
+        guest
+            .manage(
+                "exec",
+                &[
+                    "--timeout",
+                    "30s",
+                    "--",
+                    "/bin/sh",
+                    "-ec",
+                    "test ! -e /workspace/repo; test ! -L /workspace/repo; git --version; sync",
+                ],
+            )
+            .await?;
+        ensure!(engine::vm_live(job)?, "base stopped before shutdown");
+        guest.stop().await
+    };
+    tokio::select! {
+        biased;
+        _ = machine::expiry(deadline) => anyhow::bail!("base preparation timed out"),
+        result = build => result,
+    }
+}
+
 pub async fn standalone(
     job: &Path,
     config: &crate::Config,
     lease: &Lease,
-    scope: &str,
+    scope: Option<&str>,
     base: Option<String>,
 ) -> Result<Output> {
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
-    let guest = Guest {
-        smolvm: config.smolvm.clone(),
-        image: config.sandbox_image()?,
-        state: engine::State::path(job),
-        job: job.to_owned(),
-        token: None,
-        deadline,
-        busy: Mutex::new(()),
-    };
+    let guest = Guest::temporary(job, config, deadline);
     let run = async {
-        guest.create(lease, base.is_some()).await?;
+        guest.create(config, lease, base.is_some()).await?;
         guest.manage("start", &[]).await?;
         let work = async {
             let commit = if base.is_some() {
-                guest.refresh(lease).await?
+                Some(guest.refresh(lease).await?)
             } else {
                 guest.checkout(lease).await?;
-                checked_commit(
-                    guest
-                        .exec(REPO, &["git", "rev-parse", "HEAD"], vec![])
-                        .await?,
-                )?
+                if lease.command.is_some() {
+                    None
+                } else {
+                    Some(checked_commit(
+                        guest
+                            .exec(REPO, &["git", "rev-parse", "HEAD"], vec![])
+                            .await?,
+                    )?)
+                }
             };
             let output = if let Some(command) = &lease.command {
-                let setup = if base.as_ref() == Some(&commit) {
+                let setup = if base.is_some() && base == commit {
                     ""
                 } else {
                     ".agents/setup"
@@ -811,7 +883,12 @@ pub async fn standalone(
         guest.stop().await?;
         let (commit, output) = work?;
         if lease.command.is_none() && output.exit_code == 0 {
-            crate::snapshot::seal(job, lease, scope, &commit)?;
+            crate::snapshot::seal(
+                job,
+                lease,
+                scope.context("missing build scope")?,
+                &commit.context("missing build commit")?,
+            )?;
         }
         Ok(output)
     };
@@ -829,11 +906,10 @@ pub async fn run(
     space: &Workspace,
     scope: &str,
 ) -> Result<()> {
-    let state = acquire(job, lease, space)?;
+    let state = acquire(job, lease, space, config.sandbox_base)?;
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let guest = Arc::new(Guest {
         smolvm: config.smolvm.clone(),
-        image: config.sandbox_image()?,
         state,
         job: job.to_owned(),
         token: Some(space.token_sha256.clone()),
@@ -841,7 +917,7 @@ pub async fn run(
         busy: Mutex::new(()),
     });
     let serve = async {
-        guest.prepare(lease, space, scope).await?;
+        guest.prepare(config, lease, space, scope).await?;
         let endpoint = tool_socket(job)?;
         fs::create_dir_all(endpoint.parent().context("missing tools directory")?)?;
         let listener = UnixListener::bind(&endpoint)?;
