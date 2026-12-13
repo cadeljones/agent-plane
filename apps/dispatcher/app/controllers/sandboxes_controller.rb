@@ -1,14 +1,68 @@
 class SandboxesController < ActionController::API
-  MAX_BODY_BYTES = SandboxLaunch::MAX_TOKEN_BYTES + 128
+  MAX_BODY_BYTES = OperatorJws::MAX_TOKEN_BYTES + 128
 
   before_action :authenticate_operator
+  before_action :load_launch_token, only: %i[create suspend archive]
 
   rescue_from BrokerClient::Unconfirmed do
     Rails.logger.warn("Broker did not confirm sandbox request")
     render_error("broker_unconfirmed", 502)
   end
 
+  rescue_from OperatorJws::Invalid do
+    render_error("launch_not_authorized", 403)
+  end
+
+  rescue_from BrokerClient::RequestRejected do |error|
+    render_error(error.message, error.status)
+  end
+
   def create
+    launch = SandboxLaunch.new(@launch_token, configuration)
+    operation = operations.find_by(operation_id: launch.operation_id)
+    unless operation
+      raise OperatorJws::Invalid unless launch.fresh?
+
+      placement = configuration.launch_bindings.slice(*SandboxOperation::PLACEMENT_BINDINGS)
+      if launch.resume_from && !operations.confirmed.exists?(placement.merge(sandbox_id: launch.resume_from, session_id: launch.session_id))
+        raise OperatorJws::Invalid
+      end
+
+      operation = operations.create_or_find_by!(operation_id: launch.operation_id) do |record|
+        record.assign_attributes(placement.merge(launch_digest: launch.digest, session_id: launch.session_id, resume_from: launch.resume_from))
+      end
+    end
+    return render_error("operation_conflict", 409) unless operation.launch_digest == launch.digest
+
+    result = broker.launch(@launch_token)
+    operation.record_result!(result)
+    render json: result
+  end
+
+  def show
+    operation = find_sandbox
+    return render_error("unknown_sandbox", 404) unless operation
+
+    result = broker.show(operation.sandbox_id)
+    operation.record_result!(result)
+    render json: result.merge(operation.workspace_metadata)
+  end
+
+  def suspend
+    lifecycle("suspend")
+  end
+
+  def archive
+    lifecycle("archive")
+  end
+
+  def index
+    render json: {sandboxes: operations.confirmed.order(:id).map(&:snapshot)}
+  end
+
+  private
+
+  def load_launch_token
     return render_error("invalid_request", 400) unless request.media_type == "application/json" && request.query_string.empty?
 
     bytes = request.body.read(MAX_BODY_BYTES + 1)
@@ -19,44 +73,24 @@ class SandboxesController < ActionController::API
       return render_error("invalid_request", 400)
     end
 
-    token = body.fetch("launch")
-    launch = SandboxLaunch.new(token, configuration)
-    operation = operations.find_by(operation_id: launch.operation_id)
-    unless operation
-      raise SandboxLaunch::Invalid unless launch.fresh?
-
-      operation = operations.create_or_find_by!(operation_id: launch.operation_id) do |record|
-        record.launch_digest = launch.digest
-        record.assign_attributes(configuration.launch_bindings.except("aud"))
-      end
-    end
-    return render_error("operation_conflict", 409) unless operation.launch_digest == launch.digest
-
-    result = broker.launch(token)
-    operation.record_result!(result)
-    render json: result
+    @launch_token = body.fetch("launch")
   rescue JSON::ParserError
     render_error("invalid_request", 400)
-  rescue SandboxLaunch::Invalid
-    render_error("launch_not_authorized", 403)
-  rescue BrokerClient::LaunchRejected => error
-    render_error(error.message, error.status)
   end
 
-  def show
-    operation = operations.confirmed.find_by(sandbox_id: request.path_parameters.fetch(:id))
+  def lifecycle(action)
+    operation = find_sandbox
     return render_error("unknown_sandbox", 404) unless operation
 
-    result = broker.show(operation.sandbox_id)
+    SandboxLifecycle.verify!(@launch_token, configuration.operator_public_key, action: action, operation: operation)
+    result = broker.lifecycle(action, operation.sandbox_id, @launch_token)
     operation.record_result!(result)
     render json: result
   end
 
-  def index
-    render json: {sandboxes: operations.confirmed.order(:id).map(&:snapshot)}
+  def find_sandbox
+    operations.confirmed.find_by(sandbox_id: request.path_parameters.fetch(:id))
   end
-
-  private
 
   def authenticate_operator
     response.headers["Cache-Control"] = "no-store"

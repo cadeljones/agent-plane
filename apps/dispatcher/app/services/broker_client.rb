@@ -3,18 +3,18 @@ require "json"
 
 class BrokerClient
   MAX_REPLY_BYTES = 4 * 1024 * 1024
-  STATUSES = %w[running exited expired].freeze
-  LAUNCH_ERRORS = {
+  STATUSES = %w[starting running suspended archived exited expired].freeze
+  POST_ERRORS = {
     400 => %w[invalid_request],
     401 => %w[unauthorized],
     403 => %w[launch_not_authorized],
-    409 => %w[operation_conflict capacity_exhausted],
+    409 => %w[operation_conflict capacity_exhausted invalid_state],
     502 => %w[provisioner_unconfirmed]
   }.freeze
 
   class Unconfirmed < StandardError; end
 
-  class LaunchRejected < StandardError
+  class RequestRejected < StandardError
     attr_reader :status
 
     def initialize(error, status)
@@ -30,12 +30,14 @@ class BrokerClient
   end
 
   def launch(token)
-    status, body = exchange(:post, @uri, json: {launch: token})
-    error = body["error"]
-    raise LaunchRejected.new(error, status) if LAUNCH_ERRORS.fetch(status, []).include?(error)
-    raise Unconfirmed unless status == 200
+    post_launch(@uri, token)
+  end
 
-    sandbox_result(body)
+  def lifecycle(action, sandbox_id, token)
+    result = post_launch("#{@uri}/#{sandbox_id}/#{action}", token)
+    raise Unconfirmed unless result["sandbox_id"] == sandbox_id
+
+    result
   end
 
   def show(sandbox_id)
@@ -54,9 +56,18 @@ class BrokerClient
 
   private
 
+  def post_launch(uri, token)
+    status, body = exchange(:post, uri, json: {launch: token})
+    error = body["error"]
+    raise RequestRejected.new(error, status) if POST_ERRORS.fetch(status, []).include?(error)
+    raise Unconfirmed unless status == 200
+
+    sandbox_result(body)
+  end
+
   def sandbox_result(body)
     sandbox_id, status = body.values_at("sandbox_id", "status")
-    raise Unconfirmed unless sandbox_id.is_a?(String) && SandboxLaunch::ID.match?(sandbox_id) && STATUSES.include?(status)
+    raise Unconfirmed unless sandbox_id.is_a?(String) && OperatorJws::ID.match?(sandbox_id) && STATUSES.include?(status)
 
     body.slice("sandbox_id", "status")
   end

@@ -1,4 +1,12 @@
 class SandboxOperation < ActiveRecord::Base
+  PLACEMENT_BINDINGS = %w[compartment policy_revision project repository].freeze
+  WORKSPACE_STATUS_ADVANCES = {
+    "starting" => %w[running expired suspended archived exited],
+    "running" => %w[expired suspended archived exited],
+    "expired" => %w[suspended archived exited],
+    "suspended" => %w[archived]
+  }.freeze
+
   scope :confirmed, -> { where.not(sandbox_id: nil) }
 
   def record_result!(result)
@@ -7,8 +15,7 @@ class SandboxOperation < ActiveRecord::Base
       raise BrokerClient::Unconfirmed if sandbox_id && sandbox_id != returned_id
 
       self.sandbox_id = returned_id
-      statuses = BrokerClient::STATUSES
-      self.status = returned_status if !status || statuses.index(returned_status) > statuses.index(status)
+      self.status = returned_status if status_advances?(returned_status)
       self.output ||= result.slice("exit_code", "stdout", "stderr") if result.key?("exit_code")
       save!
     end
@@ -16,8 +23,22 @@ class SandboxOperation < ActiveRecord::Base
     raise BrokerClient::Unconfirmed
   end
 
+  def workspace_metadata
+    session_id ? {"session_id" => session_id, "resume_from" => resume_from} : {}
+  end
+
   def snapshot
-    attributes = {sandbox_id: sandbox_id, status: status}
-    status == "exited" && output ? attributes.merge(output) : attributes
+    result = {"sandbox_id" => sandbox_id, "status" => status}.merge(workspace_metadata)
+    status == "exited" && output ? result.merge(output) : result
+  end
+
+  private
+
+  def status_advances?(returned_status)
+    return true unless status
+    return WORKSPACE_STATUS_ADVANCES.fetch(status, []).include?(returned_status) if session_id
+
+    statuses = BrokerClient::STATUSES
+    statuses.index(returned_status) > statuses.index(status)
   end
 end

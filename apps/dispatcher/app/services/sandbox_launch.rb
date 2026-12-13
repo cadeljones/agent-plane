@@ -1,37 +1,40 @@
-require "base64"
 require "digest"
-require "json"
 
 class SandboxLaunch
-  MAX_TOKEN_BYTES = 48 * 1024
-  HEADER = {"alg" => "EdDSA", "typ" => "JWT"}.freeze
-  CLAIMS = %w[aud command compartment cpus exp iat jti lease_seconds memory_mib policy_revision project repository].freeze
-  SEGMENT = /\A[A-Za-z0-9_-]+\z/
-  ID = /\A[0-9a-f]{32}\z/
+  COMMON_CLAIMS = %w[aud compartment cpus exp iat jti lease_seconds memory_mib policy_revision project repository].freeze
+  COMMAND_CLAIMS = (COMMON_CLAIMS + %w[command]).sort.freeze
+  WORKSPACE_CLAIMS = (COMMON_CLAIMS + %w[workspace]).sort.freeze
+  WORKSPACE_FIELDS = %w[resume_from session_id].freeze
 
-  class Invalid < StandardError; end
-
-  attr_reader :operation_id, :digest
+  attr_reader :operation_id, :digest, :session_id, :resume_from
 
   def initialize(token, configuration)
-    raise Invalid if token.bytesize > MAX_TOKEN_BYTES
-    segments = token.split(".", -1)
-    raise Invalid unless segments.length == 3 && segments.all? { |segment| SEGMENT.match?(segment) }
-
-    header, payload, signature = segments.map { |segment| Base64.urlsafe_decode64(segment) }
-    raise Invalid unless signature.bytesize == 64 && configuration.operator_public_key.verify(nil, signature, segments.first(2).join("."))
-    raise Invalid unless parse(header) == HEADER
-
-    claims = parse(payload)
-    raise Invalid unless claims.is_a?(Hash) && claims.keys.sort == CLAIMS && claims.slice(*configuration.launch_bindings.keys) == configuration.launch_bindings
+    claims = OperatorJws.verify(token, configuration.operator_public_key, type: "JWT")
     @operation_id, @issued_at, @expires_at = claims.values_at("jti", "iat", "exp")
-    unless @operation_id.is_a?(String) && ID.match?(@operation_id) && @issued_at.is_a?(Integer) && @expires_at.is_a?(Integer) &&
-        (1..300).cover?(@expires_at - @issued_at) && valid_request?(claims)
-      raise Invalid
+    cpus, memory, lifetime = claims.values_at("cpus", "memory_mib", "lease_seconds")
+    unless claims.slice(*configuration.launch_bindings.keys) == configuration.launch_bindings &&
+        valid_id?(@operation_id) && OperatorJws.valid_window?(@issued_at, @expires_at, max_seconds: 300) &&
+        integer_in?(cpus, 1..4) && integer_in?(memory, 256..4096) && integer_in?(lifetime, 1..3600)
+      raise OperatorJws::Invalid
     end
+
+    case claims.keys.sort
+    when COMMAND_CLAIMS
+      command = claims.fetch("command")
+      unless command.is_a?(String) && command.valid_encoding? && command.bytesize <= 4096 && command.present? && !command.include?("\0")
+        raise OperatorJws::Invalid
+      end
+    when WORKSPACE_CLAIMS
+      workspace = claims.fetch("workspace")
+      raise OperatorJws::Invalid unless workspace.is_a?(Hash) && workspace.keys.sort == WORKSPACE_FIELDS
+
+      @session_id, @resume_from = workspace.values_at("session_id", "resume_from")
+      raise OperatorJws::Invalid unless valid_id?(session_id) && (resume_from.nil? || valid_id?(resume_from))
+    else
+      raise OperatorJws::Invalid
+    end
+
     @digest = Digest::SHA256.hexdigest(token)
-  rescue ArgumentError, JSON::ParserError, OpenSSL::PKey::PKeyError
-    raise Invalid
   end
 
   def fresh?(now = Time.now.to_i)
@@ -40,14 +43,8 @@ class SandboxLaunch
 
   private
 
-  def parse(json)
-    JSON.parse(json, allow_duplicate_key: false, max_nesting: 4)
-  end
-
-  def valid_request?(claims)
-    command, cpus, memory, lifetime = claims.values_at("command", "cpus", "memory_mib", "lease_seconds")
-    command.is_a?(String) && command.valid_encoding? && command.bytesize <= 4096 && command.present? && !command.include?("\0") &&
-      integer_in?(cpus, 1..4) && integer_in?(memory, 256..4096) && integer_in?(lifetime, 1..3600)
+  def valid_id?(value)
+    value.is_a?(String) && OperatorJws::ID.match?(value)
   end
 
   def integer_in?(value, range)
