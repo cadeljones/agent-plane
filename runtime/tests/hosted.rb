@@ -211,6 +211,7 @@ def exercise
       raise "missing streamed reply" unless output.include?(previous)
       old = @pane
       suspend
+      File.chmod(0o755, "sessions/#{@session}/data") if index.zero? && @docker
     end
     launch(lease("pi", "rpc", 1))
     wait_for("harnesses/#{@id}", "exited")
@@ -219,6 +220,15 @@ def exercise
     Timeout.timeout(30) do
       output = exchange
       output << exchange until output.include?("\e[")
+    end
+    if @docker
+      exchange("\x10\x11")
+      exchange("TESTINPUT")
+      Timeout.timeout(10) do
+        output = +""
+        output << exchange until output.include?("TESTINPUT")
+      end
+      raise "insecure transcript mode" unless File.stat("sessions/#{@session}/data").mode & 0o7777 == 0o700
     end
     suspend
   end

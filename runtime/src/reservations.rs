@@ -211,11 +211,17 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     let harness = job.join("harness").try_exists()?;
     let harness_suspended = harness && job.join("suspend").try_exists()?;
     let pending = job.join(PENDING_RESULT);
-    if harness_suspended && !pending.try_exists()? {
-        stage_completion(job, claim, &Completion::suspended())?;
-    }
-    if harness && !crate::harness::docker::cleaned(job)? {
-        return Ok(false);
+    if harness {
+        if !pending.try_exists()? {
+            if harness_suspended {
+                stage_completion(job, claim, &Completion::suspended())?;
+            } else {
+                stage_completion(job, claim, result)?;
+            }
+        }
+        if !crate::harness::docker::cleaned(job, same_boot)? {
+            return Ok(false);
+        }
     }
     if same_boot && harness {
         if !engine::stop_ephemeral_cli(job)? {

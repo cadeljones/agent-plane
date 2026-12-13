@@ -41,6 +41,26 @@ pub(super) struct Container {
     engine: Docker,
     name: String,
     id: Option<String>,
+    creator: engine::ProcessIdentity,
+}
+
+pub(super) struct Running {
+    container: Container,
+    attachment: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Running {
+    pub(super) async fn wait(&mut self) -> Result<i32> {
+        let exited = self.container.wait();
+        tokio::pin!(exited);
+        tokio::select! {
+            status = &mut exited => status,
+            output = &mut self.attachment => {
+                output??;
+                timeout(Duration::from_secs(2), exited).await.context("Docker attachment lost")?
+            }
+        }
+    }
 }
 
 fn digest(id: &str) -> bool {
@@ -82,7 +102,7 @@ impl Docker {
             .context("missing immutable Docker image ID")
     }
 
-    async fn connect(&self) -> Result<(UnixStream, String)> {
+    async fn connect(&self) -> Result<(UnixStream, String, i32)> {
         ensure!(
             cfg!(target_os = "linux")
                 && self.socket.is_absolute()
@@ -98,7 +118,7 @@ impl Docker {
         ensure!(peer.uid() != 0, "refusing a host-root Docker engine");
         let uid = mapped(pid, "uid", unsafe { libc::geteuid() })?;
         let gid = mapped(pid, "gid", unsafe { libc::getegid() })?;
-        Ok((stream, format!("{uid}:{gid}")))
+        Ok((stream, format!("{uid}:{gid}"), pid))
     }
 
     async fn request(
@@ -108,7 +128,17 @@ impl Docker {
         body: Value,
         upgrade: bool,
     ) -> Result<Response<Incoming>> {
-        let (stream, _) = self.connect().await?;
+        let (stream, _, _) = self.connect().await?;
+        Self::send(stream, method, path, body, upgrade).await
+    }
+
+    async fn send(
+        stream: UnixStream,
+        method: Method,
+        path: &str,
+        body: Value,
+        upgrade: bool,
+    ) -> Result<Response<Incoming>> {
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection.with_upgrades());
         let mut request = Request::builder()
@@ -144,6 +174,10 @@ impl Docker {
             "Docker returned HTTP {} for {path}",
             response.status()
         );
+        Self::decode(response).await
+    }
+
+    async fn decode(response: Response<Incoming>) -> Result<Value> {
         let bytes = Limited::new(response.into_body(), 1024 * 1024)
             .collect()
             .await
@@ -218,7 +252,7 @@ impl Docker {
         data: &Path,
         sockets: &Path,
         token: String,
-    ) -> Result<(Container, Pane)> {
+    ) -> Result<(Running, Pane)> {
         let _gate = engine::try_gate(job)?.context("placement finalizing")?;
         ensure!(
             !ending(job)? && lease::now()? < grant.exp,
@@ -226,8 +260,8 @@ impl Docker {
         );
         let home = engine::State::path(job);
         let root = std::env::current_dir()?;
-        let (stream, user) = self.connect().await?;
-        drop(stream);
+        self.verify().await?;
+        let (stream, user, pid) = self.connect().await?;
         let (uid, gid) = user.split_once(':').context("invalid worker identity")?;
         let image = self.image(&grant.harness)?;
         let tty = grant.interface == "tui";
@@ -248,6 +282,7 @@ impl Docker {
             engine: self.clone(),
             name,
             id: None,
+            creator: engine::ProcessIdentity::get(pid)?.context("Docker daemon exited")?,
         };
         let body = json!({
             "Image":image,"User":user,"Tty":tty,"OpenStdin":true,"StdinOnce":true,
@@ -264,16 +299,26 @@ impl Docker {
                     bind(data,"/data",false)]
             }
         });
-        self.verify().await?;
         container.save(job)?;
-        let result = self
-            .json(
-                Method::POST,
-                &format!("containers/create?name={}", container.name),
-                body,
-                StatusCode::CREATED,
-            )
-            .await?;
+        let response = Self::send(
+            stream,
+            Method::POST,
+            &format!("containers/create?name={}", container.name),
+            body,
+            false,
+        )
+        .await?;
+        if response.status().is_client_error() {
+            fs::remove_file(job.join(RECEIPT))?;
+            durable(&File::open(job)?)?;
+            bail!("Docker rejected creation: {}", response.status());
+        }
+        ensure!(
+            response.status() == StatusCode::CREATED,
+            "Docker creation unconfirmed: {}",
+            response.status()
+        );
+        let result = Self::decode(response).await?;
         let id = result["Id"]
             .as_str()
             .filter(|id| digest(id))
@@ -283,7 +328,7 @@ impl Docker {
         let attach = self
             .request(
                 Method::POST,
-                &format!("containers/{id}/attach?stdin=1&stdout=1&stderr=1&stream=1"),
+                &format!("containers/{id}/attach?stdin=1&stdout=1&stderr=1&stream=1&detachKeys=ctrl-%40,a,p,-,d,e,t,a,c,h"),
                 Value::Null,
                 true,
             )
@@ -301,11 +346,7 @@ impl Docker {
         let output = AsyncReadExt::chain(io::Cursor::new(parts.read_buf), reader);
         let (mut sink, source) = tokio::io::duplex(65536);
         let pane = Pane::open(writer, source, &Path::new("jobs").join(&grant.sub), token)?;
-        tokio::spawn(async move {
-            if let Err(error) = copy_output(output, &mut sink, tty).await {
-                eprintln!("Docker pane output: {error}");
-            }
-        });
+        let attachment = tokio::spawn(async move { copy_output(output, &mut sink, tty).await });
         ensure!(
             !job.join("suspend").try_exists()? && lease::now()? < grant.exp,
             "placement no longer available"
@@ -323,7 +364,13 @@ impl Docker {
             "Docker start failed: {}",
             start.status()
         );
-        Ok((container, pane))
+        Ok((
+            Running {
+                container,
+                attachment,
+            },
+            pane,
+        ))
     }
 }
 
@@ -383,7 +430,8 @@ impl Container {
             .try_into()?)
     }
 
-    async fn remove(&self) -> Result<()> {
+    async fn remove(&mut self, job: &Path, same_boot: bool) -> Result<()> {
+        let uncertain = self.id.is_none() && same_boot && self.creator.present()?;
         self.engine.verify().await?;
         ensure!(
             self.name.strip_prefix("ap-").is_some_and(lease::valid_id),
@@ -397,15 +445,11 @@ impl Container {
             .request(Method::GET, &path, Value::Null, false)
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
+            ensure!(!uncertain, "Docker creation still unconfirmed");
             return Ok(());
         }
         ensure!(response.status() == StatusCode::OK, "Docker lookup failed");
-        let bytes = Limited::new(response.into_body(), 1024 * 1024)
-            .collect()
-            .await
-            .map_err(|e| anyhow::anyhow!("Docker lookup: {e}"))?
-            .to_bytes();
-        let result: Value = serde_json::from_slice(&bytes)?;
+        let result = Docker::decode(response).await?;
         let id = result["Id"]
             .as_str()
             .filter(|id| digest(id))
@@ -415,6 +459,10 @@ impl Container {
                 && self.id.as_deref().is_none_or(|expected| expected == id),
             "Docker container ownership mismatch"
         );
+        if self.id.is_none() {
+            self.id = Some(id.to_owned());
+            self.save(job)?;
+        }
         let response = self
             .engine
             .request(
@@ -435,23 +483,27 @@ impl Container {
     }
 }
 
-pub(crate) fn cleaned(job: &Path) -> Result<bool> {
+pub(crate) fn cleaned(job: &Path, same_boot: bool) -> Result<bool> {
     let path = job.join(RECEIPT);
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+    let lock = File::open(job)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e.into()),
     };
-    match file.try_lock() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
-    let receipt: Container = serde_json::from_reader(&file)?;
+    let mut receipt: Container = serde_json::from_reader(file)?;
     let job = job.to_owned();
     tokio::spawn(async move {
         let result = async {
-            timeout(LIMIT, receipt.remove()).await??;
+            timeout(LIMIT, receipt.remove(&job, same_boot)).await??;
             fs::rename(path, job.join("removed-container"))?;
             durable(&File::open(job)?)?;
             Ok::<_, anyhow::Error>(())
@@ -461,7 +513,7 @@ pub(crate) fn cleaned(job: &Path) -> Result<bool> {
             eprintln!("Docker cleanup unconfirmed: {e}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        drop(file);
+        drop(lock);
     });
     Ok(false)
 }

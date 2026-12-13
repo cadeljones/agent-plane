@@ -250,7 +250,7 @@ pub fn valid_uuid(id: &str) -> bool {
 
 #[derive(Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ProcessIdentity {
+pub(crate) struct ProcessIdentity {
     pid: i32,
     start: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,7 +258,11 @@ struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    fn get(pid: i32) -> Result<Option<Self>> {
+    pub(crate) fn present(&self) -> Result<bool> {
+        Ok(Self::get(self.pid)?.is_some_and(|other| other.start == self.start))
+    }
+
+    pub(crate) fn get(pid: i32) -> Result<Option<Self>> {
         ensure!(pid > 0, "invalid engine PID");
         #[cfg(target_os = "linux")]
         let start = match LinuxProcess::live(pid, None)? {
@@ -331,7 +335,7 @@ impl ProcessIdentity {
         let Some(identity) = Self::recorded(job, role)? else {
             return Ok(None);
         };
-        if Self::get(identity.pid)?.is_none_or(|actual| actual.start != identity.start) {
+        if !identity.present()? {
             return Ok(None);
         }
         if identity.unique_id.is_none() {

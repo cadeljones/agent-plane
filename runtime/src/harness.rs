@@ -316,7 +316,9 @@ async fn acquire(job: &Path, grant: &Grant, identity: &Bootstrap) -> Result<Path
                     && read_result(&job.with_file_name(&record.placement))?.is_some(),
                 "busy or superseded transcript"
             );
-            record.data.open(&data)?;
+            let volume = record.data.open(&data)?;
+            volume.set_permissions(fs::Permissions::from_mode(0o700))?;
+            durable(&volume)?;
             record.generation = generation;
             record.placement.clone_from(&grant.sub);
             let mut file = NamedTempFile::new_in(&dir)?;
@@ -379,7 +381,7 @@ async fn wait_for_suspend(job: &Path) -> Result<()> {
 
 enum Process {
     Vm(tokio::process::Child),
-    Container(docker::Container),
+    Container(docker::Running),
 }
 
 impl Process {
@@ -440,11 +442,16 @@ async fn run(
         builder.tempdir_in("/tmp")?
     };
     fs::set_permissions(sockets.path(), permissions)?;
+    let socket_dir = if config.docker.is_some() {
+        sockets.path().strip_prefix(&root)?
+    } else {
+        sockets.path()
+    };
     let socket = |name: &str| {
         if config.docker.is_some() {
-            sockets.path().join(format!("{name}.sock"))
+            socket_dir.join(format!("{name}.sock"))
         } else {
-            sockets.path().join(name)
+            socket_dir.join(name)
         }
     };
     let control = UnixListener::bind(socket("control"))?;
