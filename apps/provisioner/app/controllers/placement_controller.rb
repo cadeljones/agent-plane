@@ -50,6 +50,7 @@ class PlacementController < ActionController::API
     return render_error(:invalid_request, 400) unless body.is_a?(Hash) && body.keys == ["lease"]
 
     @compact = body.fetch("lease")
+    @lease_body = raw
   rescue JSON::ParserError
     render_error(:invalid_request, 400)
   end
