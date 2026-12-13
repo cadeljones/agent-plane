@@ -67,6 +67,14 @@ class BrokerClient
     result
   end
 
+  def preview(token, revoke_id: nil)
+    path = revoke_id ? "/v1/previews/#{revoke_id}/revoke" : "/v1/previews"
+    status, result = submit_launch(@uri.merge(path), token)
+    raise RequestRejected.new("preview_busy", 503) if status == 503 && result == {"error" => "preview_busy"}
+    raise Unconfirmed unless status == 200
+    result
+  end
+
   def launch_harness(token)
     harness_result(*submit_launch(@harness_uri, token))
   end
@@ -147,7 +155,7 @@ class BrokerClient
       response = error.response
     end
     raise Unconfirmed unless bytes.force_encoding(Encoding::UTF_8).valid_encoding?
-    body = JSON.parse(bytes, allow_duplicate_key: false, max_nesting: 4)
+    body = JSON.parse(bytes, allow_comments: false, allow_duplicate_key: false, max_nesting: 4)
     raise Unconfirmed unless body.is_a?(Hash)
 
     [response.status, body]

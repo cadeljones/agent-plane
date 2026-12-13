@@ -1,6 +1,6 @@
 require "httpx"
 
-class HarnessResponseHttp1 < HTTPX::Connection::HTTP1
+class BoundedResponseHttp1 < HTTPX::Connection::HTTP1
   def initialize(buffer, pending, options)
     super
     @parser = Parser.new(self, options)

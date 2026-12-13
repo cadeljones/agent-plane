@@ -27,7 +27,60 @@ pub const IMAGE_CACHE: &str = "public-images";
 const CLI: &str = "cli";
 const WORKSPACE_CLI_GUARD: &str = "cli-guard";
 const WORKSPACE_CLI_WORKER: &str = "workspace-cli-worker";
+pub const PREVIEW_CLI: &str = "preview-cli";
+pub const PREVIEW_CANCEL_FD: i32 = 3;
+pub const PREVIEW_SLOTS: usize = 16;
+const PREVIEW_WORKER_PREFIX: &str = "preview-cli-worker-";
 const VMM: &str = "vmm";
+
+struct CliRoles {
+    guard: String,
+    worker: String,
+    preview_slot: Option<usize>,
+}
+
+impl CliRoles {
+    fn workspace() -> Self {
+        Self {
+            guard: WORKSPACE_CLI_GUARD.into(),
+            worker: CLI.into(),
+            preview_slot: None,
+        }
+    }
+
+    fn preview(slot: usize) -> Self {
+        Self {
+            guard: format!("preview-guard-{slot}"),
+            worker: format!("preview-worker-{slot}"),
+            preview_slot: Some(slot),
+        }
+    }
+
+    fn free_preview(job: &Path) -> Result<Self> {
+        for slot in 0..PREVIEW_SLOTS {
+            let roles = Self::preview(slot);
+            if roles.clean(job)? {
+                return Ok(roles);
+            }
+        }
+        anyhow::bail!("workspace preview CLI capacity exhausted")
+    }
+
+    fn clean(&self, job: &Path) -> Result<bool> {
+        Ok(!job.join(&self.guard).try_exists()? && !job.join(&self.worker).try_exists()?)
+    }
+
+    fn clear(&self, job: &Path) -> Result<()> {
+        match fs::remove_file(job.join(&self.worker)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        fs::remove_file(job.join(&self.guard))?;
+        durable(&File::open(job)?)?;
+        Ok(())
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -426,7 +479,12 @@ pub fn stop_harness_cli(job: &Path) -> Result<bool> {
 
 pub fn stop_cli(job: &Path, workspace: bool) -> Result<bool> {
     if workspace {
-        return workspace_cli_clean(job);
+        for slot in 0..PREVIEW_SLOTS {
+            if !CliRoles::preview(slot).clean(job)? {
+                return Ok(false);
+            }
+        }
+        return CliRoles::workspace().clean(job);
     }
     if let Some(cli) = ProcessIdentity::live(job, CLI)? {
         let group = unsafe { libc::getpgid(cli.pid) };
@@ -593,18 +651,29 @@ fn arm_timer(exp: u64) -> Result<()> {
 
 pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut args = args.peekable();
-    let worker = args.peek().is_some_and(|arg| arg == WORKSPACE_CLI_WORKER);
-    if worker {
+    let mode = args.peek().and_then(|arg| arg.to_str());
+    let preview = mode == Some(PREVIEW_CLI);
+    let slot = mode
+        .and_then(|mode| mode.strip_prefix(PREVIEW_WORKER_PREFIX))
+        .and_then(|slot| slot.parse::<usize>().ok())
+        .filter(|&slot| slot < PREVIEW_SLOTS);
+    let worker = mode == Some(WORKSPACE_CLI_WORKER) || slot.is_some();
+    if preview || worker {
         args.next();
     }
+    let mut roles = slot.map_or_else(CliRoles::workspace, CliRoles::preview);
     let args: Vec<_> = args.collect();
     let boot = args.len() == 3 && args[0] == "_boot-vm-owned";
     let op = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     let machine = args.first().is_some_and(|arg| arg == "machine");
     let workspace_cli = machine && matches!(op, "create" | "start" | "exec" | "stop");
     ensure!(
-        workspace_cli || (!worker && (boot || (machine && op == "run"))),
+        workspace_cli || (!preview && !worker && (boot || (machine && op == "run"))),
         "invalid engine operation"
+    );
+    ensure!(
+        !(preview || slot.is_some()) || op == "exec",
+        "invalid preview operation"
     );
     let job = entry.parent().context("missing job directory")?;
     ensure!(
@@ -622,7 +691,21 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     ensure!(engine.is_absolute(), "invalid smolvm path");
     let is_workspace = job.join("workspace").try_exists()?;
     let gate = File::open(job.join("gate"))?;
-    if is_workspace {
+    if preview {
+        if unsafe { libc::fcntl(PREVIEW_CANCEL_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
+        loop {
+            ensure!(!preview_cancelled()?, "preview canceled");
+            let left = deadline.duration_since(SystemTime::now())?;
+            match gate.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => sleep(left.min(Duration::from_millis(10))),
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    } else if is_workspace {
         gate.lock()?;
     } else {
         gate.try_lock()?;
@@ -653,8 +736,16 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
                     ]),
                 "invalid workspace CLI arguments"
             );
+            if preview || slot.is_some() {
+                ensure!(
+                    job.join("ready").is_file()
+                        && !job.join("suspend").try_exists()?
+                        && vm_live(job)?,
+                    "workspace unavailable for preview"
+                );
+            }
             if worker {
-                let guard = ProcessIdentity::live(job, WORKSPACE_CLI_GUARD)?
+                let guard = ProcessIdentity::live(job, &roles.guard)?
                     .context("missing workspace CLI guard")?;
                 ensure!(
                     guard.pid == unsafe { libc::getppid() },
@@ -666,12 +757,18 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
                 );
             } else {
                 let deadline = UNIX_EPOCH + Duration::from_secs(claim.exp);
-                let limit = match op {
-                    "exec" => SystemTime::now() + Duration::from_secs(120),
-                    "stop" => SystemTime::now() + Duration::from_secs(15),
-                    _ => deadline,
+                let limit = if preview {
+                    ensure!(!preview_cancelled()?, "preview canceled");
+                    roles = CliRoles::free_preview(job)?;
+                    deadline
+                } else {
+                    match op {
+                        "exec" => SystemTime::now() + Duration::from_secs(120),
+                        "stop" => SystemTime::now() + Duration::from_secs(15),
+                        _ => deadline,
+                    }
                 };
-                return run_workspace_cli(job, gate, entry, &args, deadline.min(limit));
+                return run_workspace_cli(job, gate, entry, &roles, &args, deadline.min(limit));
             }
         } else if unsafe { libc::getpgrp() } != i32::try_from(std::process::id())?
             && unsafe { libc::setpgid(0, 0) } != 0
@@ -681,7 +778,7 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     arm_timer(claim.exp)?;
-    ProcessIdentity::publish(job, if boot { VMM } else { CLI })?;
+    ProcessIdentity::publish(job, if boot { VMM } else { &roles.worker })?;
     Err(Command::new(engine).args(args).exec().into())
 }
 
@@ -689,6 +786,7 @@ fn run_workspace_cli(
     job: &Path,
     gate: File,
     entry: &Path,
+    roles: &CliRoles,
     args: &[OsString],
     deadline: SystemTime,
 ) -> Result<()> {
@@ -697,25 +795,29 @@ fn run_workspace_cli(
         "workspace CLI deadline expired"
     );
     ensure!(
-        workspace_cli_clean(job)?,
+        roles.clean(job)?,
         "previous workspace CLI cleanup is unconfirmed"
     );
-    ProcessIdentity::publish(job, WORKSPACE_CLI_GUARD)?;
+    ProcessIdentity::publish(job, &roles.guard)?;
+    let worker = roles.preview_slot.map_or_else(
+        || WORKSPACE_CLI_WORKER.to_owned(),
+        |slot| format!("{PREVIEW_WORKER_PREFIX}{slot}"),
+    );
     let child = Command::new(entry)
-        .arg(WORKSPACE_CLI_WORKER)
+        .arg(worker)
         .args(args)
         .process_group(0)
         .spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
-            clear_workspace_cli(job)?;
+            roles.clear(job)?;
             return Err(error.into());
         }
     };
     drop(gate);
     let pid = child.id();
-    let completed = wait_for_cli(job, pid, deadline)?;
+    let completed = wait_for_cli(job, pid, deadline, roles.preview_slot.is_some());
     let group = pid.try_into()?;
     loop {
         kill_group(group)?;
@@ -727,29 +829,36 @@ fn run_workspace_cli(
     let exit = child.wait()?;
     let gate = File::open(job.join("gate"))?;
     gate.lock()?;
-    clear_workspace_cli(job)?;
-    ensure!(completed, "workspace CLI interrupted");
+    roles.clear(job)?;
+    ensure!(completed?, "workspace CLI interrupted");
     std::process::exit(exit.code().unwrap_or(125));
 }
 
-fn workspace_cli_clean(job: &Path) -> Result<bool> {
-    Ok(!job.join(WORKSPACE_CLI_GUARD).try_exists()? && !job.join(CLI).try_exists()?)
-}
-
-fn clear_workspace_cli(job: &Path) -> Result<()> {
-    match fs::remove_file(job.join(CLI)) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+fn preview_cancelled() -> io::Result<bool> {
+    let mut byte = 0u8;
+    if unsafe {
+        libc::recv(
+            PREVIEW_CANCEL_FD,
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_DONTWAIT,
+        )
+    } >= 0
+    {
+        return Ok(true);
     }
-    fs::remove_file(job.join(WORKSPACE_CLI_GUARD))?;
-    durable(&File::open(job)?)?;
-    Ok(())
+    let error = io::Error::last_os_error();
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(false),
+        _ => Err(error),
+    }
 }
 
-fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime) -> Result<bool> {
+fn wait_for_cli(job: &Path, pid: u32, deadline: SystemTime, preview: bool) -> Result<bool> {
     loop {
-        if ending(job)? {
+        if ending(job)?
+            || (preview && (preview_cancelled()? || job.join("suspend").try_exists()?))
+        {
             return Ok(false);
         }
         let Ok(left) = deadline.duration_since(SystemTime::now()) else {
