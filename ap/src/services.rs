@@ -1,7 +1,7 @@
 use crate::{
     client,
     hosted::{Hosted, Models, RUNTIME_HOST_KEY},
-    inference::{GATEWAY_SOCKET, GATEWAY_TOKEN, Inference},
+    inference::{GATEWAY_SOCKET, GATEWAY_TOKEN, Inference, ProviderKey},
     nomad::Appliance,
     worker::{Enrollment, Worker},
 };
@@ -201,7 +201,13 @@ impl Services {
         })
     }
 
-    pub fn install(root: &Path, bundle: &Path, repo: &str, worker: Option<Worker>) -> Result<Self> {
+    pub fn install(
+        root: &Path,
+        bundle: &Path,
+        repo: &str,
+        worker: Option<Worker>,
+        keys: &[ProviderKey],
+    ) -> Result<Self> {
         ensure!(client::valid_repository(repo), "invalid GitHub repository");
         let home = root.parent().context("missing appliance home")?;
         let dir = root.join("services");
@@ -222,6 +228,10 @@ impl Services {
         fs::create_dir(stage.join("machines"))?;
         let hosted = Hosted::generate(bundle)?;
         let inference = Inference::load(bundle)?;
+        ensure!(
+            keys.is_empty() || inference.is_some(),
+            "provider keys require inference.json"
+        );
         let placement = worker.map_or(Placement::Local, Placement::Remote);
         if let Some(inference) = &inference {
             inference.validate_models(hosted.as_ref().map(|hosted| &hosted.models))?;
@@ -311,6 +321,7 @@ impl Services {
                 "gateway token collided with another service token"
             );
             inference.configure(stage, &mut broker_settings, &gateway_token)?;
+            inference.install_keys(&broker, &mut broker_settings, keys)?;
         }
         write(&broker.join("settings.json"), broker_settings)?;
         let mut dispatcher_settings = json!({
