@@ -1,5 +1,5 @@
 use super::*;
-use crate::hosted::BROKER_HOST_KEY;
+use crate::{hosted::BROKER_HOST_KEY, nomad::Appliance};
 use std::os::unix::fs::symlink;
 
 mod preview_install;
@@ -61,9 +61,14 @@ fn compute_installs_and_pins_only_its_own_sandbox_archive() {
     let controller =
         Services::install(&control, &bundle, REPO, Some(worker_target()), &[]).unwrap();
     assert!(!controller.dir.join("runtime/sandbox.tar").exists());
+    controller.require_remote().unwrap();
+    assert!(installed.require_remote().is_err());
+    assert!(controller.require_worker().is_err());
     let enrollment = Enrollment::load(&controller.dir, BROKER_HOST_KEY).unwrap();
     put(&bundle, "sandbox.tar", "worker");
     let worker = Services::worker(&remote, &bundle, enrollment).unwrap();
+    worker.require_worker().unwrap();
+    assert!(worker.require_remote().is_err());
     for (services, expected) in [(&installed, "local"), (&worker, "worker")] {
         let runtime = services.dir.join("runtime");
         let archive = runtime.join("sandbox.tar");

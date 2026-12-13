@@ -322,6 +322,87 @@ fn managed_command_survives_restart() {
 }
 
 #[test]
+fn externally_supervised_worker_enrolls_without_agent_or_management_credentials() {
+    use ed25519_dalek::{SigningKey, pkcs8::EncodePublicKey};
+    let lab = tempfile::tempdir_in("/tmp").unwrap();
+    let home = lab.path().join("worker");
+    let cluster = home.join("cluster");
+    let bundle = lab.path().join("bundle");
+    fs::create_dir_all(&cluster).unwrap();
+    for dir in [&home, &cluster] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::create_dir(&bundle).unwrap();
+    fs::write(cluster.join("runtime-only"), "1").unwrap();
+    fs::write(
+        bundle.join("ap-runtime"),
+        r#"#!/bin/sh
+set -eu
+test -z "${NOMAD_TOKEN+x}${NOMAD_ADDR+x}${NOMAD_SKIP_VERIFY+x}${HTTPS_PROXY+x}"
+test -f "$1/runtime.json"
+test -f "$1/provisioner.token"
+printf '%s' "$1"
+"#,
+    )
+    .unwrap();
+    failure(ap(&home, &["status"]), "worker not enrolled");
+    failure(ap(&home, &["stop"]), "stop it through its supervisor");
+    let public = SigningKey::from_bytes(&[7; 32])
+        .verifying_key()
+        .to_public_key_pem(Default::default())
+        .unwrap();
+    let mut enrollment =
+        json!({"host_id":uuid::Uuid::new_v4(),"broker":public,"token":"a".repeat(64)});
+    let enroll = |value: &Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
+            .arg("--home")
+            .arg(&home)
+            .args(["worker", "--bundle"])
+            .arg(&bundle)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(value.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    success(enroll(&enrollment));
+    success(enroll(&enrollment));
+    enrollment["host_id"] = json!(uuid::Uuid::new_v4());
+    failure(
+        enroll(&enrollment),
+        "refusing to change existing enrollment",
+    );
+    assert_eq!(
+        success(ap(&home, &["start"])),
+        cluster
+            .canonicalize()
+            .unwrap()
+            .join("services/runtime")
+            .to_str()
+            .unwrap()
+    );
+    for path in [
+        "bin/nomad",
+        "existing-nomad.json",
+        "agent.json",
+        "token",
+        "tls",
+        "services/broker",
+    ] {
+        assert!(!cluster.join(path).exists());
+    }
+    fs::write(cluster.join("existing-nomad.json"), "{}").unwrap();
+    failure(ap(&home, &["start"]), "invalid runtime-only installation");
+}
+
+#[test]
 fn rejects_unsafe_worker_commands_before_contacting_a_host() {
     let lab = tempfile::tempdir().unwrap();
     fs::set_permissions(lab.path(), fs::Permissions::from_mode(0o700)).unwrap();

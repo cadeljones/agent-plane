@@ -25,6 +25,73 @@ use std::{
 };
 use uuid::Uuid;
 
+pub const RUNTIME_ONLY: &str = "runtime-only";
+
+pub fn install_runtime(home: &Path, root: &Path) -> Result<()> {
+    ensure!(
+        fs::read_dir(home)?.next().is_none(),
+        "installation requires an empty appliance home"
+    );
+    let stage = tempfile::tempdir_in(home)?;
+    fs::create_dir(stage.path().join("tmp"))?;
+    crate::install::Release::host()?.install_runtime(stage.path())?;
+    fs::write(stage.path().join(RUNTIME_ONLY), b"1")?;
+    fs::rename(stage.path(), root)?;
+    println!("runtime installed; supervise ap start as this user");
+    Ok(())
+}
+
+pub fn manage_runtime(root: &Path, action: crate::Action<'_>, lock: File) -> Result<()> {
+    use crate::{Action, services::Services};
+    use std::os::unix::process::CommandExt;
+    let meta = fs::symlink_metadata(root)?;
+    ensure!(
+        meta.is_dir()
+            && meta.mode() & 0o777 == 0o700
+            && meta.uid() == unsafe { libc::geteuid() }
+            && !root.join("agent.json").try_exists()?
+            && !root.join(crate::existing::CONFIG).try_exists()?
+            && fs::read(root.join(RUNTIME_ONLY))? == b"1",
+        "invalid runtime-only installation"
+    );
+    if matches!(action, Action::Start) {
+        drop(lock);
+        while !root.join("services").try_exists()? {
+            thread::sleep(Duration::from_millis(250));
+        }
+        Services::load(root)?
+            .context("missing worker services")?
+            .require_worker()?;
+        let dir = root.join("services");
+        return Err(command(root, dir.join("ap-runtime"))
+            .arg(dir.join("runtime"))
+            .exec())
+        .context("starting restricted runtime");
+    }
+    let services = Services::load(root)?;
+    if let Some(s) = &services {
+        s.require_worker()?;
+    }
+    match action {
+        Action::Worker(bundle) => {
+            let enrollment = Enrollment::receive()?;
+            if let Some(s) = services {
+                s.verify_worker(&enrollment)?;
+            } else {
+                Services::worker(root, bundle, enrollment)?;
+            }
+            Ok(())
+        }
+        Action::Status => services.context("worker not enrolled")?.status(),
+        Action::Upgrade(role, bundle) => services
+            .context("worker not enrolled")?
+            .upgrade_compute(role, bundle),
+        _ => bail!(
+            "runtime-only worker: supervise ap start externally; stop it through its supervisor"
+        ),
+    }
+}
+
 const SSH: &str = "/usr/bin/ssh";
 pub const STREAMLOCAL_PROBE: &str = "worker-streamlocal-probe";
 const PROBE_PREFIX: &str = ".ap-ssh-";

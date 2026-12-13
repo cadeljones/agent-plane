@@ -57,9 +57,8 @@ impl Release {
         let Self {
             os,
             nomad_arch,
-            smolvm_arch,
             nomad_sha,
-            smolvm_sha,
+            ..
         } = self;
         download(
             root,
@@ -79,6 +78,16 @@ impl Release {
             "unexpected Nomad version"
         );
 
+        self.install_runtime(root)
+    }
+
+    pub fn install_runtime(self, root: &Path) -> Result<()> {
+        let Self {
+            os,
+            smolvm_arch,
+            smolvm_sha,
+            ..
+        } = self;
         download(
             root,
             &format!(
