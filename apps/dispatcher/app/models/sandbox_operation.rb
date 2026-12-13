@@ -4,7 +4,8 @@ class SandboxOperation < ActiveRecord::Base
     "starting" => %w[running expired suspended archived exited],
     "running" => %w[expired suspended archived exited],
     "expired" => %w[suspended archived exited],
-    "suspended" => %w[archived]
+    "suspended" => %w[archived],
+    "exited" => %w[archived]
   }.freeze
 
   scope :confirmed, -> { where.not(sandbox_id: nil) }

@@ -534,6 +534,13 @@ class SandboxesApiTest < ActionDispatch::IntegrationTest
         assert_response :ok
         final_state.merge!(output) if cleanup.last == "exited"
         assert_equal final_state.merge(metadata), response.parsed_body
+
+        if cleanup.last == "exited"
+          reply 200, {"sandbox_id" => id, "status" => "archived"}
+          get "#{PATH}/#{id}", headers: AUTH
+          assert_response :ok
+          assert_equal metadata.merge("sandbox_id" => id, "status" => "archived"), response.parsed_body
+        end
       end
     end
   end
