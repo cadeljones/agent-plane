@@ -81,6 +81,20 @@ struct Route {
     target: Target,
     path: String,
     permits: Semaphore,
+    suspend: PathBuf,
+}
+
+impl Route {
+    fn check_suspend(&self) -> Result<(), StatusCode> {
+        match self.suspend.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(error) => {
+                eprintln!("checking harness suspension: {error}");
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            }
+        }
+    }
 }
 
 enum Target {
@@ -211,6 +225,7 @@ async fn forward<'a>(
     path: &str,
     limit: usize,
 ) -> Result<Response, StatusCode> {
+    route.check_suspend()?;
     if request.uri().path() != path {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -244,6 +259,7 @@ async fn forward<'a>(
             }
         })?
         .to_bytes();
+    route.check_suspend()?;
     let (socket, token) = route
         .target
         .destination()
@@ -321,7 +337,13 @@ fn mount(
     ))))
 }
 
-pub fn model(vm: &mut Command, home: &Path, grant: &Grant, token: String) -> Result<Listener> {
+pub fn model(
+    vm: &mut Command,
+    home: &Path,
+    job: &Path,
+    grant: &Grant,
+    token: String,
+) -> Result<Listener> {
     let suffix = if grant.harness == "pi" {
         "chat/completions"
     } else {
@@ -337,6 +359,7 @@ pub fn model(vm: &mut Command, home: &Path, grant: &Grant, token: String) -> Res
         },
         path: format!("/v1/harnesses/{}/{suffix}", grant.sub),
         permits: Semaphore::new(16),
+        suspend: job.join("suspend"),
     };
     mount(
         vm,
@@ -351,6 +374,7 @@ pub fn model(vm: &mut Command, home: &Path, grant: &Grant, token: String) -> Res
 pub fn tools(
     vm: &mut Command,
     home: &Path,
+    job: &Path,
     binding: workspace::Binding,
     original: String,
     incoming: String,
@@ -365,6 +389,7 @@ pub fn tools(
         },
         path: "/v1/tools".into(),
         permits: Semaphore::new(1),
+        suspend: job.join("suspend"),
     };
     mount(vm, home, "sandbox", "/v1/tools", route, 512 * 1024)
 }
@@ -390,6 +415,7 @@ mod tests {
             },
             path: "/target".into(),
             permits: Semaphore::new(1),
+            suspend: dir.path().join("suspend"),
         };
         let running = Listener(tokio::spawn(serve(listener, route, "/relay".into(), 16)));
         (dir, running, target)
@@ -449,6 +475,27 @@ mod tests {
             .await
             .unwrap();
         assert!(rejected.starts_with("HTTP/1.1 413 "), "{rejected}");
+    }
+
+    #[tokio::test]
+    async fn relay_suspend_marker_fences_new_requests_and_pending_uploads() {
+        let (dir, _relay, _upstream) = relay();
+        timeout(Duration::from_secs(5), async {
+            let mut upload = request(
+                dir.path(),
+                "Content-Length: 4\r\nExpect: 100-continue\r\n",
+                "",
+            )
+            .await;
+            assert!(headers(&mut upload).await.starts_with("HTTP/1.1 100 "));
+            std::fs::File::create(dir.path().join("suspend")).unwrap();
+            let mut new = request(dir.path(), "Content-Length: 4\r\n", "test").await;
+            assert!(headers(&mut new).await.starts_with("HTTP/1.1 503 "));
+            upload.get_mut().write_all(b"test").await.unwrap();
+            assert!(headers(&mut upload).await.starts_with("HTTP/1.1 503 "));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -179,18 +179,17 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     }
     let workspace = job.join("workspace").try_exists()?;
     let harness = job.join("harness").try_exists()?;
-    let boot_suspended =
-        harness && job.join("suspend").try_exists()? && !job.join("ready").try_exists()?;
+    let harness_suspended = harness && job.join("suspend").try_exists()?;
     let pending = job.join(PENDING_RESULT);
-    if boot_suspended && !pending.try_exists()? {
+    if harness_suspended && !pending.try_exists()? {
         stage_completion(job, claim, &Completion::suspended())?;
     }
     if same_boot && harness {
-        if !engine::stop_cli(job, false)? {
+        if !engine::stop_harness_cli(job)? {
             return Ok(false);
         }
         if engine::vm_live(job)? {
-            if boot_suspended
+            if harness_suspended
                 && pending
                     .metadata()?
                     .modified()?

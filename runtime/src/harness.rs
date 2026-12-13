@@ -34,8 +34,10 @@ use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
-    time::sleep,
+    time::{sleep, timeout},
 };
+
+const GUEST_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -442,8 +444,8 @@ async fn run(
             sockets.path().display()
         ),
     ]);
-    let _model = relay::model(&mut vm, sockets.path(), grant, identity.model_token)?;
-    let _tools = match (
+    let model = relay::model(&mut vm, sockets.path(), job, grant, identity.model_token)?;
+    let tools = match (
         grant.sandbox_id.as_ref(),
         identity.workspace_token,
         identity.tool_token,
@@ -456,6 +458,7 @@ async fn run(
             Some(relay::tools(
                 &mut vm,
                 sockets.path(),
+                job,
                 binding,
                 workspace_token,
                 tool_token,
@@ -508,21 +511,26 @@ async fn run(
         );
         durable(&File::create_new(job.join("ready"))?)?;
     }
-    let suspend = async {
-        wait_for_suspend(job).await?;
-        guest.write_u8(0).await?;
-        Ok::<_, anyhow::Error>(())
-    };
     tokio::select! {
+        biased;
+        result = wait_for_suspend(job) => result?,
         status = child.wait() => {
             let code = status?.code().unwrap_or(125);
             pane.finish().await?;
-            Ok(Completion::exited(Output{exit_code:code,stdout:String::new(),stderr:String::new()}))
-        }
-        result = suspend => {
-            result?;
-            ensure!(child.wait().await?.success(),"guest failed to suspend");
-            Ok(Completion::suspended())
+            return Ok(Completion::exited(Output{exit_code:code,stdout:String::new(),stderr:String::new()}));
         }
     }
+    drop(model);
+    drop(tools);
+    let shutdown = async {
+        guest.write_u8(0).await?;
+        ensure!(child.wait().await?.success(), "guest failed to suspend");
+        Ok::<_, anyhow::Error>(())
+    };
+    match timeout(GUEST_SHUTDOWN_GRACE, shutdown).await {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => eprintln!("harness cooperative shutdown: {error}"),
+        Err(_) => eprintln!("harness cooperative shutdown timed out"),
+    }
+    Ok(Completion::suspended())
 }
