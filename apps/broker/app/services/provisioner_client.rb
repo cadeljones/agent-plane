@@ -21,7 +21,7 @@ class ProvisionerClient
   end
 
   def connect_preview(preview, grant)
-    perform(:post, @previews, preview, 4096, json: {lease: grant})
+    perform(:post, @previews, preview, 4096, strict_receipt: true, json: {lease: grant})
   end
 
   def start_harness(lease)
@@ -51,7 +51,7 @@ class ProvisionerClient
   end
 
   def cancel_sandbox(lease, grant)
-    result = perform(:post, "#{@endpoint}/#{lease.sandbox_id}/cancel", lease, 4096, json: {lease: grant})
+    result = perform(:post, "#{@endpoint}/#{lease.sandbox_id}/cancel", lease, 4096, strict_receipt: true, json: {lease: grant})
     raise Unconfirmed unless result.keys.sort == %w[sandbox_id status] && %w[running exited].include?(result["status"])
     result.fetch("status")
   end
@@ -68,7 +68,7 @@ class ProvisionerClient
 
   private
 
-  def perform(method, url, lease, limit, **options)
+  def perform(method, url, lease, limit, strict_receipt: false, **options)
     session = HTTPX.with(**@transport, debug_redact: true, http1_class: BoundedHttp1,
       ssl: {alpn_protocols: ["http/1.1"]}, decompress_response_body: false,
       timeout: {connect_timeout: 3, total_request_timeout: 20}, max_response_body_size: limit,
@@ -81,7 +81,7 @@ class ProvisionerClient
     raise Unconfirmed unless reply.status == 200
 
     body = reply.to_s
-    if lease.is_a?(PreviewGrant)
+    if strict_receipt
       raise Unconfirmed unless [Encoding::BINARY, Encoding::UTF_8, Encoding::US_ASCII].include?(body.encoding) &&
         body.ascii_only? && !body.match?(%r{[/\\]})
     end

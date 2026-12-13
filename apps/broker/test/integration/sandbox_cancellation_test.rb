@@ -115,6 +115,7 @@ class SandboxCancellationTest < PlacementsTest
       reply(SecureRandom.hex(16), "exited"), reply(id, "suspended"),
       ["200 OK", JSON.generate(sandbox_id: id, status: "exited", stdout: "private output")],
       ["200 OK", %({"sandbox_id":"#{id}","status":"running","status":"exited"})],
+      ["200 OK", %(/* comment */{"sandbox_id":"#{id}","status":"exited"})],
       ["200 OK", "null"]
     ].each do |receipt|
       @provider.replies << ->(_request) { receipt }
