@@ -55,8 +55,10 @@ class SandboxLease < ActiveRecord::Base
     end
     SandboxLease.transaction do
       SandboxLease.expire_due!
-      candidates = SandboxLease.where(operation_id: operation_id, status: eligible, absent_at: nil)
-      changes = {status: observed, signed_lease: nil, confirmed_at: Time.now, updated_at: Time.now}
+      SandboxLease.where(operation_id: operation_id, confirmed_at: nil)
+        .update_all(confirmed_at: Time.now, absent_at: nil, updated_at: Time.now)
+      candidates = SandboxLease.where(operation_id: operation_id, status: eligible)
+      changes = {status: observed, signed_lease: nil, updated_at: Time.now}
       if workspace_id && observed == "exited"
         raise ProvisionerClient::Unconfirmed unless [true, false].include?(workspace_ready)
         candidates = candidates.where(workspace_ready: [nil, workspace_ready])

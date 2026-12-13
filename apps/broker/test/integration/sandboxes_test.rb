@@ -57,6 +57,7 @@ class SandboxesTest < PlacementsTest
   end
 
   test "rejects duplicate keys, mismatched pins, invalid request shapes and out of bounds resources" do
+    freeze_time
     [
       {"aud" => "wrong"}, {"project" => "wrong"}, {"compartment" => "wrong"}, {"policy_revision" => "old"},
       {"repository" => "evil/repo"}, {"jti" => "ABC"}, {"command" => "\0"}, {"command" => "x" * 4097},
@@ -338,6 +339,24 @@ class SandboxesTest < PlacementsTest
     assert_response :ok
     assert_equal "suspended", response.parsed_body.fetch("status")
     assert @provider.requests.empty?
+  end
+
+  test "positive placement evidence arriving at expiry survives a later missing response" do
+    freeze_time do
+      @provider.replies << lambda do |req|
+        travel 301.seconds
+        reply(payload(req.body.fetch("lease")).fetch("sub"), "running")
+      end
+      submit(workspace_launch(SecureRandom.hex(16)))
+      assert_response :ok
+      lease = SandboxLease.sole
+      assert_equal "expired", lease.status
+      assert_not_nil lease.confirmed_at
+      @provider.replies << ->(_) { ["404 Not Found", ""] }
+      get "/v1/sandboxes/#{lease.sandbox_id}", headers: headers
+      assert_error 502, "provisioner_unconfirmed"
+      assert_nil lease.reload.absent_at
+    end
   end
 
   test "an expired undelivered wake is retired only after the pinned service confirms absence" do
