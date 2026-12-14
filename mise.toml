@@ -35,6 +35,46 @@ description = "Generate the static HTML spec status overlay viewer (tmp/spec.htm
 sources = ["README.md", "SECURITY.md", "PERF.md", "spec/*.md", "test/varar/**/*.rb", "script/spec_viewer.rb"]
 run = "ruby script/spec_viewer.rb"
 
+[tasks."test:rust"]
+description = "Run Rust unit and integration tests for ap, runtime, and (on Linux) harnesses/guest"
+run = """
+set -euo pipefail
+(cd ap && cargo test)
+(cd runtime && cargo test)
+if [ "$(uname -s)" = "Linux" ]; then
+  (cd harnesses/guest && cargo test)
+fi
+"""
+
+[tasks."test:rails"]
+description = "Run Rails test suites for broker, dispatcher, and provisioner"
+run = """
+set -euo pipefail
+for app in apps/broker apps/dispatcher apps/provisioner; do
+  (cd "$app" && RAILS_ENV=test bundle exec bin/rails db:prepare test)
+done
+"""
+
+[tasks."test:go"]
+description = "Run Go gateway tests"
+run = """
+set -euo pipefail
+(cd gateways/model && go test ./...)
+(cd gateways/preview && go test ./...)
+"""
+
+[tasks."test:pi"]
+description = "Run Pi harness sandbox client tests"
+run = "(cd harnesses/pi && node --test sandbox.test.mjs)"
+
+[tasks."test:e2e"]
+description = "Run localhost control-plane E2E suite (ap -> dispatcher -> broker -> provisioner)"
+run = "bundle exec ruby test/e2e/control_plane_e2e_test.rb"
+
 [tasks.test]
 description = "Run Varar spec checks and every lint"
 depends = ["spec:test", "lint"]
+
+[tasks."test:all"]
+description = "Run spec checks, linters, Rust, Rails, Go, Pi, and E2E tests"
+depends = ["test", "test:rust", "test:rails", "test:go", "test:pi", "test:e2e"]
