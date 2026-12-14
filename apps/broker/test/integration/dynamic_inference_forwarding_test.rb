@@ -187,7 +187,7 @@ class DynamicInferenceForwardingTest < PlacementsTest
       expected_headers: {
         "authorization" => "Bearer #{@claude_oauth}",
         "anthropic-version" => "2023-06-01",
-        "anthropic-beta" => "claude-code-20250219,oauth-2025-04-20",
+        "anthropic-beta" => "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18",
         "user-agent" => "claude-cli/2.1.334 (external, cli)"
       }
     ) do |base_url, peer|
@@ -234,7 +234,7 @@ class DynamicInferenceForwardingTest < PlacementsTest
       expected_headers: {
         "authorization" => "Bearer #{@claude_oauth}",
         "anthropic-version" => "2023-06-01",
-        "anthropic-beta" => "claude-code-20250219,oauth-2025-04-20",
+        "anthropic-beta" => "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18",
         "user-agent" => "claude-cli/2.1.334 (external, cli)"
       }
     ) do |base_url, peer|
