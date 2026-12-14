@@ -1,5 +1,6 @@
 class SessionsController < OperatorController
   PAGE_SIZE = 100
+  INDEX_QUERY_KEYS = %w[after compartment project].freeze
 
   before_action :load_launch_token, only: %i[create suspend]
   before_action :load_placement, only: %i[show suspend pane]
@@ -49,18 +50,30 @@ class SessionsController < OperatorController
   end
 
   def index
-    after = request.query_parameters.fetch("after", "0")
+    query = request.query_parameters
+    return render_error("invalid_request", 400) unless (query.keys - INDEX_QUERY_KEYS).empty?
+
+    after = query.fetch("after", "0")
     return render_error("invalid_request", 400) unless after.is_a?(String) && /\A[0-9]+\z/.match?(after)
+
+    scope = placements
+    %w[compartment project].each do |filter|
+      next unless query.key?(filter)
+
+      value = query[filter]
+      return render_error("invalid_request", 400) unless value.is_a?(String) && !value.strip.empty?
+      scope = scope.where(filter => value)
+    end
 
     first_id = Arel.sql("MIN(id)")
     latest_id = Arel.sql("MAX(id)")
-    page = placements.group(:session_id).having("MIN(id) > ?", after.to_i).order(first_id).limit(PAGE_SIZE + 1)
+    page = scope.group(:session_id).having("MIN(id) > ?", after.to_i).order(first_id).limit(PAGE_SIZE + 1)
       .pluck(first_id, latest_id)
     if page.size > PAGE_SIZE
       page.pop
       next_after = page.last.first
     end
-    render json: {sessions: placements.find(page.map(&:last)).map(&:metadata), next_after: next_after}
+    render json: {sessions: scope.find(page.map(&:last)).map(&:metadata), next_after: next_after}
   end
 
   private

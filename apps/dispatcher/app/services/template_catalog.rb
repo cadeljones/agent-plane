@@ -138,9 +138,15 @@ class TemplateCatalog
       declared = @projects[project]
       if declared
         if repository && !repository.empty?
-          slug = self.class.normalize_repository(repository)
-          if !declared.repositories.empty? && !declared.repositories.include?(slug)
-            raise UnmatchedRepository, "Repository #{slug} does not belong to project #{project}"
+          if declared.repositories.empty?
+            unless repository == declared.name
+              raise UnmatchedRepository, "Project #{project} declares no repositories"
+            end
+          else
+            slug = self.class.normalize_repository(repository)
+            unless declared.repositories.include?(slug)
+              raise UnmatchedRepository, "Repository #{slug} does not belong to project #{project}"
+            end
           end
         end
         return build_resolved(declared, source: "declared", requested_template: template)
@@ -150,6 +156,12 @@ class TemplateCatalog
         if project.include?("/")
           repository = project
         else
+          raise UnknownProject, "Unknown project: #{project}"
+        end
+      else
+        slug = self.class.normalize_repository(repository)
+        normalized_project = project.include?("/") ? self.class.normalize_repository(project) : project
+        unless normalized_project == slug
           raise UnknownProject, "Unknown project: #{project}"
         end
       end

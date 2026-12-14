@@ -60,6 +60,13 @@ class OperatorController < ActionController::API
     end
   end
 
+  def session_readable?(session_id, has_records:)
+    return true if confirmed_placements.exists?(session_id: session_id)
+    return false unless has_records
+
+    !HostedPlacement.where(broker_id: configuration.broker_id, session_id: session_id).exists?
+  end
+
   def render_error(error, status)
     render json: {error: error}, status: status
   end
