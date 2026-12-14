@@ -14,6 +14,9 @@ Rails.application.routes.draw do
     resources :connections, param: :name, only: %i[index create] do
       post :revoke, on: :member
     end
+    resources :routes, controller: :model_routes, param: :name, only: %i[index create] do
+      post :revoke, on: :member
+    end
   end
   post "/v1/sandboxes", to: "sandboxes#create"
   post "/v1/sandboxes/:id/:operation", to: "sandboxes#lifecycle",

@@ -35,7 +35,7 @@ pub use workspace::{Workspace, workspace};
 const SANDBOXES: &str = "/v1/sandboxes";
 const LEASE_SECONDS: u64 = 300;
 const WAIT_LIMIT: Duration = Duration::from_secs(LEASE_SECONDS + 10);
-const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_POLL_RETRIES: u8 = 5;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
@@ -43,13 +43,14 @@ const SMALL_OBJECT_BYTES: u64 = 4 * 1024;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ClientConfig {
-    dispatcher_url: String,
+pub(crate) struct ClientConfig {
+    pub(crate) dispatcher_url: String,
+    pub(crate) broker_url: Option<String>,
     models: Option<crate::hosted::Models>,
     preview_origin: Option<String>,
     broker_id: String,
     project: String,
-    compartment: String,
+    pub(crate) compartment: String,
     policy_revision: String,
     repository: String,
 }
@@ -126,7 +127,7 @@ impl ClientConfig {
     }
 }
 
-struct ClientHome {
+pub(crate) struct ClientHome {
     path: PathBuf,
     uid: u32,
 }
@@ -153,7 +154,7 @@ impl ClientHome {
         Ok(launch)
     }
 
-    fn open(path: &Path, uid: u32) -> Result<Self> {
+    pub(crate) fn open(path: &Path, uid: u32) -> Result<Self> {
         ensure!(path.is_absolute(), "client home must be an absolute path");
         let name = path
             .file_name()
@@ -207,7 +208,7 @@ impl ClientHome {
         Ok(contents)
     }
 
-    fn config(&self) -> Result<ClientConfig> {
+    pub(crate) fn config(&self) -> Result<ClientConfig> {
         let config: ClientConfig = serde_json::from_str(&self.read("client.json", false)?)
             .map_err(|_| anyhow::anyhow!("invalid client.json"))?;
         if let Some(models) = &config.models {
@@ -218,7 +219,7 @@ impl ClientHome {
 }
 
 #[derive(Clone)]
-struct Dispatcher {
+pub(crate) struct Dispatcher {
     origin: String,
     authorization: HeaderValue,
     client: Client,
@@ -322,8 +323,12 @@ impl SandboxStatus {
 }
 
 impl Dispatcher {
-    fn open(home: &ClientHome, config: &ClientConfig) -> Result<Self> {
-        let (origin, client) = dispatcher_client(&config.dispatcher_url)?;
+    pub(crate) fn open(home: &ClientHome, config: &ClientConfig) -> Result<Self> {
+        Self::open_url(home, &config.dispatcher_url)
+    }
+
+    pub(crate) fn open_url(home: &ClientHome, url: &str) -> Result<Self> {
+        let (origin, client) = dispatcher_client(url)?;
         let token = home.read("operator.token", true)?;
         let token = token
             .strip_suffix("\r\n")
@@ -348,7 +353,11 @@ impl Dispatcher {
         })
     }
 
-    fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<Response> {
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub(crate) fn get(&self, path: &str, timeout: Duration) -> reqwest::Result<Response> {
         self.client
             .get(format!("{}{path}", self.origin))
             .header(AUTHORIZATION, self.authorization.clone())
@@ -356,7 +365,7 @@ impl Dispatcher {
             .send()
     }
 
-    fn post(&self, path: &str, body: String) -> reqwest::Result<Response> {
+    pub(crate) fn post(&self, path: &str, body: String) -> reqwest::Result<Response> {
         self.post_with_timeout(path, body, REQUEST_LIMIT)
     }
 
@@ -504,7 +513,7 @@ fn dispatcher_origin(input: &str) -> Result<String> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-enum DispatcherError {
+pub(crate) enum DispatcherError {
     Request(reqwest::Error),
     Status(StatusCode),
     Body,
@@ -560,7 +569,7 @@ impl DispatcherError {
         }
     }
 
-    fn for_operation(self, operation: &str) -> anyhow::Error {
+    pub(crate) fn for_operation(self, operation: &str) -> anyhow::Error {
         match self {
             Self::Request(error) if error.is_timeout() => {
                 anyhow::anyhow!("Dispatcher {operation} timed out")
@@ -588,7 +597,7 @@ impl DispatcherError {
     }
 }
 
-fn read_response<T: DeserializeOwned>(
+pub(crate) fn read_response<T: DeserializeOwned>(
     response: reqwest::Result<Response>,
 ) -> std::result::Result<T, DispatcherError> {
     let response = response.map_err(DispatcherError::Request)?;
@@ -667,7 +676,7 @@ pub(crate) fn valid_repository(repository: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || b"_.-".contains(&ch))
 }
 
-fn write_output(mut stream: impl Write, text: &str) -> io::Result<()> {
+pub(crate) fn write_output(mut stream: impl Write, text: &str) -> io::Result<()> {
     let mut remaining = text;
     while let Some(index) = remaining.find(|ch: char| {
         ch != '\n' && (ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
