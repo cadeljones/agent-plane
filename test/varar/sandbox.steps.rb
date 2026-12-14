@@ -161,6 +161,26 @@ module SandboxSteps
       note: "Needs sandbox suspend/wake with preserved disk and archive/end disk reclamation."
     ),
     Rule.new(
+      id: "SANDBOX-COMMIT-IDENTITY",
+      spec: "spec/5_sandbox.md#commit-identity",
+      sentences: [
+        "A project or project rule may declare `git_author` (`Name <email>`).",
+        "When present, the runtime configures Git inside the sandbox with that author identity, splits the committer identity to the compartment's configured GitHub App committer when one is present, and leaves Git unconfigured when neither the project nor its matching rule declares `git_author`.",
+        "When a workspace belongs to a session with a known harness and model, the runtime installs a Git `prepare-commit-msg` hook that appends a `Co-authored-by:` trailer corresponding to that model and harness unless the commit message already attributes that provider."
+      ],
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/git_identity.rb",
+        "apps/broker/app/services/template_catalog.rb",
+        "apps/broker/app/models/sandbox_lease.rb",
+        "apps/provisioner/app/services/sandbox_lease.rb",
+        "runtime/src/lease.rs",
+        "runtime/src/workspace.rs",
+        "runtime/src/scripts.rs"
+      ],
+      note: "Broker resolves project/rule git_author, compartment GitHub App git_committer, and session model/harness co_author into signed workspace leases; runtime configures split author/committer and prepare-commit-msg hook at guest boot."
+    ),
+    Rule.new(
       id: "SANDBOX-PREVIEW-TUNNELS",
       spec: "spec/5_sandbox.md#preview-tunnels",
       sentences: [

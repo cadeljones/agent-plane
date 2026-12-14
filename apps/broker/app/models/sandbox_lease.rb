@@ -16,8 +16,11 @@ class SandboxLease < ActiveRecord::Base
       "repository" => repository, "cpus" => cpus, "memory_mib" => memory_mib}
     if workspace_id
       token = settings.workspace_token(session_id, sandbox_id, bound_harness_id)
-      claims["workspace"] = {"session_id" => session_id, "resume_from" => resume_from, "id" => workspace_id,
+      workspace_claims = {"session_id" => session_id, "resume_from" => resume_from, "id" => workspace_id,
         "project" => project, "compartment" => compartment, "token_sha256" => Digest::SHA256.hexdigest(token)}
+      git = GitIdentity.for_workspace(settings: settings, lease: self)
+      workspace_claims["git"] = git if git
+      claims["workspace"] = workspace_claims
     else
       claims["command"] = command if command
       claims["snapshot"] = {"project" => project, "compartment" => compartment, "build" => snapshot_build?}

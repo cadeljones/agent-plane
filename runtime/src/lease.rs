@@ -67,6 +67,50 @@ fn valid_scope(project: &str, compartment: &str) -> bool {
         .all(|s| !s.trim().is_empty() && s.len() <= 256)
 }
 
+fn valid_git_field(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= 256
+        && !value.bytes().any(|b| matches!(b, b'<' | b'>' | b'\r' | b'\n' | 0))
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitIdentity {
+    pub name: String,
+    pub email: String,
+}
+
+impl GitIdentity {
+    fn validate(&self) -> bool {
+        valid_git_field(&self.name) && valid_git_field(&self.email)
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<GitIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committer: Option<GitIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub co_author: Option<GitIdentity>,
+}
+
+impl GitConfig {
+    fn validate(&self) -> bool {
+        if self.author.is_none() && self.co_author.is_none() {
+            return false;
+        }
+        if self.committer.is_some() && self.author.is_none() {
+            return false;
+        }
+        self.author.as_ref().is_none_or(GitIdentity::validate)
+            && self.committer.as_ref().is_none_or(GitIdentity::validate)
+            && self.co_author.as_ref().is_none_or(GitIdentity::validate)
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
@@ -76,6 +120,8 @@ pub struct Workspace {
     pub compartment: String,
     pub token_sha256: String,
     pub resume_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitConfig>,
 }
 
 impl Workspace {
@@ -88,6 +134,7 @@ impl Workspace {
                 .token_sha256
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && self.git.as_ref().is_none_or(GitConfig::validate)
             && match &self.resume_from {
                 Some(previous) => {
                     valid_id(previous) && previous != placement && self.id != placement

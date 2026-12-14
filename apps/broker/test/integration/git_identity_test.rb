@@ -1,0 +1,224 @@
+require_relative "../support/placements_test_case"
+require "open3"
+
+class GitIdentityTest < PlacementsTest
+  setup do
+    Connection.delete_all
+    @catalog_dir = Dir.mktmpdir("ap-broker-git-identity-")
+    @rev = init_git_identity_catalog(@catalog_dir)
+    @captured_leases = []
+
+    @provider.stop
+    @provider = LoopbackProvisioner.new do |request|
+      if request.method == "GET"
+        ["200 OK", JSON.generate(sandbox_id: request.path.split("/").last, status: "running")]
+      else
+        claims = payload(request.body.fetch("lease"))
+        @captured_leases << claims
+        ["200 OK", JSON.generate(sandbox_id: claims.fetch("sub"), status: "running")]
+      end
+    end
+
+    @env["BROKER_PROVISIONER_URL"] = @provider.origin
+    @env["BROKER_CATALOG_PATH"] = @catalog_dir
+    @env["BROKER_POLICY_REVISION"] = @rev
+    @env["BROKER_MAX_CPUS"] = "4"
+    @env["BROKER_MAX_MEMORY_MIB"] = "2048"
+    configure
+  end
+
+  teardown do
+    FileUtils.rm_rf(@catalog_dir) if @catalog_dir
+  end
+
+  test "workspace lease includes split author, github app committer, and model/harness co-author" do
+    Connection.create!(
+      name: "speedshop-github",
+      compartment: "speedshop",
+      kind: "github_app",
+      service: "github",
+      metadata: {
+        "app_id" => "12345",
+        "installation_id" => "67890",
+        "git_committer" => "agentplane-for-agentplane[bot] <6205839+agentplane-for-agentplane[bot]@users.noreply.github.com>"
+      }
+    )
+
+    session_id = SecureRandom.hex(16)
+    HarnessLease.create!(
+      operation_id: SecureRandom.hex(16),
+      harness_id: SecureRandom.hex(16),
+      launch_digest: SecureRandom.hex(32),
+      project: "speedshop/agent-plane",
+      compartment: "speedshop",
+      repository: "speedshop/agent-plane",
+      policy_revision: @rev,
+      template: "github",
+      harness: "claude",
+      interface: "stream-json",
+      session_id: session_id,
+      model_id: "claude-sonnet-4-6",
+      runtime_id: @env.fetch("BROKER_RUNTIME_ID"),
+      provisioner_url: @provider.origin,
+      cpus: 1,
+      memory_mib: 1536,
+      status: "running",
+      expires_at: Time.now.to_i + 600
+    )
+
+    submit(custom_workspace_launch(
+      "project" => "speedshop/agent-plane",
+      "compartment" => "speedshop",
+      "repository" => "speedshop/agent-plane",
+      "policy_revision" => @rev,
+      "workspace" => {"session_id" => session_id, "resume_from" => nil}
+    ))
+    assert_response :success
+
+    git = @captured_leases.last.dig("workspace", "git")
+    assert_equal({"name" => "Nate Berkopec", "email" => "nate.berkopec@gmail.com"}, git["author"])
+    assert_equal(
+      {"name" => "agentplane-for-agentplane[bot]", "email" => "6205839+agentplane-for-agentplane[bot]@users.noreply.github.com"},
+      git["committer"]
+    )
+    assert_equal({"name" => "claude-sonnet-4-6 (claude)", "email" => "noreply@anthropic.com"}, git["co_author"])
+  end
+
+  test "declared project inherits git_author from matching rule and derives committer from app_slug and bot_user_id" do
+    Connection.create!(
+      name: "acme-github",
+      compartment: "acme",
+      kind: "github_app",
+      service: "github",
+      metadata: {"app_slug" => "ap-acme", "bot_user_id" => "999001"}
+    )
+
+    session_id = SecureRandom.hex(16)
+    HarnessLease.create!(
+      operation_id: SecureRandom.hex(16),
+      harness_id: SecureRandom.hex(16),
+      launch_digest: SecureRandom.hex(32),
+      project: "acme/web",
+      compartment: "acme",
+      repository: "acme/web",
+      policy_revision: @rev,
+      template: "github",
+      harness: "codex",
+      interface: "rpc",
+      session_id: session_id,
+      model_id: "gpt-5.3-codex",
+      runtime_id: @env.fetch("BROKER_RUNTIME_ID"),
+      provisioner_url: @provider.origin,
+      cpus: 1,
+      memory_mib: 1536,
+      status: "running",
+      expires_at: Time.now.to_i + 600
+    )
+
+    submit(custom_workspace_launch(
+      "project" => "acme/web",
+      "compartment" => "acme",
+      "repository" => "acme/web",
+      "policy_revision" => @rev,
+      "workspace" => {"session_id" => session_id, "resume_from" => nil}
+    ))
+    assert_response :success
+
+    git = @captured_leases.last.dig("workspace", "git")
+    assert_equal({"name" => "Acme Dev", "email" => "dev@acme.example"}, git["author"])
+    assert_equal({"name" => "ap-acme[bot]", "email" => "999001+ap-acme[bot]@users.noreply.github.com"}, git["committer"])
+    assert_equal({"name" => "gpt-5.3-codex (codex)", "email" => "noreply@openai.com"}, git["co_author"])
+  end
+
+  test "leaves git author and committer unconfigured when neither project nor rule sets git_author" do
+    session_id = SecureRandom.hex(16)
+    submit(custom_workspace_launch(
+      "project" => "unconfigured/repo",
+      "compartment" => "oss",
+      "repository" => "unconfigured/repo",
+      "policy_revision" => @rev,
+      "workspace" => {"session_id" => session_id, "resume_from" => nil}
+    ))
+    assert_response :success
+
+    assert_nil @captured_leases.last.dig("workspace", "git")
+  end
+
+  private
+
+  def custom_workspace_launch(overrides = {})
+    now = Time.now.to_i
+    claims = {
+      "aud" => @env.fetch("BROKER_ID"),
+      "jti" => SecureRandom.hex(16),
+      "project" => "speedshop/agent-plane",
+      "compartment" => "speedshop",
+      "policy_revision" => @rev,
+      "iat" => now,
+      "exp" => now + 60,
+      "repository" => "speedshop/agent-plane",
+      "cpus" => 1,
+      "memory_mib" => 512,
+      "lease_seconds" => 60
+    }.merge(overrides)
+    CompactJws.sign(claims, @operator)
+  end
+
+  def init_git_identity_catalog(dir)
+    FileUtils.mkdir_p(File.join(dir, "templates"))
+    File.write(File.join(dir, "projects.yml"), <<~YAML)
+      default_template: github
+
+      project_rules:
+        - owner: speedshop
+          compartment: speedshop
+          inference_policy: unrestricted
+          default_template: github
+          git_author: Nate Berkopec <nate.berkopec@gmail.com>
+        - owner: acme
+          compartment: acme
+          inference_policy: unrestricted
+          default_template: github
+          git_author: Acme Dev <dev@acme.example>
+        - owner: unconfigured
+          compartment: oss
+          inference_policy: unrestricted
+          default_template: github
+
+      projects:
+        - name: acme/web
+          title: Acme Web
+          compartment: acme
+          inference_policy: unrestricted
+          repositories:
+            - url: https://github.com/acme/web.git
+              path: /work/web
+          default_template: github
+    YAML
+
+    File.write(File.join(dir, "templates", "github.yml"), <<~YAML)
+      name: github
+      scope: reusable
+      description: General coding template
+      inference_policy: unrestricted
+      harness: claude
+      default_model: claude-sonnet-4-6
+      model_set:
+        - claude-sonnet-4-6
+        - gpt-5.3-codex
+    YAML
+
+    git(dir, "init", "-q")
+    git(dir, "config", "user.name", "Test")
+    git(dir, "config", "user.email", "test@example.com")
+    git(dir, "add", ".")
+    git(dir, "commit", "-q", "-m", "initial")
+    git(dir, "rev-parse", "HEAD").strip
+  end
+
+  def git(dir, *args)
+    out, err, status = Open3.capture3("git", "-C", dir, *args)
+    raise "git #{args.join(" ")} failed: #{err}" unless status.success?
+    out
+  end
+end

@@ -126,6 +126,31 @@ class SandboxLeaseTest < ActiveSupport::TestCase
     end
   end
 
+  test "validates optional workspace git identity claims" do
+    workspace = {
+      "id" => SANDBOX_ID, "session_id" => "a" * 32, "project" => "speedshop/agent-plane",
+      "compartment" => "speedshop", "token_sha256" => "e" * 64, "resume_from" => nil
+    }
+    valid_git = {
+      "author" => {"name" => "Nate Berkopec", "email" => "nate.berkopec@gmail.com"},
+      "committer" => {"name" => "agentplane-for-agentplane[bot]", "email" => "6205839+agentplane-for-agentplane[bot]@users.noreply.github.com"},
+      "co_author" => {"name" => "claude-sonnet-4-6 (claude)", "email" => "noreply@anthropic.com"}
+    }
+    payload = claims.except("command").merge("workspace" => workspace.merge("git" => valid_git))
+    assert_equal valid_git, verify(sign(payload)).dig("workspace", "git")
+
+    [
+      {},
+      {"committer" => valid_git["committer"]},
+      {"author" => {"name" => "Nate <bad>", "email" => "nate@example.com"}},
+      {"author" => {"name" => "Nate", "email" => ""}},
+      {"author" => valid_git["author"], "extra" => valid_git["author"]}
+    ].each do |bad_git|
+      bad_payload = claims.except("command").merge("workspace" => workspace.merge("git" => bad_git))
+      assert_raises(SandboxLease::Invalid) { verify(sign(bad_payload)) }
+    end
+  end
+
   private
 
   def verify(lease)

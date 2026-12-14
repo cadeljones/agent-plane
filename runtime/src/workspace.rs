@@ -432,8 +432,59 @@ printf '%s\n' "$new""#,
                 self.hook(crate::scripts::DEFAULT_SETUP_PATH).await?;
             }
         }
+        if let Some(git) = space.git.as_ref() {
+            self.configure_git(git).await?;
+        }
         self.start_services().await?;
         self.hook(crate::scripts::DEFAULT_RESUME_PATH).await
+    }
+
+    async fn configure_git(&self, git: &crate::lease::GitConfig) -> Result<()> {
+        let author_name = git.author.as_ref().map(|a| a.name.as_str()).unwrap_or("");
+        let author_email = git.author.as_ref().map(|a| a.email.as_str()).unwrap_or("");
+        let committer_name = git
+            .committer
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .unwrap_or("");
+        let committer_email = git
+            .committer
+            .as_ref()
+            .map(|c| c.email.as_str())
+            .unwrap_or("");
+        let co_author_name = git
+            .co_author
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .unwrap_or("");
+        let co_author_email = git
+            .co_author
+            .as_ref()
+            .map(|c| c.email.as_str())
+            .unwrap_or("");
+
+        let result = self
+            .exec(
+                REPO,
+                &[
+                    "/bin/sh",
+                    "-ec",
+                    crate::scripts::git_identity_bootstrap(),
+                    "sh",
+                    "--system",
+                    crate::scripts::DEFAULT_GIT_HOOKS_DIR,
+                    author_name,
+                    author_email,
+                    committer_name,
+                    committer_email,
+                    co_author_name,
+                    co_author_email,
+                ],
+                vec![],
+            )
+            .await?;
+        ensure!(result.exit_code == 0, "git identity configuration failed");
+        Ok(())
     }
 
     async fn start_services(&self) -> Result<()> {
