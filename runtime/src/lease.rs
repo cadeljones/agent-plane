@@ -28,6 +28,12 @@ pub struct Lease {
     pub snapshot: Option<Snapshot>,
     pub cpus: u8,
     pub memory_mib: u32,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub scratch_git_url: Option<String>,
+    #[serde(default)]
+    pub git_ref: Option<String>,
 }
 
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -86,6 +92,15 @@ impl GitIdentity {
     }
 }
 
+fn valid_stand_in_token(value: &str) -> bool {
+    value.starts_with("ap_si_")
+        && value.len() > "ap_si_".len()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GitConfig {
@@ -95,11 +110,13 @@ pub struct GitConfig {
     pub committer: Option<GitIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub co_author: Option<GitIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in_token: Option<String>,
 }
 
 impl GitConfig {
     fn validate(&self) -> bool {
-        if self.author.is_none() && self.co_author.is_none() {
+        if self.author.is_none() && self.co_author.is_none() && self.stand_in_token.is_none() {
             return false;
         }
         if self.committer.is_some() && self.author.is_none() {
@@ -108,7 +125,40 @@ impl GitConfig {
         self.author.as_ref().is_none_or(GitIdentity::validate)
             && self.committer.as_ref().is_none_or(GitIdentity::validate)
             && self.co_author.as_ref().is_none_or(GitIdentity::validate)
+            && self
+                .stand_in_token
+                .as_deref()
+                .is_none_or(valid_stand_in_token)
     }
+}
+
+fn valid_artifact_glob(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('\\')
+        && !trimmed.contains('\0')
+        && !trimmed.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn valid_scratch_git_url(url: &str) -> bool {
+    !url.is_empty()
+        && url.len() <= 1024
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+fn valid_git_ref(git_ref: &str) -> bool {
+    !git_ref.is_empty()
+        && git_ref.len() <= 256
+        && !git_ref.contains("..")
+        && !git_ref.starts_with('/')
+        && !git_ref
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -122,6 +172,12 @@ pub struct Workspace {
     pub resume_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_git_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
 }
 
 impl Workspace {
@@ -135,6 +191,12 @@ impl Workspace {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             && self.git.as_ref().is_none_or(GitConfig::validate)
+            && self.artifacts.iter().all(|p| valid_artifact_glob(p))
+            && self
+                .scratch_git_url
+                .as_deref()
+                .is_none_or(valid_scratch_git_url)
+            && self.git_ref.as_deref().is_none_or(valid_git_ref)
             && match &self.resume_from {
                 Some(previous) => {
                     valid_id(previous) && previous != placement && self.id != placement
@@ -262,6 +324,21 @@ impl Lease {
                     _ => false,
                 },
             "expected one command, workspace or snapshot build"
+        );
+        ensure!(
+            lease.artifacts.iter().all(|p| valid_artifact_glob(p)),
+            "invalid artifacts"
+        );
+        ensure!(
+            lease
+                .scratch_git_url
+                .as_deref()
+                .is_none_or(valid_scratch_git_url),
+            "invalid scratch git url"
+        );
+        ensure!(
+            lease.git_ref.as_deref().is_none_or(valid_git_ref),
+            "invalid git ref"
         );
         wait_for_issue(lease.iat).await?;
         Ok(lease)

@@ -19,9 +19,9 @@ For example, a chatbot needs only harness placement. A coding session with a wor
 - Starting or waking a session sandbox draws on the session's compute grant, even when the dispatcher arranges the initial allocation before the harness starts. Standalone work uses its own verified launch.
 - Service grants for suspension, cancellation and cleanup are confined to the recorded resources. They survive session closure for cleanup but cannot start work. Retries cannot duplicate resources.
 
-A session can also invoke the sandbox compute tool through the MCP gateway. The broker reserves capacity and authorizes the allocation under the calling session, not the gateway. It reports the operation and its outcome to the dispatcher for tracking.
+Sandbox compute is a capability provided by the [provisioner](3_provisioner.md#sandbox-compute-tools) and reached through the MCP gateway under the calling session's compute grant. When the broker authorizes sandbox creation for a session, it mints the new sandbox's identity parented to that session's identity (within the template's sandbox grants or a narrower subset), so closing or revoking the session automatically invalidates every sandbox identity it spawned.
 
-The provider owns placement and reports resource state. The broker owns authorization, not scheduling. Tool calls to a running sandbox still go directly to its endpoint.
+The provider owns placement, artifact capture, and resource state. The broker owns authorization, not scheduling.
 
 ## Identities
 
@@ -71,8 +71,8 @@ A template declares a grant policy classifying each tool or capability as `grant
 ```yaml
 grants:
   sandbox:
-    granted: {cpu: 2, memory: 4GiB, surfaces: [owned]}
-    requestable: {cpu: 16, memory: 32GiB, surfaces: [owned, elastic]}
+    granted: {cpu: 2, memory: 4GiB, features: [linux], surfaces: [owned], max_concurrent: 2}
+    requestable: {cpu: 16, memory: 32GiB, features: [linux, xcode, cuda], surfaces: [owned, elastic], max_concurrent: 8}
   env:
     GH_TOKEN:
       connection: acme-github

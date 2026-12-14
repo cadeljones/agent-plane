@@ -36,7 +36,7 @@ Deciding an access request also trusts:
 
 Notification services only say that a request is waiting. They are trusted with nothing but its metadata.
 
-The broker verifies launch authority and policy independently of the dispatcher. Catalog reviewers are trusted to choose policy within operator-set compartment ceilings, not to change those ceilings. The following components are assumed compromisable: the dispatcher, the provisioner, the MCP and model gateways, harness hosts, sandboxes and the compute surfaces that run them.
+The broker verifies launch authority and policy independently of the dispatcher. Catalog reviewers are trusted to choose policy within operator-set compartment ceilings, not to change those ceilings. The following components are assumed compromisable: the dispatcher, the provisioner, the MCP, model and preview gateways, harness hosts, sandboxes and the compute surfaces that run them.
 
 A harness is trusted to carry out the agent's requests only as tool calls, and to keep its identity out of the sandbox. A harness that does not, through a malicious release or a bug, can do whatever its session's grants allow, and no more.
 
@@ -68,7 +68,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Grants and sessions
 
-4. Each session has its own identity, held by its harness, and each sandbox has its own identity. A session starts with its own grants. Each sandbox gets only the template's sandbox grants or a narrower subset. A session without a sandbox has no sandbox identity. A sandbox's identity is closed when that sandbox suspends, ends, fails to start, or its parent session suspends or ends, and a session's identity is closed when the session suspends, ends, or fails to launch. An identity is also closed when its holder is replaced; waking a suspended session opens fresh identities. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
+4. Each session has its own identity, held by its harness, and each sandbox has its own identity, parented to its session's identity when spawned by a session. A session starts with its own grants. Each sandbox gets only the template's sandbox grants or a narrower subset. A session without a sandbox has no sandbox identity. A sandbox's identity is closed when that sandbox suspends, ends, fails to start, or its parent session suspends or ends, and closing or revoking a session's identity automatically invalidates every child sandbox identity it spawned. An identity is also closed when its holder is replaced; waking a suspended session opens fresh identities. A closed identity is refused within one minute. A session has no maximum lifetime, so neither do its identities.
 5. A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool.
 6. The broker binds each launch to an independently authorized project, compartment and policy revision. A compromised dispatcher cannot substitute a policy, mint grants or replay a launch. Concurrent leases cannot exceed authorized capacity, even across identity changes.
 7. A session's grants, and each sandbox's grants, reach only their own compartment.
@@ -94,7 +94,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 
 ### Isolation
 
-21. A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials. A snapshot is saved only after its build sandbox's identity is closed, starts sandboxes only in its own project, and is as hostile as the code that built it. A suspended sandbox's saved disk holds no live identity, is as hostile as a running sandbox, and is never mounted outside its own session.
+21. A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials. Artifacts captured from a sandbox before teardown and ephemeral scratch Git snapshots are scoped strictly to the owning session and compartment and treated by the harness as untrusted data without mounting filesystems across sandboxes. A snapshot is saved only after its build sandbox's identity is closed, starts sandboxes only in its own project, and is as hostile as the code that built it. A suspended sandbox's saved disk holds no live identity, is as hostile as a running sandbox, and is never mounted outside its own session.
 22. Untrusted code runs only in sandboxes. The plane's harness hosts, the access broker and the host that runs it never run a repository's code, a command the agent chooses, or an unvetted dependency. A harness treats everything the sandbox returns as data.
 
 ### Network
@@ -111,7 +111,7 @@ Each promise holds even when every untrusted component is compromised, unless it
 ### Clients
 
 28. Each client signs in as one operator.
-29. Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute. The dispatcher also ends those sessions and sandboxes, but only the loss of access is guaranteed, because a compromised provisioner or compute surface can keep a sandbox or hosted harness running.
+29. Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute. It also invalidates any active preview tunnels and preview browser sessions that operator or device opened within one minute. The dispatcher also ends those sessions and sandboxes, but only the loss of access is guaranteed, because a compromised provisioner or compute surface can keep a sandbox or hosted harness running.
 
 ## Deployment and exposure boundaries
 
@@ -122,12 +122,12 @@ agent-plane separates strictly internal listeners from listeners intended to be 
 | `access broker` API, `provisioner`, `runtime`, `model` and `MCP` gateways, `ap daemon` | Strictly internal: private `0600` Unix sockets on a laptop, or VPC / cluster-internal mTLS only on Kubernetes and Nomad | Never `0.0.0.0` on a laptop; never on a client ingress or the public internet | Private `0700` home directory locally; cluster-internal mTLS and firewall / `NetworkPolicy` isolation on clusters |
 | `access broker` operator UI | Operators only: loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet; never the same origin or ingress as `dispatcher` or `preview` | Private network + HTTPS + enrolled WebAuthn hardware authenticator |
 | `dispatcher` (session API and pane tunnel) | Clients only: Unix socket or loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet directly without an authenticating edge | HTTPS + operator sign-in + Ed25519-signed launches |
-| `preview` gateway | Intentionally browser-facing: loopback on a laptop, or behind an operator-managed HTTPS reverse proxy | Never on the same root domain or origin as the `access broker` operator UI or `dispatcher` | Dedicated wildcard domain (for example `*.preview.example.com`) for origin isolation, plus operator-provided browser auth (such as Cloudflare Access, Tailscale, or SSO reverse proxy), TLS termination, and rate limiting |
+| `preview` gateway | Intentionally browser-facing: loopback on a laptop, or behind an operator-managed HTTPS reverse proxy | Never on the same root domain or origin as the `access broker` operator UI or `dispatcher` | Dedicated wildcard domain (for example `*.preview.example.com`) for origin isolation, built-in Ed25519 challenge-response login (`ap preview login`), and edge TLS termination, rate limiting, and optional edge SSO (such as Cloudflare Access, Tailscale, or SSO reverse proxy) |
 | Inbound webhooks and channel adapters *(when enabled)* | Public HTTPS behind a reverse proxy | Never directly on `dispatcher` without signature checks | Upstream HMAC / Ed25519 signature verification, replay fencing, and explicit project/template allowlist |
 
 On a single machine, nothing in agent-plane binds to `0.0.0.0` by default; all local listeners use `0600` Unix sockets or `127.0.0.1` inside a `0700` appliance directory.
 
-On clusters, agent-plane assumes a private network perimeter (VPC, VPN, or tailnet) and an operator-managed edge proxy for any browser- or internet-facing surface. Browser authentication for previews, public TLS termination, and DDoS / rate limiting belong at the operator's edge (such as Cloudflare Access, Tailscale, or nginx), not inside agent-plane. Because preview URLs serve untrusted code from sandboxes, they must always live on a separate origin from the `access broker` operator UI.
+On clusters, agent-plane assumes a private network perimeter (VPC, VPN, or tailnet) and an operator-managed edge proxy for any browser- or internet-facing surface. Public TLS termination, DDoS / rate limiting, and optional edge SSO (such as Cloudflare Access, Tailscale, or nginx) belong at the operator's edge, complementing the preview gateway's built-in Ed25519 challenge-response login (`ap preview login`). Because preview URLs serve untrusted code from sandboxes, they must always live on a separate origin from the `access broker` operator UI and `dispatcher`.
 
 ## Out of scope
 
