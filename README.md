@@ -35,35 +35,33 @@ In agent-plane, an agent is defined by its **template**, which is a single file 
 
 ```yaml
 name: web-app-dev
-project: acme/web-app
-repositories: [github.com/acme/web-app]
+project: acme/web-app                      # isolates secrets and grants to the acme compartment
+repositories: [github.com/acme/web-app]    # checked out into the sandbox automatically
 
-harnesses: [claude, pi, codex]
+harnesses: [claude, pi, codex]             # any of these coding agents can run this template
 inference:
-  routes: [daves-claude-sub, acme-openai]
+  routes: [daves-claude-sub, acme-openai]  # LLM subscriptions or API keys held by the access broker
   default: {model: astra-6.3, thinking: medium}
-  models: ["*"]
+  models: ["*"]                            # allow any model those routes provide
 
 grants:
-  sandbox:
+  sandbox:                                 # compute the agent can use, and where it runs
     granted: {cpu: 2, memory: 4GiB, surfaces: [homelab]}
-    requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]}
+    requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]} # asks an operator to scale or burst to cloud
   env:
-    GH_TOKEN:
+    GH_TOKEN:                              # sandbox gets a stand-in; real short-lived token is swapped in on egress
       connection: acme-github
       repositories: [acme/web-app]
       permissions: {contents: write, pull_requests: write}
-  mcp:
+  mcp:                                     # MCP tools exposed through the gateway; omitted tools are forbidden
     sentry:
-      connection: acme-sentry
-      granted: [list_issues]
-      requestable: [resolve_issue]
+      connection: acme-sentry              # named OAuth or API-key connection held by the access broker
+      granted: [list_issues]               # allowed automatically
+      requestable: [resolve_issue]         # asks an operator to approve
     linear:
       connection: acme-linear
       granted: [list_issues, create_comment]
 ```
-
-This session starts with all its `granted` compute in one sandbox on `homelab`. It may ask an operator to scale up to 16 CPUs and 32 GiB or burst onto `daytona`. See [grant policies](spec/6_capabilities.md#grant-policies).
 
 Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a webhook) can launch a session using this template.
 
