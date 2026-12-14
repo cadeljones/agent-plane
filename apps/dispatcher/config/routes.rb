@@ -15,6 +15,10 @@ Rails.application.routes.draw do
       post :pane, on: :member
     end
 
+    resources :projects, only: :index do
+      post :resolve, on: :collection
+    end
+
     resources :sandboxes, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do
       post :suspend, on: :member
       post :archive, on: :member

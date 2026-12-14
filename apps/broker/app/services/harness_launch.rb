@@ -12,7 +12,7 @@ class HarnessLaunch
   end
 
   def call(token)
-    claims = verify(token, "ap-host+jwt", [CLAIMS, ON_DEMAND], 300)
+    claims = verify(token, "ap-host+jwt", [CLAIMS, ON_DEMAND], 300, allow_template: true)
     harness, interface, model = claims.values_at("harness", "interface", "model_id")
     seconds = claims["lease_seconds"]
     unless INTERFACES[harness]&.include?(interface) && model && @settings.models[harness] == model &&
@@ -62,14 +62,26 @@ class HarnessLaunch
     value.is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(value)
   end
 
-  def verify(token, type, keys, window)
+  def verify(token, type, keys, window, allow_template: false)
     claims = CompactJws.verify(token, @settings.operator_key, type: type)
-    unless claims.is_a?(Hash) && keys.include?(claims.keys.sort) && id?(claims["session_id"]) &&
-        claims.values_at("aud", "project", "compartment", "policy_revision", "repository") ==
-          [@settings.broker_id, @settings.project, @settings.compartment, @settings.policy_revision, @settings.repository] &&
+    claim_keys = if claims.is_a?(Hash)
+      (allow_template ? (claims.keys - %w[template]) : claims.keys).sort
+    end
+    unless claims.is_a?(Hash) && keys.include?(claim_keys) && id?(claims["session_id"]) &&
+        (!claims.key?("template") || (allow_template && claims["template"].is_a?(String) && !claims["template"].strip.empty?)) &&
+        claims["aud"] == @settings.broker_id &&
         claims["iat"].is_a?(Integer) && claims["exp"].is_a?(Integer) && (1..window).cover?(claims["exp"] - claims["iat"])
       raise LaunchAuthorization::Invalid
     end
+    @settings.authorize_catalog_binding!(
+      project: claims["project"],
+      compartment: claims["compartment"],
+      policy_revision: claims["policy_revision"],
+      repository: claims["repository"],
+      template: claims["template"],
+      harness: claims["harness"],
+      model_id: claims["model_id"]
+    )
     claims
   rescue CompactJws::Invalid
     raise LaunchAuthorization::Invalid

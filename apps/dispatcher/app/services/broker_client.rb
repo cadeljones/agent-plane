@@ -17,7 +17,7 @@ class BrokerClient
     400 => %w[invalid_request],
     401 => %w[unauthorized],
     403 => %w[launch_not_authorized],
-    409 => %w[operation_conflict capacity_exhausted],
+    409 => %w[operation_conflict capacity_exhausted catalog_revision_superseded],
     502 => %w[provisioner_unconfirmed]
   }.freeze
 

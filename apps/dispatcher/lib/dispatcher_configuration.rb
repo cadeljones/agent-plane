@@ -7,7 +7,7 @@ class DispatcherConfiguration
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
   REPOSITORY = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9_.-]{1,100}\z/
 
-  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key
+  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key, :catalog
 
   def initialize(env)
     @operator_token = token(env, "DISPATCHER_OPERATOR_TOKEN")
@@ -32,6 +32,10 @@ class DispatcherConfiguration
       raise ArgumentError, "DISPATCHER_REPOSITORY must be a public GitHub owner/repo"
     end
     @operator_public_key = read_operator_key(required(env, "DISPATCHER_OPERATOR_PUBLIC_KEY_FILE"))
+    if env.key?("DISPATCHER_CATALOG_PATH")
+      @catalog = TemplateCatalog.load(required(env, "DISPATCHER_CATALOG_PATH"),
+        revision: @launch_bindings.fetch("policy_revision"))
+    end
     freeze
   end
 

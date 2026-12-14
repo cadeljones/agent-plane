@@ -8,9 +8,13 @@ class HarnessLease < ActiveRecord::Base
   }.freeze
 
   def self.authorized(settings)
-    where(project: settings.project, compartment: settings.compartment,
-      policy_revision: settings.policy_revision, repository: settings.repository,
-      runtime_id: settings.runtime_id, provisioner_url: settings.provisioner_uri.to_s)
+    scope = where(runtime_id: settings.runtime_id, provisioner_url: settings.provisioner_uri.to_s)
+    if settings.catalog
+      scope.where(policy_revision: settings.catalog.accepted_revisions)
+    else
+      scope.where(project: settings.project, compartment: settings.compartment,
+        policy_revision: settings.policy_revision, repository: settings.repository)
+    end
   end
 
   def self.expire_due!(now = Time.now.to_i)

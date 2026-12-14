@@ -11,7 +11,7 @@ class BrokerSettings
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
   attr_reader :preview_token, :host_key, :models, :gateway_token, :inference, :request_limit
-  attr_reader :broker_id, :project, :compartment, :policy_revision, :repository,
+  attr_reader :broker_id, :project, :compartment, :policy_revision, :repository, :catalog,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key, :nomad_dispatch
 
@@ -76,6 +76,34 @@ class BrokerSettings
     @operator_key = read_key(env, "BROKER_OPERATOR_PUBLIC_KEY_FILE", private_key: false)
     @lease_key = read_key(env, "BROKER_LEASE_PRIVATE_KEY_FILE", private_key: true)
     raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
+    if env.key?("BROKER_CATALOG_PATH")
+      @catalog = TemplateCatalog.load(required(env, "BROKER_CATALOG_PATH"), revision: @policy_revision)
+    end
+  end
+
+  def authorize_catalog_binding!(project:, compartment:, policy_revision:, repository:, template: nil, harness: nil, model_id: nil)
+    unless @catalog
+      unless [project, compartment, policy_revision, repository] == [@project, @compartment, @policy_revision, @repository] && template.nil?
+        raise LaunchAuthorization::Invalid
+      end
+      return nil
+    end
+
+    unless @catalog.current_revision?(policy_revision)
+      raise TemplateCatalog::SupersededRevision if @catalog.superseded_revision?(policy_revision)
+      raise LaunchAuthorization::Invalid
+    end
+
+    @catalog.verify_binding!(
+      project: project,
+      compartment: compartment,
+      repository: repository,
+      template: template,
+      harness: harness,
+      model_id: model_id
+    )
+  rescue TemplateCatalog::InvalidBinding
+    raise LaunchAuthorization::Invalid
   end
 
   def preview_identity
