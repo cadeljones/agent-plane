@@ -29,7 +29,7 @@ mod preview;
 mod session;
 mod workspace;
 pub use preview::{Preview, preview, validate_preview_origin};
-pub use session::{SessionCommand, session};
+pub use session::{SessionCommand, launch_ergonomic, session};
 pub use workspace::{Workspace, workspace};
 
 const SANDBOXES: &str = "/v1/sandboxes";
@@ -41,7 +41,7 @@ const MAX_POLL_RETRIES: u8 = 5;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const SMALL_OBJECT_BYTES: u64 = 4 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
     dispatcher_url: String,

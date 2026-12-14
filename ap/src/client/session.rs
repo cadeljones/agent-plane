@@ -32,6 +32,8 @@ const MAX_RESUME_INPUT_BYTES: usize = 32;
 enum Harness {
     Pi,
     Claude,
+    Codex,
+    Agy,
 }
 
 impl Harness {
@@ -39,6 +41,18 @@ impl Harness {
         match self {
             Self::Pi => "pi",
             Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn parse_ergonomic(value: &str) -> Result<Self> {
+        match value {
+            "pi" => Ok(Self::Pi),
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
+            _ => bail!("unsupported harness '{value}'"),
         }
     }
 }
@@ -792,11 +806,27 @@ fn submit_pending(
     Ok(receipt)
 }
 
+#[derive(Default)]
+struct LaunchExtras<'a> {
+    template: Option<&'a str>,
+    args: &'a [String],
+}
+
 fn launch(
     home: &ClientHome,
     config: &ClientConfig,
     dispatcher: &Dispatcher,
     placement: Placement,
+) -> Result<HostedSession> {
+    launch_with_extras(home, config, dispatcher, placement, LaunchExtras::default())
+}
+
+fn launch_with_extras(
+    home: &ClientHome,
+    config: &ClientConfig,
+    dispatcher: &Dispatcher,
+    placement: Placement,
+    extras: LaunchExtras<'_>,
 ) -> Result<HostedSession> {
     let id = &placement.session_id;
     placement.validate(id)?;
@@ -810,6 +840,12 @@ fn launch(
     claims["harness"] = json!(placement.selection.harness);
     claims["interface"] = json!(placement.selection.interface);
     claims["model_id"] = json!(placement.selection.model_id);
+    if let Some(template) = extras.template {
+        claims["template"] = json!(template);
+    }
+    if !extras.args.is_empty() {
+        claims["args"] = json!(extras.args);
+    }
     claims["jti"] = json!(Uuid::new_v4().simple().to_string());
     claims["lease_seconds"] = json!(LEASE_SECONDS);
     let token = home.sign(claims, "ap-host+jwt")?;
@@ -1174,6 +1210,172 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         receipt.harness_id,
         mode,
         attachment == Attachment::Fresh,
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn find_last_session(dispatcher: &Dispatcher, harness: Harness) -> Result<Option<HostedSession>> {
+    let mut last = None;
+    visit_sessions(dispatcher, |record| {
+        if record.placement.selection.interface == Interface::Tui
+            && record.placement.selection.harness == harness
+        {
+            last = Some(record);
+        }
+        Ok(())
+    })?;
+    Ok(last)
+}
+
+pub fn launch_ergonomic(
+    home: &Path,
+    uid: u32,
+    request: crate::ergonomics::ResolvedLaunch,
+) -> Result<ExitCode> {
+    let plane_home = crate::ergonomics::resolve_plane_home(home, uid, request.plane.as_deref())?;
+    let home = ClientHome::open(&plane_home, uid)?;
+    let mut config = home.config()?;
+    if request.repository == crate::ergonomics::SCRATCH_PROJECT {
+        config.project = crate::ergonomics::SCRATCH_PROJECT.to_owned();
+        config.repository = crate::ergonomics::SCRATCH_PROJECT.to_owned();
+    } else if request.repository != config.repository {
+        if valid_repository(&request.repository) {
+            config.repository = request.repository.clone();
+        } else {
+            config.project = request.repository.clone();
+        }
+    }
+
+    let harness = Harness::parse_ergonomic(&request.harness)?;
+    let dispatcher = Dispatcher::open(&home, &config)?;
+
+    if request.continue_session {
+        let Some(last) = find_last_session(&dispatcher, harness)? else {
+            bail!(
+                "no previous {} session found to continue for {}; omit --continue to start a new session",
+                harness.name(),
+                request.repository
+            );
+        };
+        let id = last.placement.session_id.clone();
+        writeln!(io::stderr().lock(), "Session: {id}")?;
+        let lock = lock_pending(
+            &home,
+            &format!("session-{id}.lock"),
+            "hosted session operation",
+        )?;
+        let (mut receipt, attachment) = resume(
+            &home,
+            &config,
+            &dispatcher,
+            &id,
+            Some(Interface::Tui),
+            Some(&last),
+        )?;
+        receipt
+            .placement
+            .selection
+            .require_interface(Some(Interface::Tui))?;
+        receipt.report()?;
+        if attachment != Attachment::Live {
+            receipt = wait_harness(
+                &dispatcher,
+                receipt,
+                |status| status == Status::Starting,
+                WAIT_LIMIT,
+            )?;
+        }
+        ensure!(
+            receipt.status == Status::Running,
+            "harness {} is {}; use ap resume {id} to reconnect or wake it",
+            receipt.harness_id,
+            receipt.status.name()
+        );
+        if attachment != Attachment::Fresh
+            && let Some(prior) = receipt.placement.sandbox_id.as_deref()
+        {
+            hosted_workspace(&home, &config, &dispatcher, &id, Some(prior))?;
+        }
+        drop(lock);
+        pane::attach(
+            dispatcher,
+            format!("{SESSIONS}/{id}/pane"),
+            receipt.harness_id,
+            pane::Mode::Tui,
+            attachment == Attachment::Fresh,
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let model_id = match request.model {
+        Some(model) => model,
+        None => configured_model(&config, harness)?.to_owned(),
+    };
+    let selection = Selection {
+        harness,
+        interface: Interface::Tui,
+        model_id,
+    };
+    selection.validate()?;
+    config.validate_bindings()?;
+    selection.terminal()?;
+
+    let id = Uuid::new_v4().simple().to_string();
+    writeln!(io::stderr().lock(), "Session: {id}")?;
+    let lock = lock_pending(
+        &home,
+        &format!("session-{id}.lock"),
+        "hosted session operation",
+    )?;
+    save_pending(
+        &home,
+        &pending_name(&id),
+        &PendingSession {
+            dispatcher_url: config.dispatcher_url.clone(),
+            stage: Stage::Start {
+                on_demand: true,
+                bindings: config.launch_bindings(),
+                selection: selection.clone(),
+            },
+        },
+        false,
+    )?;
+    let mut receipt = launch_with_extras(
+        &home,
+        &config,
+        &dispatcher,
+        Placement {
+            session_id: id.clone(),
+            selection,
+            sandbox_id: None,
+            workspace_seconds: Some(LEASE_SECONDS),
+            resume_from: None,
+        },
+        LaunchExtras {
+            template: request.template.as_deref(),
+            args: &request.extra_args,
+        },
+    )?;
+    receipt.report()?;
+    receipt = wait_harness(
+        &dispatcher,
+        receipt,
+        |status| status == Status::Starting,
+        WAIT_LIMIT,
+    )?;
+    ensure!(
+        receipt.status == Status::Running,
+        "harness {} is {}; use ap resume {id} to reconnect or wake it",
+        receipt.harness_id,
+        receipt.status.name()
+    );
+    drop(lock);
+    pane::attach(
+        dispatcher,
+        format!("{SESSIONS}/{id}/pane"),
+        receipt.harness_id,
+        pane::Mode::Tui,
+        true,
     )?;
     Ok(ExitCode::SUCCESS)
 }
