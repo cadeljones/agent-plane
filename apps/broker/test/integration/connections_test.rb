@@ -1,4 +1,4 @@
-require_relative "../support/placements_test"
+require_relative "../support/placements_test_case"
 
 class ConnectionsTest < PlacementsTest
   setup do
@@ -174,5 +174,79 @@ class ConnectionsTest < PlacementsTest
     # Unknown connection returns 404
     post "/v1/connections/nonexistent/revoke", headers: headers
     assert_error 404, "unknown_connection"
+  end
+
+  test "supports all allowed connection kinds and enforces model, schema, and resolution invariants" do
+    Connection::KINDS.each_with_index do |kind, idx|
+      raw_secret = "super-secret-value-#{idx}"
+      post "/v1/connections",
+        params: JSON.generate(
+          name: "acme-#{kind.tr("_", "-")}-#{idx}",
+          kind: kind,
+          service: "github",
+          metadata: {"installation_id" => 100 + idx},
+          secret: raw_secret
+        ),
+        headers: headers
+      assert_response :created
+      conn = Connection.find_by!(name: "acme-#{kind.tr("_", "-")}-#{idx}")
+      assert conn.active?
+      refute conn.revoked?
+      assert_equal Digest::SHA256.hexdigest(raw_secret), conn.secret_digest
+      serialized = JSON.generate(conn.as_json)
+      refute_includes serialized, raw_secret
+      refute_includes serialized, conn.secret_digest
+    end
+
+    ["", "Acme-GitHub", "acme_github", "-acme", "acme-", "acme--github", "acme github", "a" * 65].each do |bad_name|
+      post "/v1/connections",
+        params: JSON.generate(name: bad_name, kind: "oauth", service: "linear"),
+        headers: headers
+      assert_error 422, "invalid_connection"
+    end
+
+    ["", "api_key", "personal_token", "OAUTH", "basic"].each do |bad_kind|
+      post "/v1/connections",
+        params: JSON.generate(name: "bad-kind", kind: bad_kind, service: "sentry"),
+        headers: headers
+      assert_error 422, "invalid_connection"
+    end
+
+    ["", "Sentry API!"].each do |bad_service|
+      post "/v1/connections",
+        params: JSON.generate(name: "acme-sentry", kind: "static_token", service: bad_service),
+        headers: headers
+      assert_error 422, "invalid_connection"
+    end
+
+    post "/v1/connections",
+      params: JSON.generate(name: "acme-linear-meta", kind: "oauth", service: "linear", metadata: ["not", "a", "hash"]),
+      headers: headers
+    assert_error 422, "invalid_connection"
+
+    missing_compartment = Connection.new(name: "acme-sentry", compartment: "  ", kind: "static_token", service: "sentry")
+    refute missing_compartment.valid?
+    assert_includes missing_compartment.errors.attribute_names, :compartment
+
+    bad_json = Connection.new(name: "acme-linear", compartment: "lab", kind: "oauth", service: "linear", metadata_json: "{broken")
+    refute bad_json.valid?
+    assert_includes bad_json.errors.attribute_names, :metadata_json
+
+    db_check_conn = Connection.new(name: "db-check-kind", compartment: "lab", kind: "personal_token", service: "sentry")
+    assert_raises(ActiveRecord::StatementInvalid) { db_check_conn.save!(validate: false) }
+
+    lab_conn = Connection.create!(name: "resolve-lab", compartment: "lab", kind: "github_app", service: "github")
+    other_conn = Connection.create!(name: "resolve-prod", compartment: "prod", kind: "github_app", service: "github")
+    assert_equal lab_conn, Connection.resolve!(name: "resolve-lab", compartment: "lab")
+    assert_raises(Connection::NotFound) { Connection.resolve!(name: "resolve-lab", compartment: "prod") }
+    assert_raises(Connection::NotFound) { Connection.resolve!(name: "resolve-prod", compartment: "lab") }
+    assert_raises(Connection::NotFound) { Connection.resolve!(name: "does-not-exist", compartment: "lab") }
+    assert_raises(Connection::NotFound) { Connection.resolve!(name: "", compartment: "lab") }
+    assert_raises(Connection::NotFound) { Connection.resolve!(name: "resolve-lab", compartment: "") }
+
+    lab_conn.revoke!
+    refute_includes Connection.active.to_a, lab_conn
+    assert_raises(Connection::NotFound) { Connection.resolve!(name: "resolve-lab", compartment: "lab") }
+    assert_equal other_conn, Connection.resolve!(name: "resolve-prod", compartment: "prod")
   end
 end

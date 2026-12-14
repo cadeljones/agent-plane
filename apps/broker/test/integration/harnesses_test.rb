@@ -1,5 +1,5 @@
 require "rake"
-require_relative "../support/placements_test"
+require_relative "../support/placements_test_case"
 
 class HarnessesTest < PlacementsTest
   setup do
