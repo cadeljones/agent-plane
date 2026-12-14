@@ -36,6 +36,10 @@ A set of projects whose confidential information and grants are kept apart from 
 
 A source of compute for sandboxes and hosted harnesses: a single host, a cluster scheduler (such as Nomad or Kubernetes) that may also run other workloads, or an elastic cloud provider (such as Modal or Fly). Each compute surface supports one or more sandbox runtimes and advertises its tier (`owned` or `elastic`).
 
+**Connection**
+
+A named link to an upstream account or installation managed by the access broker (for example `acme-github`, `acme-sentry`, or `acme-linear`), scoped to a compartment and backed by whatever authentication that service uses—OAuth, a GitHub App installation, or a static API token. Templates reference connections by name without knowing how they authenticate.
+
 **Credential**
 
 An upstream secret, such as an API key, token, SSH key, or database password. Only the access broker holds credentials.

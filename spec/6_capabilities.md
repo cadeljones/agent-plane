@@ -54,7 +54,7 @@ Enrolling or revoking a hardware authenticator in the access broker requires a f
 
 A grant names one capability and its scope as narrowly as the service allows, such as one repository, one MCP toolkit tool set, a read-only database role, or one inference provider. It may expire. A sandbox's grants end within one minute of that sandbox ending (or its session ending), and a session's grants end within one minute of the session ending. When a harness or sandbox is replaced, its grants move to its new identity, including grants from approved access requests.
 
-For credentialed access a grant is normally brokered: the credential stays with the access broker. A brokered sandbox grant may name an environment variable; the sandbox then gets a stand-in there, such as `GH_TOKEN`, so tools such as `git` and `gh` work unchanged. The sandbox's upstream traffic for that capability passes through the broker, which verifies the active sandbox identity, swaps the stand-in for the real credential on egress, and records the request.
+For credentialed access a grant is normally brokered: the credential stays with the access broker, and the template references a named connection in the project's compartment (backed by OAuth, a GitHub App installation, or a static token). A brokered sandbox grant in `grants.env` maps an environment variable name to a connection; the sandbox then gets a stand-in there, such as `GH_TOKEN`, so tools such as `git` and `gh` work unchanged. The sandbox's upstream traffic for that capability passes through the broker, which verifies the active sandbox identity, swaps the stand-in for the real credential on egress, and records the request.
 
 A stand-in grant does not invent a custom HTTP action vocabulary or path parser in the broker: the upstream credential's own scope is its limit. This works across three tiers:
 
@@ -73,12 +73,23 @@ grants:
   sandbox:
     granted: {cpu: 2, memory: 4GiB, surfaces: [owned]}
     requestable: {cpu: 16, memory: 32GiB, surfaces: [owned, elastic]}
+  env:
+    GH_TOKEN:
+      connection: acme-github
+      repositories: [acme/web-app]
+      permissions: {contents: write, pull_requests: write}
   mcp:
-    granted: [list_issues, get_issue, list_events]
-    requestable: [create_event, create_pull_request, merge_pull_request]
+    sentry:
+      connection: acme-sentry
+      granted: [list_issues, get_issue]
+      requestable: [resolve_issue]
+    linear:
+      connection: acme-linear
+      granted: [list_issues]
+      requestable: [create_issue]
 ```
 
-`grants.<capability>.granted` is the scope granted at launch. `requestable` describes the scope of an exception, not extra authority at launch. Anything omitted is `forbidden`. Entries marked `sandbox: true` give access to the sandbox identity, which cannot file access requests; the broker rejects `requestable` on those entries. For each proposed use the broker checks, in order:
+`grants.<capability>.granted` is the scope granted at launch. `requestable` describes the scope of an exception, not extra authority at launch. Anything omitted is `forbidden`. Entries under `grants.env` (or marked `sandbox: true`) give access to the sandbox identity, which cannot file access requests; the broker rejects `requestable` on those entries. For each proposed use the broker checks, in order:
 
 1. **Granted:** an active grant covers the whole use, including outstanding reservations. Allow it.
 2. **Requestable:** the proposed use fits `requestable`. Refuse the use and offer an access request.
@@ -122,7 +133,7 @@ Every approval is an access request. A session's identity files one directly wit
 
 The MCP gateway gives a session its tools. Toolkits decide which tools a session sees, and grants decide which native MCP tool names are `granted`, `requestable`, or `forbidden`.
 
-Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and credential binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane.
+Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and named connection binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane.
 
 The gateway holds no credentials and decides no approvals. Its upstream requests go through the access broker on the calling session's behalf, so a tool call beyond the session's grants is refused by the broker. Instead of returning the refusal, the gateway may hold the call while the session's access request is decided, then retry it. A session's token reaches only its template's toolkits and cannot manage the gateway.
 

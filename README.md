@@ -35,35 +35,45 @@ In agent-plane, an agent is defined by its **template**, which is a single file 
 
 ```yaml
 name: web-app-dev
+# Isolates secrets and grants to the acme compartment
 project: acme/web-app
+# Checked out into the sandbox automatically
+repositories: [github.com/acme/web-app]
 
-harness: claude-code
-model: claude-opus-5-5
-models:
-  route: daves-claude-sub
-
-sandbox:
-  cpu: 2
-  memory: 4GiB
-
-repositories:
-  - github.com/acme/web-app
+# Clients using this template can use any of these harnesses
+harnesses: [claude, pi, codex]
+inference:
+  # Clients access models using these subs or API keys
+  routes: [daves-claude-sub, acme-openai-sub, acme-openrouter]
+  default: {model: astra-6.3, thinking: medium}
+  # Allow any model those routes provide
+  models: ["*"]
+  # Restricts models available using a separate policy .yml file
+  policy: usa-only-zdr-only
 
 grants:
   sandbox:
-    granted: {cpu: 2, memory: 4GiB, surfaces: [owned]}
-    requestable: {cpu: 8, memory: 16GiB, surfaces: [owned]}
-  github:
-    sandbox: true
-    env: GH_TOKEN
-    repositories: [acme/web-app]
-    permissions: {contents: write, pull_requests: write}
+    granted: {cpu: 2, memory: 4GiB, surfaces: [homelab]}
+    # Additional compute an agent can request
+    requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]}
+  env:
+    # Stand-in tokens, agent never sees the real one
+    GH_TOKEN:
+      connection: acme-github
+      repositories: [acme/web-app]
+      permissions: {contents: write, pull_requests: write}
+  # MCP tools exposed through the gateway; omitted tools are forbidden
   mcp:
-    granted: [sentry.list_issues, linear.list_issues, linear.create_comment]
-    requestable: [github.merge_pull_request]
+    sentry:
+      # Saved, reusable connection (OAuth, API key)
+      connection: acme-sentry
+      granted: [list_issues]
+      # Asks an operator to approve
+      requestable: [resolve_issue]
+    linear:
+      connection: acme-linear
+      granted: [list_issues, create_comment]
 ```
-
-This session starts with all its `granted` compute in one sandbox. It may ask an operator for up to 8 CPUs and 16 GiB total on owned hardware, but cannot ask for an elastic surface. See [grant policies](spec/6_capabilities.md#grant-policies).
 
 Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a webhook) can launch a session using this template.
 

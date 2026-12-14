@@ -210,8 +210,8 @@ module CapabilitiesSteps
       id: "CAP-SANDBOX-STAND-INS",
       spec: "spec/6_capabilities.md#grants-stand-ins-and-minted-credentials",
       sentences: [
-        "For credentialed access a grant is normally brokered: the credential stays with the access broker.",
-        "A brokered sandbox grant may name an environment variable; the sandbox then gets a stand-in there, such as `GH_TOKEN`, so tools such as `git` and `gh` work unchanged.",
+        "For credentialed access a grant is normally brokered: the credential stays with the access broker, and the template references a named connection in the project's compartment (backed by OAuth, a GitHub App installation, or a static token).",
+        "A brokered sandbox grant in `grants.env` maps an environment variable name to a connection; the sandbox then gets a stand-in there, such as `GH_TOKEN`, so tools such as `git` and `gh` work unchanged.",
         "The sandbox's upstream traffic for that capability passes through the broker, which verifies the active sandbox identity, swaps the stand-in for the real credential on egress, and records the request.",
         "A stand-in grant does not invent a custom HTTP action vocabulary or path parser in the broker: the upstream credential's own scope is its limit."
       ],
@@ -269,7 +269,7 @@ module CapabilitiesSteps
         "`grants.<capability>.granted` is the scope granted at launch.",
         "`requestable` describes the scope of an exception, not extra authority at launch.",
         "Anything omitted is `forbidden`.",
-        "Entries marked `sandbox: true` give access to the sandbox identity, which cannot file access requests; the broker rejects `requestable` on those entries.",
+        "Entries under `grants.env` (or marked `sandbox: true`) give access to the sandbox identity, which cannot file access requests; the broker rejects `requestable` on those entries.",
         "**Granted:** an active grant covers the whole use, including outstanding reservations.",
         "Allow it.",
         "**Requestable:** the proposed use fits `requestable`.",
@@ -469,7 +469,7 @@ module CapabilitiesSteps
       spec: "spec/6_capabilities.md#mcp-gateway",
       sentences: [
         "Toolkits decide which tools a session sees, and grants decide which native MCP tool names are `granted`, `requestable`, or `forbidden`.",
-        "Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and credential binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane."
+        "Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and named connection binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane."
       ],
       status: :todo,
       tags: [:t3_blocker],
