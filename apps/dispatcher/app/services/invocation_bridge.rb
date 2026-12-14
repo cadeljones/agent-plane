@@ -1,0 +1,445 @@
+require "json"
+
+class InvocationBridge
+  DEFAULT_ADAPTER_BIN = File.expand_path("../../../../harnesses/adapter/bin/ap-adapter.mjs", __dir__).freeze
+  CANCEL_GRACE_SECONDS = 0.5
+  MAX_STDERR_BYTES = 4096
+  STREAMED_EVENT_TYPES = %w[text_delta tool_call tool_result thread_title error].freeze
+
+  @mutex = Mutex.new
+  @active = {}
+
+  class << self
+    def enabled?(configuration = nil)
+      !bridge_command(configuration).nil?
+    end
+
+    def bridge_command(configuration = nil)
+      candidate = configuration&.harness_bridge_cmd
+      candidate = ENV["DISPATCHER_HARNESS_BRIDGE_CMD"] if candidate.nil? || candidate.strip.empty?
+      candidate && !candidate.strip.empty? ? candidate : nil
+    end
+
+    def adapter_bin(configuration = nil)
+      candidate = configuration&.adapter_bin
+      candidate = ENV["DISPATCHER_ADAPTER_BIN"] if candidate.nil? || candidate.strip.empty?
+      candidate && !candidate.strip.empty? ? candidate : DEFAULT_ADAPTER_BIN
+    end
+
+    def dispatch!(placement:, invocation:, configuration: nil)
+      cmd = bridge_command(configuration)
+      return nil unless cmd
+
+      adapter = adapter_bin(configuration)
+
+      SessionState.record!(
+        owner: placement.owner,
+        broker_id: placement.broker_id,
+        session_id: placement.session_id,
+        state: "running",
+        invocation_id: invocation.invocation_id
+      )
+
+      TranscriptEntry.append!(
+        owner: placement.owner,
+        broker_id: placement.broker_id,
+        session_id: placement.session_id,
+        kind: "user_prompt",
+        payload: {
+          "invocation_id" => invocation.invocation_id,
+          "role" => "user",
+          "prompt" => invocation.prompt,
+          "attachments" => invocation.attachments,
+          "model" => invocation.model,
+          "thinking_level" => invocation.thinking_level
+        }.compact
+      )
+
+      entry = {
+        invocation_id: invocation.invocation_id,
+        cancelled: false,
+        pids: [],
+        mutex: Mutex.new,
+        thread: nil
+      }
+
+      @mutex.synchronize { @active[invocation.invocation_id] = entry }
+
+      thread = Thread.new do
+        Thread.current.report_on_exception = false
+        run_invocation(
+          placement: placement,
+          invocation: invocation,
+          bridge_cmd: cmd,
+          adapter_bin: adapter,
+          entry: entry
+        )
+      ensure
+        @mutex.synchronize { @active.delete(invocation.invocation_id) }
+        ActiveRecord::Base.connection_handler.clear_active_connections!
+      end
+
+      entry[:mutex].synchronize { entry[:thread] = thread }
+      thread
+    end
+
+    def cancel!(invocation_id, grace_seconds: CANCEL_GRACE_SECONDS)
+      entry = @mutex.synchronize { @active[invocation_id] }
+      return false unless entry
+
+      pids, thread = entry[:mutex].synchronize do
+        entry[:cancelled] = true
+        [entry[:pids].dup, entry[:thread]]
+      end
+
+      signal_pids(pids, "TERM")
+
+      if thread && !thread.join(grace_seconds)
+        remaining_pids = entry[:mutex].synchronize { entry[:pids].dup }
+        signal_pids(remaining_pids, "KILL")
+        thread.join(1.0)
+      end
+
+      true
+    end
+
+    def active?(invocation_id)
+      @mutex.synchronize { @active.key?(invocation_id) }
+    end
+
+    def wait_all(timeout: 5.0)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      loop do
+        threads = @mutex.synchronize { @active.values.map { |e| e[:mutex].synchronize { e[:thread] } }.compact }
+        return true if threads.empty?
+
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        return false if remaining <= 0
+
+        threads.first.join([remaining, 0.1].min)
+      end
+    end
+
+    private
+
+    def run_invocation(placement:, invocation:, bridge_cmd:, adapter_bin:, entry:)
+      return if cancelled?(entry)
+
+      env = {
+        "AP_HARNESS" => placement.harness.to_s,
+        "AP_SESSION_ID" => placement.session_id.to_s,
+        "AP_INVOCATION_ID" => invocation.invocation_id.to_s,
+        "AP_MODEL" => invocation.model.to_s,
+        "AP_THINKING_LEVEL" => invocation.thinking_level.to_s,
+        "AP_REPOSITORY" => placement.repository.to_s
+      }
+
+      stdin_json = JSON.generate(
+        prompt: invocation.prompt,
+        attachments: invocation.attachments,
+        harness: placement.harness,
+        model: invocation.model,
+        thinking_level: invocation.thinking_level,
+        session_id: placement.session_id,
+        invocation_id: invocation.invocation_id
+      )
+
+      harness_in_r, harness_in_w = IO.pipe
+      pipe_r, pipe_w = IO.pipe
+      adapter_out_r, adapter_out_w = IO.pipe
+      err_r, err_w = IO.pipe
+
+      harness_pid = Process.spawn(env, bridge_cmd, in: harness_in_r, out: pipe_w, err: err_w, pgroup: true)
+      adapter_pid = Process.spawn("node", adapter_bin, "--harness", placement.harness, in: pipe_r, out: adapter_out_w, err: err_w, pgroup: true)
+
+      cancelled_during_spawn = entry[:mutex].synchronize do
+        entry[:pids] = [harness_pid, adapter_pid]
+        entry[:cancelled]
+      end
+
+      close_quietly(harness_in_r, pipe_r, pipe_w, adapter_out_w, err_w)
+
+      if cancelled_during_spawn
+        signal_pids([harness_pid, adapter_pid], "TERM")
+      end
+
+      stderr_buf = +""
+      stderr_thread = Thread.new do
+        Thread.current.report_on_exception = false
+        while (chunk = err_r.read(1024))
+          if stderr_buf.bytesize < MAX_STDERR_BYTES
+            stderr_buf << chunk.byteslice(0, MAX_STDERR_BYTES - stderr_buf.bytesize)
+          end
+        end
+      rescue IOError, Errno::EBADF
+        nil
+      end
+
+      begin
+        harness_in_w.write("#{stdin_json}\n")
+      rescue Errno::EPIPE, IOError
+        nil
+      ensure
+        close_quietly(harness_in_w)
+      end
+
+      accumulated_text = +""
+      accumulated_tool_calls = []
+      saw_completion = false
+      last_recorded_state = "running"
+
+      adapter_out_r.each_line do |raw_line|
+        break if cancelled?(entry)
+
+        line = raw_line.strip
+        next if line.empty?
+
+        event = parse_json_line(line)
+        if event.nil?
+          with_db_connection do
+            SessionEvent.append!(
+              placement: placement,
+              event_type: "error",
+              invocation_id: invocation.invocation_id,
+              payload: {"message" => "Invalid JSONL from adapter"}
+            )
+          end
+          next
+        end
+
+        event_type = event["type"]
+        next unless event_type.is_a?(String) && SessionEvent::EVENT_TYPES.include?(event_type)
+
+        payload = event.except("type")
+
+        case event_type
+        when *STREAMED_EVENT_TYPES
+          accumulated_text << payload["text"] if event_type == "text_delta" && payload["text"].is_a?(String)
+          accumulated_tool_calls << payload if event_type == "tool_call"
+          with_db_connection do
+            SessionEvent.append!(
+              placement: placement,
+              event_type: event_type,
+              invocation_id: invocation.invocation_id,
+              payload: payload
+            )
+          end
+        when "state_change"
+          state = payload["state"]
+          with_db_connection do
+            if SessionState::ALLOWED_STATES.include?(state) && state != last_recorded_state
+              SessionState.record!(
+                owner: placement.owner,
+                broker_id: placement.broker_id,
+                session_id: placement.session_id,
+                state: state,
+                invocation_id: invocation.invocation_id,
+                reason: payload["reason"]
+              )
+              last_recorded_state = state
+            end
+            SessionEvent.append!(
+              placement: placement,
+              event_type: "state_change",
+              invocation_id: invocation.invocation_id,
+              payload: payload
+            )
+          end
+        when "invocation_complete"
+          saw_completion = true
+          with_db_connection do
+            if payload["usage"].is_a?(Hash)
+              deltas = extract_usage_deltas(payload["usage"])
+              if deltas.values.any?(&:positive?)
+                SessionUsage.record_delta!(
+                  owner: placement.owner,
+                  broker_id: placement.broker_id,
+                  session_id: placement.session_id,
+                  deltas: deltas
+                )
+              end
+            end
+
+            TranscriptEntry.append!(
+              owner: placement.owner,
+              broker_id: placement.broker_id,
+              session_id: placement.session_id,
+              kind: "assistant_message",
+              payload: {
+                "invocation_id" => invocation.invocation_id,
+                "role" => "assistant",
+                "text" => accumulated_text,
+                "tool_calls" => accumulated_tool_calls
+              }
+            )
+
+            if last_recorded_state != "finished"
+              SessionState.record!(
+                owner: placement.owner,
+                broker_id: placement.broker_id,
+                session_id: placement.session_id,
+                state: "finished",
+                invocation_id: invocation.invocation_id
+              )
+              last_recorded_state = "finished"
+            end
+
+            SessionEvent.append!(
+              placement: placement,
+              event_type: "invocation_complete",
+              invocation_id: invocation.invocation_id,
+              payload: payload
+            )
+          end
+        end
+      end
+
+      close_quietly(adapter_out_r)
+      harness_status = wait_pid(harness_pid)
+      adapter_status = wait_pid(adapter_pid)
+      stderr_thread&.join(1.0)
+      close_quietly(err_r)
+
+      return if cancelled?(entry)
+
+      unless saw_completion
+        reason = failure_reason(harness_status, adapter_status, stderr_buf)
+        record_failure!(
+          placement: placement,
+          invocation: invocation,
+          reason: reason,
+          exit_status: harness_status&.exitstatus,
+          last_recorded_state: last_recorded_state
+        )
+      end
+    rescue => error
+      return if cancelled?(entry)
+
+      record_failure!(
+        placement: placement,
+        invocation: invocation,
+        reason: error.message,
+        exit_status: nil,
+        last_recorded_state: last_recorded_state
+      )
+    ensure
+      close_quietly(harness_in_r, harness_in_w, pipe_r, pipe_w, adapter_out_r, adapter_out_w, err_r, err_w)
+      wait_pid(harness_pid) if harness_pid
+      wait_pid(adapter_pid) if adapter_pid
+      stderr_thread&.join(0.5)
+    end
+
+    def record_failure!(placement:, invocation:, reason:, exit_status:, last_recorded_state:)
+      with_db_connection do
+        if last_recorded_state != "failed"
+          SessionState.record!(
+            owner: placement.owner,
+            broker_id: placement.broker_id,
+            session_id: placement.session_id,
+            state: "failed",
+            invocation_id: invocation.invocation_id,
+            reason: reason
+          )
+        end
+
+        SessionEvent.append!(
+          placement: placement,
+          event_type: "error",
+          invocation_id: invocation.invocation_id,
+          payload: {"message" => reason, "exit_status" => exit_status}.compact
+        )
+
+        if last_recorded_state != "failed"
+          SessionEvent.append!(
+            placement: placement,
+            event_type: "state_change",
+            invocation_id: invocation.invocation_id,
+            payload: {"state" => "failed", "reason" => reason}
+          )
+        end
+      end
+    end
+
+    def failure_reason(harness_status, adapter_status, stderr_buf)
+      base =
+        if harness_status && !harness_status.success?
+          if harness_status.exitstatus
+            "Harness exited with status #{harness_status.exitstatus}"
+          else
+            "Harness terminated by signal #{harness_status.termsig}"
+          end
+        elsif adapter_status && !adapter_status.success?
+          "Adapter exited with status #{adapter_status.exitstatus || adapter_status.termsig}"
+        else
+          "Harness exited without invocation_complete"
+        end
+
+      snippet = stderr_buf.to_s.strip
+      snippet.empty? ? base : "#{base}: #{snippet.lines.first.to_s.strip}"
+    end
+
+    def extract_usage_deltas(usage)
+      {
+        "input_tokens" => non_negative_int(usage["input_tokens"]),
+        "output_tokens" => non_negative_int(usage["output_tokens"]),
+        "cache_read_tokens" => non_negative_int(usage["cache_read_tokens"] || usage["cached_input_tokens"]),
+        "cost_usd_micros" => non_negative_int(usage["cost_usd_micros"])
+      }
+    end
+
+    def non_negative_int(value)
+      return 0 unless value.is_a?(Integer) || value.is_a?(Float)
+
+      int = value.to_i
+      int.positive? ? int : 0
+    end
+
+    def parse_json_line(line)
+      parsed = JSON.parse(line)
+      parsed.is_a?(Hash) ? parsed : nil
+    rescue JSON::ParserError
+      nil
+    end
+
+    def cancelled?(entry)
+      entry[:mutex].synchronize { entry[:cancelled] }
+    end
+
+    def signal_pids(pids, signal)
+      pids.each do |pid|
+        next unless pid
+
+        begin
+          Process.kill(signal, -pid)
+        rescue Errno::ESRCH, Errno::EPERM
+          begin
+            Process.kill(signal, pid)
+          rescue Errno::ESRCH, Errno::EPERM
+            nil
+          end
+        end
+      end
+    end
+
+    def wait_pid(pid)
+      return nil unless pid
+
+      _, status = Process.wait2(pid)
+      status
+    rescue Errno::ECHILD
+      nil
+    end
+
+    def close_quietly(*ios)
+      ios.each do |io|
+        io.close if io && !io.closed?
+      rescue IOError, Errno::EBADF
+        nil
+      end
+    end
+
+    def with_db_connection(&block)
+      ActiveRecord::Base.connection_pool.with_connection(&block)
+    end
+  end
+end

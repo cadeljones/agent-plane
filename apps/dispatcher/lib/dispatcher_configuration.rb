@@ -8,7 +8,8 @@ class DispatcherConfiguration
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
   REPOSITORY = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9_.-]{1,100}\z/
 
-  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key, :catalog
+  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key, :catalog,
+    :harness_bridge_cmd, :adapter_bin
 
   def initialize(env)
     @operator_token = token(env, "DISPATCHER_OPERATOR_TOKEN")
@@ -37,6 +38,9 @@ class DispatcherConfiguration
       @catalog = TemplateCatalog.load(required(env, "DISPATCHER_CATALOG_PATH"),
         revision: @launch_bindings.fetch("policy_revision"))
     end
+    @harness_bridge_cmd = optional(env, "DISPATCHER_HARNESS_BRIDGE_CMD")
+    @adapter_bin = optional(env, "DISPATCHER_ADAPTER_BIN") ||
+      File.expand_path("../../../harnesses/adapter/bin/ap-adapter.mjs", __dir__).freeze
     freeze
   end
 
@@ -52,6 +56,12 @@ class DispatcherConfiguration
   def required(env, name)
     value = env.fetch(name)
     raise ArgumentError, "#{name} cannot be blank" if value.strip.empty?
+    value.dup.freeze
+  end
+
+  def optional(env, name)
+    value = env[name]
+    return nil if value.nil? || value.strip.empty?
     value.dup.freeze
   end
 
