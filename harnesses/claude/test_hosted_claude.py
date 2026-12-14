@@ -164,7 +164,8 @@ def tool_use(index, name, arguments):
 
 
 def stream_json(prompt):
-    result = subprocess.run([*LAUNCH, "stream-json"], input=prompt, text=True, capture_output=True, timeout=25)
+    payload = json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}) + "\n"
+    result = subprocess.run([*LAUNCH, "stream-json"], input=payload, text=True, capture_output=True, timeout=25)
     assert result.returncode == 0, (result.stdout, result.stderr)
     records = [json.loads(line) for line in result.stdout.splitlines()]
     init = next(record for record in records if record.get("subtype") == "init")

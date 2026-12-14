@@ -39,13 +39,13 @@ function formatPrompt(harness, iface, prompt) {
       };
     case 'claude':
       return {
-        input: `${prompt}\n`,
-        eof: true,
+        input: `${JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } })}\n`,
+        eof: false,
       };
     case 'codex':
       return {
-        input: `${prompt}\n`,
-        eof: true,
+        input: `${JSON.stringify({ type: 'prompt', message: prompt })}\n`,
+        eof: false,
       };
     case 'agy':
       if (iface === 'rpc') {
@@ -198,6 +198,7 @@ async function main() {
   const token = (process.env.AP_PANE_TOKEN || '').trim();
   const paneSocket = (process.env.AP_PANE_SOCKET || '').trim();
   const paneUrl = (process.env.AP_PANE_URL || '').trim();
+  const drainHistory = (process.env.AP_PANE_DRAIN || '').trim() === '1';
 
   if (!harnessId) {
     throw new Error('AP_HARNESS_ID is required');
@@ -251,6 +252,29 @@ async function main() {
         }
       }
       newlineIndex = lineBuffer.indexOf('\n');
+    }
+  }
+
+  if (drainHistory) {
+    // Discard buffered output from previous turns on this harness pane before
+    // sending the next prompt so wrapped ring-buffer fragments or prior
+    // turn-completion events cannot corrupt or short-circuit this turn.
+    for (let step = 0; step < 64 && !closed && !aborted; step += 1) {
+      const frame = await exchangePane({
+        harnessId,
+        token,
+        paneSocket,
+        paneUrl,
+        offset,
+        inputChunk: Buffer.alloc(0),
+        eof: false,
+      });
+      offset = frame.offset;
+      closed = frame.closed;
+      const chunkBytes = frame.data ? Buffer.from(frame.data, 'base64url').length : 0;
+      if (chunkBytes < MAX_INPUT_CHUNK_BYTES) {
+        break;
+      }
     }
   }
 

@@ -170,6 +170,11 @@ class InvocationBridge
       env["AP_PANE_TOKEN"] = pane_token.to_s if pane_token
       env["AP_PANE_URL"] = configuration.pane_url.to_s if configuration&.pane_url
       env["AP_PANE_SOCKET"] = configuration.pane_socket.to_s if configuration&.pane_socket
+      if placement.harness_id.present? &&
+          SessionInvocation.where(session_id: placement.session_id, harness_id: placement.harness_id)
+              .where.not(id: invocation.id).exists?
+        env["AP_PANE_DRAIN"] = "1"
+      end
 
       stdin_json = JSON.generate(
         prompt: invocation.prompt,
