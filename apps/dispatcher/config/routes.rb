@@ -13,6 +13,10 @@ Rails.application.routes.draw do
     resources :sessions, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do
       post :suspend, on: :member
       post :pane, on: :member
+      resource :transcript, only: %i[show create], controller: "session_transcripts"
+      resource :state, only: %i[show create], controller: "session_states"
+      resource :usage, only: %i[show create], controller: "session_usages"
+      resources :attachments, only: :create, controller: "session_attachments"
     end
 
     resources :projects, only: :index do
