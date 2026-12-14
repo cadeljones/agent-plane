@@ -1,0 +1,99 @@
+require "json"
+
+class ModelsController < OperatorController
+  MAX_VALIDATE_BYTES = 16 * 1024
+  QUERY_KEYS = %w[project repository visibility template harness].freeze
+  VALIDATE_KEYS = %w[project repository visibility template harness model model_id thinking_level].freeze
+
+  def index
+    catalog = configuration.catalog
+    return render_error("catalog_not_configured", 503) unless catalog
+
+    query = parse_query_params
+    return render_error("invalid_request", 400) unless query
+
+    resolved = catalog.resolve_project(
+      repository: query["repository"],
+      project: query["project"],
+      visibility: query["visibility"],
+      template: query["template"]
+    )
+
+    render json: catalog.discover_models(resolved: resolved, harness: query["harness"])
+  rescue TemplateCatalog::InvalidRepository
+    render_error("invalid_repository", 422)
+  rescue TemplateCatalog::UnmatchedRepository
+    render_error("repository_not_allowed", 403)
+  rescue TemplateCatalog::UnknownProject
+    render_error("project_not_allowed", 403)
+  rescue TemplateCatalog::TemplateNotAllowed
+    render_error("template_not_allowed", 403)
+  end
+
+  def validate
+    catalog = configuration.catalog
+    return render_error("catalog_not_configured", 503) unless catalog
+    return render_error("invalid_request", 400) unless request.media_type == "application/json" && request.query_string.empty?
+
+    body = parse_validate_body
+    return render_error("invalid_request", 400) unless body
+
+    if body["model"] && body["model_id"] && body["model"] != body["model_id"]
+      return render_error("invalid_request", 400)
+    end
+
+    resolved = catalog.resolve_project(
+      repository: body["repository"],
+      project: body["project"],
+      visibility: body["visibility"],
+      template: body["template"]
+    )
+
+    result = catalog.validate_model_selection(
+      resolved: resolved,
+      harness: body["harness"],
+      model_id: body["model"] || body["model_id"],
+      thinking_level: body["thinking_level"]
+    )
+    render json: result
+  rescue TemplateCatalog::InvalidRepository
+    render_error("invalid_repository", 422)
+  rescue TemplateCatalog::UnmatchedRepository
+    render_error("repository_not_allowed", 403)
+  rescue TemplateCatalog::UnknownProject
+    render_error("project_not_allowed", 403)
+  rescue TemplateCatalog::TemplateNotAllowed
+    render_error("template_not_allowed", 403)
+  rescue TemplateCatalog::InvalidModelSelection => error
+    render json: {error: error.code, reason: error.message}, status: 422
+  end
+
+  private
+
+  def parse_query_params
+    return {} if request.query_string.empty?
+
+    parsed = Rack::Utils.parse_nested_query(request.query_string)
+    return nil unless parsed.is_a?(Hash)
+    return nil unless (parsed.keys - QUERY_KEYS).empty?
+    return nil unless parsed.values.all? { |value| value.is_a?(String) }
+
+    parsed.each_with_object({}) do |(key, value), out|
+      out[key] = value unless value.strip.empty?
+    end
+  end
+
+  def parse_validate_body
+    bytes = request.body.read(MAX_VALIDATE_BYTES + 1)
+    return nil if bytes.nil? || bytes.bytesize > MAX_VALIDATE_BYTES
+
+    parsed = JSON.parse(bytes, allow_comments: false, allow_duplicate_key: false, max_nesting: 4)
+    return nil unless parsed.is_a?(Hash)
+    return nil unless (parsed.keys - VALIDATE_KEYS).empty?
+    return nil unless parsed.values.all? { |value| value.nil? || value.is_a?(String) }
+
+    parsed
+  rescue JSON::ParserError
+    nil
+  end
+end

@@ -23,7 +23,7 @@ class BrokerSettings
       raise ArgumentError, "Invalid model ID" unless /\A[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,199}\z/.match?(model)
       [harness, model]
     end.to_h.freeze
-    unless @models.empty?
+    if !@models.empty? || env.key?("BROKER_HOST_KEY_FILE")
       key = File.binread(required(env, "BROKER_HOST_KEY_FILE"), 66).delete_suffix("\n")
       raise ArgumentError, "Invalid harness host key" unless /\A[0-9a-f]{64}\z/.match?(key)
       @host_key = [key].pack("H*").freeze
@@ -81,7 +81,7 @@ class BrokerSettings
     end
   end
 
-  def authorize_catalog_binding!(project:, compartment:, policy_revision:, repository:, template: nil, harness: nil, model_id: nil)
+  def authorize_catalog_binding!(project:, compartment:, policy_revision:, repository:, template: nil, harness: nil, model_id: nil, thinking_level: nil)
     unless @catalog
       unless [project, compartment, policy_revision, repository] == [@project, @compartment, @policy_revision, @repository] && template.nil?
         raise LaunchAuthorization::Invalid
@@ -100,10 +100,23 @@ class BrokerSettings
       repository: repository,
       template: template,
       harness: harness,
-      model_id: model_id
+      model_id: model_id,
+      thinking_level: thinking_level,
+      active_routes: db_routes_for_compartment(compartment)
     )
   rescue TemplateCatalog::InvalidBinding
     raise LaunchAuthorization::Invalid
+  end
+
+  def db_routes_for_compartment(compartment)
+    return nil unless ActiveRecord::Base.connection.data_source_exists?("model_routes")
+
+    records = ModelRoute.for_compartment(compartment).ordered.to_a
+    return nil if records.empty?
+
+    records.each_with_object({}) do |record, map|
+      map[record.name] = record.to_api_hash
+    end
   end
 
   def preview_identity

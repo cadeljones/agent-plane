@@ -3,6 +3,7 @@ require "digest"
 class HostedLaunch
   CLAIMS = %w[aud compartment exp harness iat interface jti lease_seconds model_id policy_revision project repository resume_from sandbox_id session_id].freeze
   DEMAND_CLAIMS = (CLAIMS + %w[workspace_seconds]).sort.freeze
+  OPTIONAL_CLAIMS = %w[template thinking_level].freeze
   SUSPEND_CLAIMS = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
   INTERFACES = {
     "pi" => %w[tui rpc].freeze,
@@ -13,11 +14,20 @@ class HostedLaunch
   HARNESSES = INTERFACES.keys.freeze
   MODEL_ID = %r{\A[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}\z}
   PLACEMENT_FIELDS = %w[harness interface model_id sandbox_id resume_from session_id workspace_seconds].freeze
+  SCOPE_FIELDS = %w[project compartment policy_revision repository].freeze
 
-  attr_reader :operation_id, :digest, :placement
+  attr_reader :operation_id, :digest, :placement, :scope_bindings, :model_resolution
 
   def initialize(token, configuration)
-    claims = OperatorJws.verify_session!(token, configuration, "ap-host+jwt", CLAIMS, 300, alternate_keys: DEMAND_CLAIMS)
+    claims = OperatorJws.verify_session!(
+      token,
+      configuration,
+      "ap-host+jwt",
+      CLAIMS,
+      300,
+      alternate_keys: DEMAND_CLAIMS,
+      optional_keys: OPTIONAL_CLAIMS
+    )
     @operation_id, @issued_at, @expires_at = claims.values_at("jti", "iat", "exp")
     harness, interface, model, seconds = claims.values_at("harness", "interface", "model_id", "lease_seconds")
     unless INTERFACES[harness]&.include?(interface) && model.is_a?(String) && MODEL_ID.match?(model) && OperatorJws.id?(operation_id) &&
@@ -26,12 +36,50 @@ class HostedLaunch
       raise OperatorJws::Invalid
     end
 
+    if claims.key?("template")
+      unless claims["template"].is_a?(String) && !claims["template"].strip.empty?
+        raise OperatorJws::Invalid
+      end
+    end
+
+    if claims.key?("thinking_level")
+      unless claims["thinking_level"].is_a?(String) && !claims["thinking_level"].strip.empty?
+        raise OperatorJws::Invalid
+      end
+    end
+
     if claims.key?("workspace_seconds")
       duration = claims.fetch("workspace_seconds")
       raise OperatorJws::Invalid unless claims["sandbox_id"].nil? && duration.is_a?(Integer) && duration.between?(1, 3600)
     end
 
+    if configuration.catalog
+      resolved = begin
+        configuration.catalog.verify_binding!(
+          project: claims["project"],
+          compartment: claims["compartment"],
+          repository: claims["repository"],
+          template: claims["template"]
+        )
+      rescue TemplateCatalog::InvalidBinding
+        raise OperatorJws::Invalid
+      end
+
+      @model_resolution = configuration.catalog.validate_model_selection(
+        resolved: resolved,
+        harness: harness,
+        model_id: model,
+        thinking_level: claims["thinking_level"]
+      )
+    elsif claims.key?("thinking_level") && !TemplateCatalog::DEFAULT_THINKING_LEVELS.include?(claims["thinking_level"])
+      raise TemplateCatalog::InvalidModelSelection.new(
+        "Thinking level #{claims["thinking_level"].inspect} is not supported",
+        code: "invalid_thinking_level"
+      )
+    end
+
     @placement = claims.slice(*PLACEMENT_FIELDS)
+    @scope_bindings = claims.slice(*SCOPE_FIELDS)
     @digest = Digest::SHA256.hexdigest(token)
   end
 

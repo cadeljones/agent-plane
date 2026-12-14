@@ -1,7 +1,14 @@
 class HarnessLaunch
-  INTERFACES = {"pi" => %w[tui rpc], "claude" => %w[tui stream-json]}.freeze
+  INTERFACES = {
+    "pi" => %w[tui rpc],
+    "claude" => %w[tui stream-json],
+    "codex" => %w[tui rpc],
+    "agy" => %w[tui rpc]
+  }.freeze
+  MODEL_ID = %r{\A[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}\z}
   CLAIMS = %w[aud compartment exp harness iat interface jti lease_seconds model_id policy_revision project repository resume_from sandbox_id session_id].freeze
   ON_DEMAND = (CLAIMS + %w[workspace_seconds]).sort.freeze
+  OPTIONAL_CLAIMS = %w[template thinking_level].freeze
   SUSPEND = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
   CPU = 1
   MEMORY = 1536
@@ -15,7 +22,12 @@ class HarnessLaunch
     claims = verify(token, "ap-host+jwt", [CLAIMS, ON_DEMAND], 300, allow_template: true)
     harness, interface, model = claims.values_at("harness", "interface", "model_id")
     seconds = claims["lease_seconds"]
-    unless INTERFACES[harness]&.include?(interface) && model && @settings.models[harness] == model &&
+    model_allowed = if @settings.catalog
+      @settings.host_key && model.is_a?(String) && MODEL_ID.match?(model)
+    else
+      model && @settings.models[harness] == model
+    end
+    unless INTERFACES[harness]&.include?(interface) && model_allowed &&
         id?(claims["jti"]) && %w[resume_from sandbox_id].all? { |key| claims[key].nil? || id?(claims[key]) } &&
         seconds.is_a?(Integer) && seconds.between?(1, @settings.max_lease_seconds)
       raise LaunchAuthorization::Invalid
@@ -65,10 +77,11 @@ class HarnessLaunch
   def verify(token, type, keys, window, allow_template: false)
     claims = CompactJws.verify(token, @settings.operator_key, type: type)
     claim_keys = if claims.is_a?(Hash)
-      (allow_template ? (claims.keys - %w[template]) : claims.keys).sort
+      (allow_template ? (claims.keys - OPTIONAL_CLAIMS) : claims.keys).sort
     end
     unless claims.is_a?(Hash) && keys.include?(claim_keys) && id?(claims["session_id"]) &&
         (!claims.key?("template") || (allow_template && claims["template"].is_a?(String) && !claims["template"].strip.empty?)) &&
+        (!claims.key?("thinking_level") || (allow_template && claims["thinking_level"].is_a?(String) && !claims["thinking_level"].strip.empty?)) &&
         claims["aud"] == @settings.broker_id &&
         claims["iat"].is_a?(Integer) && claims["exp"].is_a?(Integer) && (1..window).cover?(claims["exp"] - claims["iat"])
       raise LaunchAuthorization::Invalid
@@ -80,7 +93,8 @@ class HarnessLaunch
       repository: claims["repository"],
       template: claims["template"],
       harness: claims["harness"],
-      model_id: claims["model_id"]
+      model_id: claims["model_id"],
+      thinking_level: claims["thinking_level"]
     )
     claims
   rescue CompactJws::Invalid
@@ -101,12 +115,13 @@ class HarnessLaunch
       raise LaunchAuthorization::Invalid unless claims["iat"] <= now && now < claims["exp"]
       check_session!(claims, now)
       ComputeCapacity.check!(@settings, now, CPU, MEMORY)
-      lease = HarnessLease.new(claims.slice("project", "compartment", "repository", "policy_revision", "harness",
-        "interface", "session_id", "model_id", "sandbox_id", "workspace_seconds"))
+      lease = HarnessLease.new(claims.slice("project", "compartment", "repository", "policy_revision", "template",
+        "harness", "interface", "session_id", "model_id", "sandbox_id", "workspace_seconds"))
       lease.assign_attributes(operation_id: claims.fetch("jti"), harness_id: SecureRandom.hex(16),
         launch_digest: digest, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
         status: "reserved", cpus: CPU, memory_mib: MEMORY, expires_at: now + claims.fetch("lease_seconds"))
-      route = @settings.inference[InferenceCall::ROUTES.fetch(lease.harness)]
+      route_key = InferenceCall::ROUTES[lease.harness]
+      route = route_key ? @settings.inference[route_key] : nil
       lease.inference_digest = route&.digest
       lease.request_limit = @settings.request_limit if route
       payload = lease.attributes.slice("session_id", "project", "compartment", "harness", "interface", "model_id",
@@ -127,7 +142,8 @@ class HarnessLaunch
           previous.workspace_seconds == claims["workspace_seconds"]
         raise LaunchAuthorization::Invalid
       end
-      route = @settings.inference[InferenceCall::ROUTES.fetch(previous.harness)]
+      route_key = InferenceCall::ROUTES[previous.harness]
+      route = route_key ? @settings.inference[route_key] : nil
       unless previous.inference_digest == route&.digest && (!route || previous.request_limit == @settings.request_limit)
         raise LaunchAuthorization::Invalid
       end
