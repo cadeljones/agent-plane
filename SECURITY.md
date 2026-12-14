@@ -113,6 +113,22 @@ Each promise holds even when every untrusted component is compromised, unless it
 28. Each client signs in as one operator.
 29. Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute. The dispatcher also ends those sessions and sandboxes, but only the loss of access is guaranteed, because a compromised provisioner or compute surface can keep a sandbox or hosted harness running.
 
+## Deployment and exposure boundaries
+
+agent-plane separates strictly internal listeners from listeners intended to be reached by clients, operators, or browsers. Exposing an internal listener to an untrusted network is unsupported.
+
+| Listener / service | Intended exposure | Never expose to | Operator / edge requirements |
+|---|---|---|---|
+| `access broker` API, `provisioner`, `runtime`, `model` and `MCP` gateways, `ap daemon` | Strictly internal: private `0600` Unix sockets on a laptop, or VPC / cluster-internal mTLS only on Kubernetes and Nomad | Never `0.0.0.0` on a laptop; never on a client ingress or the public internet | Private `0700` home directory locally; cluster-internal mTLS and firewall / `NetworkPolicy` isolation on clusters |
+| `access broker` operator UI | Operators only: loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet; never the same origin or ingress as `dispatcher` or `preview` | Private network + HTTPS + enrolled WebAuthn hardware authenticator |
+| `dispatcher` (session API and pane tunnel) | Clients only: Unix socket or loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet directly without an authenticating edge | HTTPS + operator sign-in + Ed25519-signed launches |
+| `preview` gateway | Intentionally browser-facing: loopback on a laptop, or behind an operator-managed HTTPS reverse proxy | Never on the same root domain or origin as the `access broker` operator UI or `dispatcher` | Dedicated wildcard domain (for example `*.preview.example.com`) for origin isolation, plus operator-provided browser auth (such as Cloudflare Access, Tailscale, or SSO reverse proxy), TLS termination, and rate limiting |
+| Inbound webhooks and channel adapters *(when enabled)* | Public HTTPS behind a reverse proxy | Never directly on `dispatcher` without signature checks | Upstream HMAC / Ed25519 signature verification, replay fencing, and explicit project/template allowlist |
+
+On a single machine, nothing in agent-plane binds to `0.0.0.0` by default; all local listeners use `0600` Unix sockets or `127.0.0.1` inside a `0700` appliance directory.
+
+On clusters, agent-plane assumes a private network perimeter (VPC, VPN, or tailnet) and an operator-managed edge proxy for any browser- or internet-facing surface. Browser authentication for previews, public TLS termination, and DDoS / rate limiting belong at the operator's edge (such as Cloudflare Access, Tailscale, or nginx), not inside agent-plane. Because preview URLs serve untrusted code from sandboxes, they must always live on a separate origin from the `access broker` operator UI.
+
 ## Out of scope
 
 - Nation-state attackers.

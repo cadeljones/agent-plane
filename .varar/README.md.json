@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "README.md",
-  "sourceHash": "fnv1a:5501bcad",
+  "sourceHash": "fnv1a:cffb60fb",
   "examples": [
     {
       "name": "agent-plane › **Access to your configured secrets and MCP servers**",
@@ -25,14 +25,14 @@
       "name": "Templates: deploy an agent with one file",
       "status": "passed",
       "lines": [
-        56
+        55
       ]
     },
     {
       "name": "Upgrading `agent-plane`",
       "status": "passed",
       "lines": [
-        115
+        114
       ]
     }
   ]
