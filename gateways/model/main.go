@@ -110,7 +110,7 @@ func brokerInferenceBaseURL() string {
 }
 
 func client(unix bool) *http.Client {
-	t := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384, DisableKeepAlives: true, ResponseHeaderTimeout: 120 * time.Second}
+	t := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384, DisableKeepAlives: true, ResponseHeaderTimeout: 245 * time.Second}
 	if unix && strings.TrimSpace(os.Getenv("GATEWAY_BROKER_URL")) == "" {
 		sockPath := brokerSocketPath()
 		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {

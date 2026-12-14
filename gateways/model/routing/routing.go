@@ -368,7 +368,7 @@ func newHTTPClient(unixSocket string, timeout time.Duration) *http.Client {
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 16384,
 		DisableKeepAlives:      true,
-		ResponseHeaderTimeout:  120 * time.Second,
+		ResponseHeaderTimeout:  timeout,
 	}
 	if unixSocket != "" {
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
