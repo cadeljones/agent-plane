@@ -39,12 +39,10 @@ project: acme/web-app
 repositories: [github.com/acme/web-app]
 
 harnesses: [claude, pi, codex]
-models:
+inference:
   routes: [daves-claude-sub, acme-openai]
-  default: {model: claude-opus-4-6, thinking: high}
-  allowed: ["*"]
-  policy: usa-no-train
-  budget: $25
+  default: {model: astra-6.3, thinking: medium}
+  models: ["*"]
 
 grants:
   sandbox:
