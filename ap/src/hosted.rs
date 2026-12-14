@@ -10,7 +10,7 @@ use std::{
 pub const BROKER_HOST_KEY: &str = "broker/config/host.key";
 pub const RUNTIME_HOST_KEY: &str = "runtime/harnesses/host.key";
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Models {
     #[serde(
@@ -25,6 +25,18 @@ pub struct Models {
         skip_serializing_if = "Option::is_none"
     )]
     claude: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    codex: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    agy: Option<String>,
 }
 
 fn model<'de, D: Deserializer<'de>>(
@@ -54,6 +66,8 @@ impl Models {
         [
             ("pi", self.pi.as_deref()),
             ("claude", self.claude.as_deref()),
+            ("codex", self.codex.as_deref()),
+            ("agy", self.agy.as_deref()),
         ]
         .into_iter()
         .filter_map(|(harness, model)| model.map(|model| (harness, model)))
