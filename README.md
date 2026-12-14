@@ -36,23 +36,20 @@ In agent-plane, an agent is defined by its **template**, which is a single file 
 ```yaml
 name: web-app-dev
 project: acme/web-app
+repositories: [github.com/acme/web-app]
 
-harness: claude-code
-model: claude-opus-5-5
+harnesses: [claude, pi, codex]
 models:
-  route: daves-claude-sub
-
-sandbox:
-  cpu: 2
-  memory: 4GiB
-
-repositories:
-  - github.com/acme/web-app
+  routes: [daves-claude-sub, acme-openai]
+  default: {model: claude-opus-4-6, thinking: high}
+  allowed: ["*"]
+  policy: usa-no-train
+  budget: $25
 
 grants:
   sandbox:
-    granted: {cpu: 2, memory: 4GiB, surfaces: [owned]}
-    requestable: {cpu: 8, memory: 16GiB, surfaces: [owned]}
+    granted: {cpu: 2, memory: 4GiB, surfaces: [homelab]}
+    requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]}
   env:
     GH_TOKEN:
       connection: acme-github
@@ -68,7 +65,7 @@ grants:
       granted: [list_issues, create_comment]
 ```
 
-This session starts with all its `granted` compute in one sandbox. It may ask an operator for up to 8 CPUs and 16 GiB total on owned hardware, but cannot ask for an elastic surface. See [grant policies](spec/6_capabilities.md#grant-policies).
+This session starts with all its `granted` compute in one sandbox on `homelab`. It may ask an operator to scale up to 16 CPUs and 32 GiB or burst onto `daytona`. See [grant policies](spec/6_capabilities.md#grant-policies).
 
 Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a webhook) can launch a session using this template.
 

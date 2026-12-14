@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "README.md",
-  "sourceHash": "fnv1a:fcd30bdc",
+  "sourceHash": "fnv1a:4893f295",
   "examples": [
     {
       "name": "What's agent-plane?",
@@ -25,26 +25,26 @@
       "name": "Paranoid security without terrible UX",
       "status": "passed",
       "lines": [
-        79
+        76
       ]
     },
     {
       "name": "Client-neutral",
       "status": "passed",
       "lines": [
-        93,
-        94,
-        95,
-        96
+        90,
+        91,
+        92,
+        93
       ]
     },
     {
       "name": "Complete observability",
       "status": "passed",
       "lines": [
-        102,
-        103,
-        104
+        99,
+        100,
+        101
       ]
     }
   ]
