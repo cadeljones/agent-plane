@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spec-and-lint:
+    name: Spec & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v2
+      - run: bundle install
+      - run: mise run --force test
+
+  rust:
+    name: Rust (ap, runtime, guest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ap -> target
+            runtime -> target
+            harnesses/guest -> target
+      - run: (cd ap && cargo test)
+      - run: (cd runtime && cargo test)
+      - run: (cd harnesses/guest && cargo test)
+
+  rails:
+    name: Rails (broker, dispatcher, provisioner)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [apps/broker, apps/dispatcher, apps/provisioner]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - name: Install gems
+        working-directory: ${{ matrix.app }}
+        run: bundle install
+      - name: Run Rails tests
+        working-directory: ${{ matrix.app }}
+        env:
+          RAILS_ENV: test
+        run: bundle exec bin/rails db:prepare test
+
+  go:
+    name: Go (gateways)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateways/preview/go.mod
+          cache-dependency-path: |
+            gateways/model/go.sum
+            gateways/preview/go.sum
+      - run: (cd gateways/model && go test ./...)
+      - run: (cd gateways/preview && go test ./...)
+
+  pi:
+    name: Pi Harness Sandbox Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: (cd harnesses/pi && node --test sandbox.test.mjs)
+
+  e2e:
+    name: Control Plane E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ap -> target
+      - run: bundle install
+      - run: |
+          for app in apps/broker apps/dispatcher apps/provisioner; do
+            (cd "$app" && bundle install)
+          done
+      - run: (cd ap && cargo build)
+      - run: bundle exec ruby test/e2e/control_plane_e2e_test.rb
