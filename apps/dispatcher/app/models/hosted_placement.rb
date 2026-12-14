@@ -74,7 +74,7 @@ class HostedPlacement < ActiveRecord::Base
   end
 
   def workspace_demand_allowed?(bindings)
-    harness_id && %w[starting running].include?(status) && sandbox_id.nil? && workspace_seconds&.between?(1, 3600) &&
+    harness_id && status == "running" && sandbox_id.nil? && workspace_seconds&.between?(1, 3600) &&
       slice(*SCOPE_FIELDS) == bindings && latest_confirmed == self
   end
 
