@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 
 const MODES = new Set(['tui', 'rpc', 'stream-json']);
 const MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}$/;
@@ -129,44 +130,159 @@ const codexFlags = [
   '-m', session.modelId,
 ];
 
-const codexArgs =
-  mode === 'tui'
-    ? ['--no-daemon', ...codexFlags]
-    : ['--no-daemon', 'exec', '--skip-git-repo-check', '--json', ...codexFlags, '-'];
+const codexEnv = {
+  HOME: codexStateDir,
+  CODEX_HOME: codexStateDir,
+  TMPDIR: runtime,
+  XDG_CACHE_HOME: runtime,
+  XDG_CONFIG_HOME: runtime,
+  OPENAI_BASE_URL: session.modelUrl,
+  OPENAI_API_KEY: LOCAL_API_PLACEHOLDER,
+  PATH: '/usr/local/bin:/usr/bin:/bin',
+  TERM: 'xterm-256color',
+  LANG: 'C.UTF-8',
+  NODE_DISABLE_COMPILE_CACHE: '1',
+};
 
-const child = spawn(
-  '/usr/bin/flock',
-  [
-    '--exclusive', '--nonblock', '--conflict-exit-code', '75', '--no-fork', '/data/.codex.lock',
-    '/usr/local/bin/codex',
-    ...codexArgs,
-  ],
-  {
-    cwd: '/work',
-    env: {
-      HOME: codexStateDir,
-      CODEX_HOME: codexStateDir,
-      TMPDIR: runtime,
-      XDG_CACHE_HOME: runtime,
-      XDG_CONFIG_HOME: runtime,
-      OPENAI_BASE_URL: session.modelUrl,
-      OPENAI_API_KEY: LOCAL_API_PLACEHOLDER,
-      PATH: '/usr/local/bin:/usr/bin:/bin',
-      TERM: 'xterm-256color',
-      LANG: 'C.UTF-8',
-      NODE_DISABLE_COMPILE_CACHE: '1',
+if (mode === 'tui') {
+  const child = spawn(
+    '/usr/bin/flock',
+    [
+      '--exclusive', '--nonblock', '--conflict-exit-code', '75', '--no-fork', '/data/.codex.lock',
+      '/usr/local/bin/codex',
+      '--no-daemon',
+      ...codexFlags,
+    ],
+    {
+      cwd: '/work',
+      env: codexEnv,
+      stdio: 'inherit',
     },
-    stdio: 'inherit',
-  },
-);
+  );
 
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.on(signal, () => child.kill(signal));
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => child.kill(signal));
+  }
+
+  child.on('error', error => console.error(`Cannot start hosted Codex: ${error.message}`));
+  child.on('close', (code, signal) => {
+    rmSync(runtime, { recursive: true, force: true });
+    if (code === 75) console.error('Hosted Codex data directory already has an active writer');
+    process.exitCode = code ?? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1);
+  });
+} else {
+  let activeChild = null;
+  let threadId = null;
+  let turnIndex = 0;
+  let terminating = false;
+
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => {
+      terminating = true;
+      if (activeChild) activeChild.kill(signal);
+      rmSync(runtime, { recursive: true, force: true });
+      process.exit(signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1);
+    });
+  }
+
+  function extractPrompt(rawLine) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.message === 'string') return parsed.message;
+        if (parsed.message && typeof parsed.message.content === 'string') return parsed.message.content;
+        if (typeof parsed.prompt === 'string') return parsed.prompt;
+      }
+    } catch {
+      // Plain text fallback.
+    }
+    return rawLine;
+  }
+
+  function runTurn(promptText) {
+    return new Promise(resolve => {
+      const execArgs =
+        turnIndex === 0
+          ? ['--no-daemon', 'exec', '--skip-git-repo-check', '--json', ...codexFlags, '-']
+          : [
+              '--no-daemon',
+              'exec',
+              'resume',
+              threadId || '--last',
+              '--skip-git-repo-check',
+              '--json',
+              ...codexFlags,
+              '-',
+            ];
+
+      const child = spawn(
+        '/usr/bin/flock',
+        [
+          '--exclusive', '--nonblock', '--conflict-exit-code', '75', '--no-fork', '/data/.codex.lock',
+          '/usr/local/bin/codex',
+          ...execArgs,
+        ],
+        {
+          cwd: '/work',
+          env: codexEnv,
+          stdio: ['pipe', 'pipe', 'inherit'],
+        },
+      );
+      activeChild = child;
+      turnIndex += 1;
+
+      let lineBuf = '';
+      child.stdout.on('data', chunk => {
+        process.stdout.write(chunk);
+        lineBuf += chunk.toString('utf8');
+        let nl;
+        while ((nl = lineBuf.indexOf('\n')) !== -1) {
+          const line = lineBuf.slice(0, nl).trim();
+          lineBuf = lineBuf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const event = JSON.parse(line);
+            if (event && event.type === 'thread.started' && typeof event.thread_id === 'string') {
+              threadId = event.thread_id;
+            }
+          } catch {
+            // Ignore non-JSON lines while sniffing thread_id.
+          }
+        }
+      });
+
+      child.on('error', error => {
+        console.error(`Cannot start hosted Codex: ${error.message}`);
+        process.stdout.write(`${JSON.stringify({ type: 'turn.failed', error: { message: error.message } })}\n`);
+      });
+
+      child.on('close', code => {
+        activeChild = null;
+        if (code === 75) {
+          console.error('Hosted Codex data directory already has an active writer');
+        }
+        resolve(code ?? 0);
+      });
+
+      child.stdin.on('error', () => {});
+      child.stdin.end(`${promptText}\n`);
+    });
+  }
+
+  (async () => {
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (terminating) break;
+      const promptText = extractPrompt(line);
+      if (promptText === null) continue;
+      await runTurn(promptText);
+    }
+    rmSync(runtime, { recursive: true, force: true });
+  })().catch(error => {
+    console.error(`Hosted Codex loop error: ${error.message}`);
+    rmSync(runtime, { recursive: true, force: true });
+    process.exit(1);
+  });
 }
-
-child.on('error', error => console.error(`Cannot start hosted Codex: ${error.message}`));
-child.on('close', (code, signal) => {
-  rmSync(runtime, { recursive: true, force: true });
-  if (code === 75) console.error('Hosted Codex data directory already has an active writer');
-  process.exitCode = code ?? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1);
-});
