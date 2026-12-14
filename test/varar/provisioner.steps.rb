@@ -99,6 +99,25 @@ module ProvisionerSteps
       note: "runtime/src/scripts.rs defines DEFAULT_SETUP_PATH, DEFAULT_RESUME_PATH, DEFAULT_SERVICES_PATH and executes them on snapshot build and sandbox start/wake."
     ),
     Rule.new(
+      id: "PROV-SNAPSHOT-CATALOG-OVERRIDE",
+      spec: "spec/3_provisioner.md#snapshots",
+      sentences: [
+        "Checked-in `.agents/setup` and `.agents/resume` in the repository are preferred; for external repositories an operator cannot commit to, `setup` and `resume` may be declared on the project in the template catalog (`projects.yml`) instead, using simple override (repo script when present, otherwise catalog script) with no hidden mutable setup state stored in the provisioner."
+      ],
+      status: :todo,
+      note: "Needs repo-first simple override with projects.yml setup/resume fallback passed into snapshot builds and sandbox boot."
+    ),
+    Rule.new(
+      id: "PROV-SANDBOX-MCP-INSTRUCTIONS",
+      spec: "spec/3_provisioner.md#sandbox-compute-tools",
+      sentences: [
+        "In its MCP `initialize` `instructions`, the sandbox capability advertises the session's active `network` policy, `granted` and `requestable` compute bounds, allowed features, snapshot status (warm project snapshot or bare base image), and how to unblock via `requestable` or (when granted) [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals).",
+        "Because sandbox-less sessions do not connect to the sandbox capability, they pay zero prompt overhead."
+      ],
+      status: :todo,
+      note: "Needs MCP initialize instructions on provisioner /mcp/sandbox advertising active network policy, bounds, snapshot status, and unblock paths."
+    ),
+    Rule.new(
       id: "PROV-SNAPSHOT-BUILD",
       spec: "spec/3_provisioner.md#snapshots",
       sentences: [
