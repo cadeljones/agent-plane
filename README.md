@@ -40,25 +40,24 @@ project: acme/web-app
 # Checked out into the sandbox automatically
 repositories: [github.com/acme/web-app]
 
-# Any of these coding agents can run this template
+# Clients using this template can use any of these harnesses
 harnesses: [claude, pi, codex]
 inference:
-  # LLM subscriptions or API keys held by the access broker
+  # Clients access models using these subs or API keys
   routes: [daves-claude-sub, acme-openai-sub, acme-openrouter]
   default: {model: astra-6.3, thinking: medium}
   # Allow any model those routes provide
   models: ["*"]
-  # Restrict routing to US, zero-data-retention endpoints
+  # Restricts models available using a separate policy .yml file
   policy: usa-only-zdr-only
 
 grants:
-  # Compute the agent can use, and where it runs
   sandbox:
     granted: {cpu: 2, memory: 4GiB, surfaces: [homelab]}
-    # Asks an operator to scale up or burst to cloud
+    # Additional compute an agent can request
     requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]}
   env:
-    # Sandbox gets a stand-in; real short-lived token is swapped in on egress
+    # Stand-in tokens, agent never sees the real one
     GH_TOKEN:
       connection: acme-github
       repositories: [acme/web-app]
@@ -66,9 +65,8 @@ grants:
   # MCP tools exposed through the gateway; omitted tools are forbidden
   mcp:
     sentry:
-      # Named OAuth or API-key connection held by the access broker
+      # Saved, reusable connection (OAuth, API key)
       connection: acme-sentry
-      # Allowed automatically
       granted: [list_issues]
       # Asks an operator to approve
       requestable: [resolve_issue]
