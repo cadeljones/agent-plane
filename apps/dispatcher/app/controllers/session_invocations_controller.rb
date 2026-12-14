@@ -54,6 +54,14 @@ class SessionInvocationsController < OperatorController
       )
     end
 
+    if InvocationBridge.enabled?(configuration)
+      InvocationBridge.dispatch!(
+        placement: @placement,
+        invocation: invocation,
+        configuration: configuration
+      )
+    end
+
     render json: invocation.as_api_json, status: :created
   end
 
@@ -63,6 +71,7 @@ class SessionInvocationsController < OperatorController
 
     was_cancelled = invocation.status == "cancelled"
     invocation.cancel!
+    InvocationBridge.cancel!(invocation.invocation_id)
 
     unless was_cancelled
       SessionEvent.append!(

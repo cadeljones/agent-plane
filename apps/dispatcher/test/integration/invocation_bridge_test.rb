@@ -1,0 +1,472 @@
+require "test_helper"
+require "fileutils"
+
+class InvocationBridgeTest < ActionDispatch::IntegrationTest
+  include SandboxFixtures
+
+  self.use_transactional_tests = false
+
+  setup do
+    [SessionEvent, SessionInvocation, SessionState, SessionUsage, TranscriptEntry, HostedPlacement, SandboxOperation].each(&:delete_all)
+  end
+
+  teardown do
+    InvocationBridge.wait_all(timeout: 5.0)
+    [SessionEvent, SessionInvocation, SessionState, SessionUsage, TranscriptEntry, HostedPlacement, SandboxOperation].each(&:delete_all)
+  end
+
+  AUTH = {"Authorization" => "Bearer #{OPERATOR_TOKEN}"}.freeze
+
+  test "streams normalized events via real ap-adapter.mjs across claude, pi, codex, and agy with state, usage, and encrypted transcript" do
+    with_fake_harness do |script_path, capture_dir|
+      with_broker do
+        configure(
+          "http://127.0.0.1:1",
+          "DISPATCHER_HARNESS_BRIDGE_CMD" => "node #{script_path}"
+        )
+
+        [
+          {harness: "claude", model: "anthropic/claude-opus-4-6", in_tok: 120, out_tok: 45, cache_tok: 30},
+          {harness: "pi", model: "openai/gpt-5.4", in_tok: 210, out_tok: 60, cache_tok: 15},
+          {harness: "codex", model: "openai/gpt-5.4", in_tok: 300, out_tok: 90, cache_tok: 50},
+          {harness: "agy", model: "google/gemini-3-pro", in_tok: 180, out_tok: 75, cache_tok: 20}
+        ].each_with_index do |spec, idx|
+          session_id = "%032x" % (idx + 100)
+          harness_id = "%032x" % (idx + 200)
+          operation_id = "%032x" % (idx + 300)
+          create_running_session(
+            session_id: session_id,
+            harness_id: harness_id,
+            operation_id: operation_id,
+            harness: spec[:harness],
+            model_id: spec[:model]
+          )
+
+          secret_prompt = "secret-prompt-#{spec[:harness]}-#{idx}"
+          post "/v1/sessions/#{session_id}/invocations",
+            params: {
+              prompt: secret_prompt,
+              model: spec[:model],
+              thinking_level: "high",
+              attachments: [{"type" => "image", "media_type" => "image/png", "name" => "spec.png"}]
+            },
+            headers: AUTH,
+            as: :json
+          assert_response :created
+          invocation_id = response.parsed_body.fetch("invocation_id")
+
+          # Wait for the live bridge + ap-adapter.mjs to finish streaming
+          wait_until(timeout: 10.0) do
+            get "/v1/sessions/#{session_id}/state", headers: AUTH
+            response.parsed_body.dig("current", "state") == "finished"
+          end
+
+          # Verify fake harness received expected env and stdin JSON
+          captured = JSON.parse(File.read(File.join(capture_dir, "#{invocation_id}.json")))
+          assert_equal spec[:harness], captured.dig("env", "AP_HARNESS")
+          assert_equal session_id, captured.dig("env", "AP_SESSION_ID")
+          assert_equal invocation_id, captured.dig("env", "AP_INVOCATION_ID")
+          assert_equal spec[:model], captured.dig("env", "AP_MODEL")
+          assert_equal "high", captured.dig("env", "AP_THINKING_LEVEL")
+          assert_equal "owner/repo", captured.dig("env", "AP_REPOSITORY")
+          assert_equal secret_prompt, captured.dig("stdin", "prompt")
+          assert_equal 1, captured.dig("stdin", "attachments").size
+          assert_equal spec[:harness], captured.dig("stdin", "harness")
+
+          # Verify GET /v1/sessions/:id/events (SSE) received normalized events from real ap-adapter.mjs
+          get "/v1/sessions/#{session_id}/events", headers: AUTH.merge("Accept" => "text/event-stream")
+          assert_response :ok
+          assert_includes response.content_type, "text/event-stream"
+          frames = parse_sse(response.body)
+          event_types = frames.map { |f| f[:event] }
+
+          assert_includes event_types, "text_delta", "Expected text_delta for #{spec[:harness]}"
+          assert_includes event_types, "tool_call", "Expected tool_call for #{spec[:harness]}"
+          assert_includes event_types, "tool_result", "Expected tool_result for #{spec[:harness]}"
+          assert_includes event_types, "invocation_complete", "Expected invocation_complete for #{spec[:harness]}"
+
+          # Verify call_mcp_tool wrapped edit was unwrapped to bare `edit` with diff metadata
+          tool_call_frame = frames.find { |f| f[:event] == "tool_call" }
+          assert_equal "edit", tool_call_frame[:data].dig("payload", "tool")
+          assert_nil tool_call_frame[:data].dig("payload", "toolkit")
+          assert_equal "app.rb", tool_call_frame[:data].dig("payload", "args", "path")
+
+          tool_result_frame = frames.find { |f| f[:event] == "tool_result" }
+          assert_equal "edit", tool_result_frame[:data].dig("payload", "tool")
+          assert_equal "app.rb", tool_result_frame[:data].dig("payload", "diff", "path")
+          assert_includes tool_result_frame[:data].dig("payload", "diff", "unified"), "-old"
+          assert_includes tool_result_frame[:data].dig("payload", "diff", "unified"), "+new"
+
+          # Verify GET /v1/sessions/:id/state transitioned running -> finished
+          get "/v1/sessions/#{session_id}/state", headers: AUTH
+          assert_response :ok
+          state_body = response.parsed_body
+          assert_equal "finished", state_body.dig("current", "state")
+          history_states = state_body["history"].map { |h| h["state"] }
+          assert_equal "running", history_states.first
+          assert_equal "finished", history_states.last
+
+          # Verify GET /v1/sessions/:id/usage reflects reported tokens
+          get "/v1/sessions/#{session_id}/usage", headers: AUTH
+          assert_response :ok
+          usage_body = response.parsed_body
+          assert_equal spec[:in_tok], usage_body["input_tokens"]
+          assert_equal spec[:out_tok], usage_body["output_tokens"]
+          assert_equal spec[:cache_tok], usage_body["cache_read_tokens"]
+
+          # Verify GET /v1/sessions/:id/transcript has both user_prompt and assistant_message
+          get "/v1/sessions/#{session_id}/transcript", headers: AUTH
+          assert_response :ok
+          entries = response.parsed_body["entries"]
+          assert_equal %w[user_prompt assistant_message], entries.map { |e| e["kind"] }
+          assert_equal secret_prompt, entries[0].dig("payload", "prompt")
+          assert_equal "Hello from #{spec[:harness]}!", entries[1].dig("payload", "text")
+          assert_equal 1, entries[1].dig("payload", "tool_calls").size
+          assert_equal "edit", entries[1].dig("payload", "tool_calls", 0, "tool")
+
+          # Verify raw SQLite rows contain NO plaintext of prompt or assistant reply
+          raw_ciphertexts = ActiveRecord::Base.connection.select_values(
+            "SELECT payload_ciphertext FROM transcript_entries WHERE session_id = '#{session_id}'"
+          )
+          assert_equal 2, raw_ciphertexts.size
+          raw_ciphertexts.each do |cipher|
+            refute_includes cipher, secret_prompt
+            refute_includes cipher, "Hello from #{spec[:harness]}!"
+          end
+        end
+      end
+    end
+  end
+
+  test "cancels a slow running turn cleanly and leaves session ready for a follow-up invocation" do
+    with_fake_harness do |script_path, capture_dir|
+      with_broker do
+        configure(
+          "http://127.0.0.1:1",
+          "DISPATCHER_HARNESS_BRIDGE_CMD" => "node #{script_path}"
+        )
+
+        session_id = "c" * 32
+        create_running_session(
+          session_id: session_id,
+          harness_id: "d" * 32,
+          operation_id: "e" * 32,
+          harness: "claude",
+          model_id: "anthropic/claude-sonnet-4-5"
+        )
+
+        post "/v1/sessions/#{session_id}/invocations",
+          params: {prompt: "SLOW_TURN please wait"},
+          headers: AUTH,
+          as: :json
+        assert_response :created
+        slow_inv_id = response.parsed_body.fetch("invocation_id")
+
+        pid_file = File.join(capture_dir, "#{slow_inv_id}.pid")
+        wait_until(timeout: 5.0) { File.exist?(pid_file) && !File.read(pid_file).strip.empty? }
+        child_pid = File.read(pid_file).strip.to_i
+        assert child_pid.positive?
+
+        # Wait until at least the first text_delta from the slow turn is persisted
+        wait_until(timeout: 5.0) do
+          get "/v1/sessions/#{session_id}/events", headers: AUTH.merge("Accept" => "application/json")
+          response.parsed_body["events"].any? { |e| e["type"] == "text_delta" }
+        end
+
+        post "/v1/sessions/#{session_id}/invocations/#{slow_inv_id}/cancel", headers: AUTH
+        assert_response :ok
+        assert_equal "cancelled", response.parsed_body["status"]
+        refute InvocationBridge.active?(slow_inv_id)
+
+        # Verify child process was actually terminated
+        assert_raises(Errno::ESRCH) { Process.kill(0, child_pid) }
+
+        # Follow-up invocation on the same session succeeds cleanly
+        post "/v1/sessions/#{session_id}/invocations",
+          params: {prompt: "Normal follow-up turn"},
+          headers: AUTH,
+          as: :json
+        assert_response :created
+        followup_inv_id = response.parsed_body.fetch("invocation_id")
+
+        wait_until(timeout: 10.0) do
+          get "/v1/sessions/#{session_id}/state", headers: AUTH
+          response.parsed_body.dig("current", "state") == "finished" &&
+            response.parsed_body.dig("current", "invocation_id") == followup_inv_id
+        end
+
+        get "/v1/sessions/#{session_id}/invocations", headers: AUTH
+        assert_response :ok
+        by_id = response.parsed_body["invocations"].index_by { |i| i["invocation_id"] }
+        assert_equal "cancelled", by_id.fetch(slow_inv_id)["status"]
+        assert_equal "finished", by_id.fetch(followup_inv_id)["status"]
+      end
+    end
+  end
+
+  test "records failed state and error event when harness exits non-zero without invocation_complete" do
+    with_fake_harness do |script_path, _capture_dir|
+      with_broker do
+        configure(
+          "http://127.0.0.1:1",
+          "DISPATCHER_HARNESS_BRIDGE_CMD" => "node #{script_path}"
+        )
+
+        session_id = "f" * 32
+        create_running_session(
+          session_id: session_id,
+          harness_id: "1" * 32,
+          operation_id: "2" * 32,
+          harness: "codex",
+          model_id: "openai/gpt-5.4"
+        )
+
+        post "/v1/sessions/#{session_id}/invocations",
+          params: {prompt: "CRASH_TURN boom"},
+          headers: AUTH,
+          as: :json
+        assert_response :created
+        invocation_id = response.parsed_body.fetch("invocation_id")
+
+        wait_until(timeout: 10.0) do
+          get "/v1/sessions/#{session_id}/state", headers: AUTH
+          response.parsed_body.dig("current", "state") == "failed"
+        end
+
+        get "/v1/sessions/#{session_id}/events", headers: AUTH.merge("Accept" => "application/json")
+        assert_response :ok
+        error_event = response.parsed_body["events"].find { |e| e["type"] == "error" }
+        assert_not_nil error_event
+        assert_equal invocation_id, error_event["invocation_id"]
+        assert_equal 42, error_event.dig("payload", "exit_status")
+      end
+    end
+  end
+
+  private
+
+  def create_running_session(session_id:, harness_id:, operation_id:, harness:, model_id:)
+    HostedPlacement.create!(
+      owner: "operator",
+      broker_id: "test-broker",
+      operation_id: operation_id,
+      launch_digest: "0" * 64,
+      project: "test-project",
+      compartment: "test-compartment",
+      policy_revision: "test-revision",
+      repository: "owner/repo",
+      session_id: session_id,
+      harness: harness,
+      interface: "stream-json",
+      model_id: model_id,
+      harness_id: harness_id,
+      status: "running"
+    )
+  end
+
+  def parse_sse(body)
+    body.split("\n\n").filter_map do |block|
+      next if block.strip.empty?
+
+      frame = {}
+      block.each_line do |line|
+        key, value = line.chomp.split(": ", 2)
+        case key
+        when "id" then frame[:id] = value.to_i
+        when "event" then frame[:event] = value
+        when "data" then frame[:data] = JSON.parse(value)
+        end
+      end
+      frame
+    end
+  end
+
+  def wait_until(timeout: 5.0)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    loop do
+      ActiveRecord::Base.connection.clear_query_cache
+      return if yield
+      if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        raise "Timed out waiting for condition after #{timeout}s (last status=#{response&.status}, body=#{response&.body.inspect})"
+      end
+
+      sleep 0.05
+    end
+  end
+
+  def with_fake_harness
+    Dir.mktmpdir("ap-fake-harness-", "/tmp") do |dir|
+      capture_dir = File.join(dir, "captures")
+      FileUtils.mkdir_p(capture_dir)
+      script_path = File.join(dir, "fake_harness.mjs")
+      File.write(script_path, fake_harness_source(capture_dir))
+      File.chmod(0o755, script_path)
+      yield script_path, capture_dir
+    end
+  end
+
+  def fake_harness_source(capture_dir)
+    <<~JS
+      import fs from 'node:fs';
+      import path from 'node:path';
+
+      const captureDir = #{capture_dir.to_json};
+      const chunks = [];
+      for await (const chunk of process.stdin) {
+        chunks.push(chunk);
+      }
+      const stdinText = Buffer.concat(chunks).toString('utf8').trim();
+      const input = stdinText ? JSON.parse(stdinText) : {};
+      const harness = process.env.AP_HARNESS || input.harness || 'claude';
+      const invocationId = process.env.AP_INVOCATION_ID || input.invocation_id || 'unknown';
+
+      fs.writeFileSync(
+        path.join(captureDir, `${invocationId}.json`),
+        JSON.stringify({
+          env: {
+            AP_HARNESS: process.env.AP_HARNESS,
+            AP_SESSION_ID: process.env.AP_SESSION_ID,
+            AP_INVOCATION_ID: process.env.AP_INVOCATION_ID,
+            AP_MODEL: process.env.AP_MODEL,
+            AP_THINKING_LEVEL: process.env.AP_THINKING_LEVEL,
+            AP_REPOSITORY: process.env.AP_REPOSITORY,
+          },
+          stdin: input,
+        }),
+      );
+
+      const emit = obj => process.stdout.write(`${JSON.stringify(obj)}\\n`);
+      const prompt = String(input.prompt || '');
+
+      if (prompt.startsWith('SLOW_TURN')) {
+        fs.writeFileSync(path.join(captureDir, `${invocationId}.pid`), String(process.pid));
+        emit({ type: 'system', subtype: 'init' });
+        emit({
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Working slowly...' } },
+        });
+        setInterval(() => {}, 1000);
+      } else if (prompt.startsWith('CRASH_TURN')) {
+        emit({ type: 'turn.started' });
+        process.stderr.write('simulated fatal crash\\n');
+        process.exit(42);
+      } else if (harness === 'claude') {
+        emit({ type: 'system', subtype: 'init' });
+        emit({
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello from ' } },
+        });
+        emit({
+          type: 'stream_event',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'claude!' } },
+        });
+        emit({
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'call_claude_1',
+                name: 'call_mcp_tool',
+                input: {
+                  ServerName: 'agent_plane',
+                  ToolName: 'edit',
+                  Arguments: { path: 'app.rb', old_string: 'old', new_string: 'new' },
+                },
+              },
+            ],
+          },
+        });
+        emit({
+          type: 'user',
+          message: {
+            content: [
+              { type: 'tool_result', tool_use_id: 'call_claude_1', content: 'edited app.rb', is_error: false },
+            ],
+          },
+        });
+        emit({
+          type: 'result',
+          is_error: false,
+          usage: { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 30 },
+        });
+      } else if (harness === 'pi') {
+        emit({ type: 'agent_start' });
+        emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hello from pi!' } });
+        emit({
+          type: 'tool_execution_start',
+          toolCallId: 'call_pi_1',
+          toolName: 'call_mcp_tool',
+          args: {
+            ServerName: 'sandbox',
+            ToolName: 'edit',
+            Arguments: { path: 'app.rb', oldText: 'old', newText: 'new' },
+          },
+        });
+        emit({
+          type: 'tool_execution_end',
+          toolCallId: 'call_pi_1',
+          toolName: 'call_mcp_tool',
+          result: 'edited app.rb',
+          isError: false,
+        });
+        emit({
+          type: 'agent_end',
+          usage: { input_tokens: 210, output_tokens: 60, cacheRead: 15 },
+        });
+      } else if (harness === 'codex') {
+        emit({ type: 'turn.started' });
+        emit({ type: 'item.delta', item_id: 'msg_1', delta: 'Hello from codex!' });
+        emit({
+          type: 'item.started',
+          item: {
+            id: 'call_codex_1',
+            type: 'function_call',
+            name: 'call_mcp_tool',
+            arguments: JSON.stringify({
+              ServerName: 'agent_plane',
+              ToolName: 'edit',
+              Arguments: { path: 'app.rb', old_str: 'old', new_str: 'new' },
+            }),
+          },
+        });
+        emit({
+          type: 'item.completed',
+          item: {
+            id: 'call_codex_1',
+            type: 'function_call_output',
+            output: 'edited app.rb',
+            is_error: false,
+          },
+        });
+        emit({
+          type: 'turn.completed',
+          usage: { input_tokens: 300, output_tokens: 90, cached_input_tokens: 50 },
+        });
+      } else if (harness === 'agy') {
+        emit({ type: 'turn_start' });
+        emit({ type: 'text_delta', text: 'Hello from agy!' });
+        emit({
+          type: 'tool_call',
+          call_id: 'call_agy_1',
+          tool: 'call_mcp_tool',
+          args: {
+            ServerName: 'agent_plane',
+            ToolName: 'edit',
+            Arguments: { path: 'app.rb', Target: 'old', Replacement: 'new' },
+          },
+        });
+        emit({
+          type: 'tool_result',
+          call_id: 'call_agy_1',
+          output: 'edited app.rb',
+          is_error: false,
+        });
+        emit({
+          type: 'invocation_complete',
+          usage: { input_tokens: 180, output_tokens: 75, cached_input_tokens: 20 },
+        });
+      }
+    JS
+  end
+end
