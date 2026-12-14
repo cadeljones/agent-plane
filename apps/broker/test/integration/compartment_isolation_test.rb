@@ -3,6 +3,8 @@ require "open3"
 
 class CompartmentIsolationTest < PlacementsTest
   setup do
+    StandIn.delete_all
+    Connection.delete_all
     @catalog_dir = Dir.mktmpdir("ap-broker-compartment-")
     @rev1 = init_compartment_catalog(@catalog_dir)
     @host_key = Tempfile.create("broker-compartment-host-key")
