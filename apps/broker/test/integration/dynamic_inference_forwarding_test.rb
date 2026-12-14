@@ -16,6 +16,7 @@ class DynamicInferenceForwardingTest < PlacementsTest
     @openai_key = "test-openai-key-#{SecureRandom.hex(12)}"
     @anthropic_key = "test-anthropic-key-#{SecureRandom.hex(12)}"
     @claude_oauth = "test-claude-oauth-#{SecureRandom.hex(12)}"
+    @chatgpt_oauth = "test-chatgpt-oauth-#{SecureRandom.hex(12)}"
     @baseten_key = "test-baseten-key-#{SecureRandom.hex(12)}"
 
     @provider.stop
@@ -176,8 +177,17 @@ class DynamicInferenceForwardingTest < PlacementsTest
       assert_equal [9, 4, "completed"], InferenceCall.order(:id).last.values_at(:input_tokens, :output_tokens, :outcome)
     end
 
-    # 2. claude-code subscription route injects Authorization: Bearer and anthropic-version
-    with_stub_upstream(content, expected_path: "/v1/messages", expected_headers: {"authorization" => "Bearer #{@claude_oauth}", "anthropic-version" => "2023-06-01"}) do |base_url, peer|
+    # 2. claude-code subscription route injects Authorization: Bearer, anthropic-version, anthropic-beta, and user-agent
+    with_stub_upstream(
+      content,
+      expected_path: "/v1/messages",
+      expected_headers: {
+        "authorization" => "Bearer #{@claude_oauth}",
+        "anthropic-version" => "2023-06-01",
+        "anthropic-beta" => "claude-code-20250219,oauth-2025-04-20",
+        "user-agent" => "claude-cli/2.1.334 (external, cli)"
+      }
+    ) do |base_url, peer|
       configure_dynamic_catalog(
         default_model: "claude-sonnet-4-6",
         default_harness: "claude",
@@ -212,6 +222,199 @@ class DynamicInferenceForwardingTest < PlacementsTest
       invoke_stream(ticket, route: "messages", model: "claude-sonnet-4-6")
       assert_response :ok
       assert_equal "claude-sonnet-4-6", peer.value.fetch("model")
+    end
+
+    # 3. claude-code explicit oauth_egress route injects anthropic-beta and user-agent headers
+    with_stub_upstream(
+      content,
+      expected_path: "/v1/messages",
+      expected_headers: {
+        "authorization" => "Bearer #{@claude_oauth}",
+        "anthropic-version" => "2023-06-01",
+        "anthropic-beta" => "claude-code-20250219,oauth-2025-04-20",
+        "user-agent" => "claude-cli/2.1.334 (external, cli)"
+      }
+    ) do |base_url, peer|
+      configure_dynamic_catalog(
+        default_model: "claude-sonnet-4-6",
+        default_harness: "claude",
+        routes_yaml: <<~YAML,
+          claude-oauth:
+            provider: anthropic
+            billing: subscription
+            auth_mode: oauth_egress
+            priority: 10
+            base_url: #{base_url}
+            inference_policies: [zero_data_retention, unrestricted]
+            allowed_harnesses: [claude]
+        YAML
+        models_yaml: <<~YAML,
+          models:
+            - id: claude-sonnet-4-6
+              route: claude-oauth
+              harnesses: [claude]
+        YAML
+        extra_env: {"BROKER_ROUTE_CLAUDE_OAUTH_OAUTH_TOKEN" => @claude_oauth}
+      )
+
+      lease = launch_harness(
+        project: "acme/app",
+        compartment: "acme",
+        repository: "acme/app",
+        harness: "claude",
+        interface: "stream-json",
+        model_id: "claude-sonnet-4-6"
+      )
+
+      ticket = exchange_ticket(lease, route: "messages", model: "claude-sonnet-4-6")
+      invoke_stream(ticket, route: "messages", model: "claude-sonnet-4-6")
+      assert_response :ok
+      assert_equal "claude-sonnet-4-6", peer.value.fetch("model")
+    end
+  end
+
+  test "translates chatgpt OAuth chat/completions requests to codex responses API and translates SSE back" do
+    # Verify default upstream URL for chatgpt OAuth route is chatgpt.com/backend-api/codex/responses
+    configure_dynamic_catalog(
+      default_model: "gpt-5.4",
+      routes_yaml: <<~YAML,
+        chatgpt:
+          provider: openai
+          billing: subscription
+          priority: 10
+          inference_policies: [zero_data_retention, unrestricted]
+          allowed_harnesses: [pi, codex]
+      YAML
+      models_yaml: <<~YAML,
+        models:
+          - id: gpt-5.4
+            route: chatgpt
+            harnesses: [pi, codex]
+      YAML
+      extra_env: {"BROKER_ROUTE_CHATGPT_OAUTH_TOKEN" => @chatgpt_oauth}
+    )
+    resolved = ModelRouteResolver.new(BrokerSettings.current).resolve!(
+      harness: "pi",
+      model_id: "gpt-5.4",
+      inference_policy: "zero_data_retention",
+      compartment: "acme"
+    )
+    assert_equal "https://chatgpt.com/backend-api/codex/responses", resolved.fetch("upstream_url")
+    assert_equal "oauth_egress", resolved.fetch("auth_mode")
+
+    codex_sse = [
+      "event: response.created\ndata: #{JSON.generate({type: "response.created", response: {id: "resp_abc123", model: "gpt-5.4", created_at: 1_700_000_000}})}\n\n",
+      "event: response.output_text.delta\ndata: #{JSON.generate({type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "Hello "})}\n\n",
+      "event: response.output_text.delta\ndata: #{JSON.generate({type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "world"})}\n\n",
+      "event: response.output_item.added\ndata: #{JSON.generate({type: "response.output_item.added", output_index: 1, item: {id: "fc_1", type: "function_call", call_id: "call_read_1", name: "read_file", arguments: ""}})}\n\n",
+      "event: response.function_call_arguments.delta\ndata: #{JSON.generate({type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_1", delta: "{\"path\":"})}\n\n",
+      "event: response.function_call_arguments.delta\ndata: #{JSON.generate({type: "response.function_call_arguments.delta", output_index: 1, item_id: "fc_1", delta: "\"foo.rb\"}"})}\n\n",
+      "event: response.completed\ndata: #{JSON.generate({type: "response.completed", response: {id: "resp_abc123", model: "gpt-5.4", status: "completed", usage: {input_tokens: 14, output_tokens: 9, total_tokens: 23}}})}\n\n"
+    ].join
+
+    with_stub_upstream(
+      codex_sse,
+      expected_path: "/backend-api/codex/responses",
+      expected_headers: {"authorization" => "Bearer #{@chatgpt_oauth}"}
+    ) do |base_url, peer|
+      configure_dynamic_catalog(
+        default_model: "gpt-5.4",
+        routes_yaml: <<~YAML,
+          chatgpt:
+            provider: openai
+            billing: subscription
+            priority: 10
+            inference_policies: [zero_data_retention, unrestricted]
+            allowed_harnesses: [pi, codex]
+        YAML
+        models_yaml: <<~YAML,
+          models:
+            - id: gpt-5.4
+              route: chatgpt
+              harnesses: [pi, codex]
+        YAML
+        extra_env: {
+          "BROKER_ROUTE_CHATGPT_OAUTH_TOKEN" => @chatgpt_oauth,
+          "BROKER_ROUTE_CHATGPT_BASE_URL" => base_url
+        }
+      )
+
+      lease = launch_harness(
+        project: "acme/app",
+        compartment: "acme",
+        repository: "acme/app",
+        harness: "pi",
+        interface: "rpc",
+        model_id: "gpt-5.4"
+      )
+
+      ticket = exchange_ticket(lease, route: "chat/completions", model: "gpt-5.4")
+      invoke_stream(
+        ticket,
+        route: "chat/completions",
+        model: "gpt-5.4",
+        messages: [
+          {role: "system", content: "You are a coding assistant."},
+          {role: "developer", content: "Be concise."},
+          {role: "user", content: "Inspect foo.rb"},
+          {
+            role: "assistant",
+            content: "Checking now.",
+            tool_calls: [{id: "call_prev", type: "function", function: {name: "list_files", arguments: "{}"}}]
+          },
+          {role: "tool", tool_call_id: "call_prev", content: "foo.rb"}
+        ],
+        tools: [{
+          type: "function",
+          function: {
+            name: "read_file",
+            description: "Read a file",
+            parameters: {type: "object", properties: {path: {type: "string"}}}
+          }
+        }],
+        tool_choice: "auto"
+      )
+      assert_response :ok
+
+      forwarded = peer.value
+      assert_equal "gpt-5.4", forwarded.fetch("model")
+      assert_equal "You are a coding assistant.\n\nBe concise.", forwarded.fetch("instructions")
+      assert_equal false, forwarded.fetch("store")
+      assert_equal true, forwarded.fetch("stream")
+      refute forwarded.key?("stream_options")
+      assert_equal [
+        {"role" => "user", "content" => [{"type" => "input_text", "text" => "Inspect foo.rb"}]},
+        {"type" => "message", "role" => "assistant", "content" => [{"type" => "output_text", "text" => "Checking now."}]},
+        {"type" => "function_call", "call_id" => "call_prev", "name" => "list_files", "arguments" => "{}"},
+        {"type" => "function_call_output", "call_id" => "call_prev", "output" => "foo.rb"}
+      ], forwarded.fetch("input")
+      assert_equal [{
+        "type" => "function",
+        "name" => "read_file",
+        "description" => "Read a file",
+        "parameters" => {"type" => "object", "properties" => {"path" => {"type" => "string"}}}
+      }], forwarded.fetch("tools")
+      assert_equal "auto", forwarded.fetch("tool_choice")
+
+      frames = response.body.split("\n\n")
+      assert_equal "data: [DONE]", frames.last
+      chunks = frames[0...-1].map { |frame| JSON.parse(frame.delete_prefix("data: ")) }
+      assert_equal 6, chunks.size
+
+      assert_equal({"role" => "assistant", "content" => "Hello "}, chunks[0].dig("choices", 0, "delta"))
+      assert_equal({"content" => "world"}, chunks[1].dig("choices", 0, "delta"))
+      assert_equal([{
+        "index" => 0,
+        "id" => "call_read_1",
+        "type" => "function",
+        "function" => {"name" => "read_file", "arguments" => ""}
+      }], chunks[2].dig("choices", 0, "delta", "tool_calls"))
+      assert_equal([{"index" => 0, "function" => {"arguments" => "{\"path\":"}}], chunks[3].dig("choices", 0, "delta", "tool_calls"))
+      assert_equal([{"index" => 0, "function" => {"arguments" => "\"foo.rb\"}"}}], chunks[4].dig("choices", 0, "delta", "tool_calls"))
+
+      assert_equal "tool_calls", chunks[5].dig("choices", 0, "finish_reason")
+      assert_equal({"prompt_tokens" => 14, "completion_tokens" => 9, "total_tokens" => 23}, chunks[5]["usage"])
+      assert_equal [14, 9, "completed"], InferenceCall.order(:id).last.values_at(:input_tokens, :output_tokens, :outcome)
     end
   end
 
@@ -412,9 +615,12 @@ class DynamicInferenceForwardingTest < PlacementsTest
     response.parsed_body.fetch("ticket")
   end
 
-  def invoke_stream(ticket, route:, model:)
+  def invoke_stream(ticket, route:, model:, messages: [], tools: nil, tool_choice: nil)
+    body = {model: model, stream: true, messages: messages}
+    body[:tools] = tools unless tools.nil?
+    body[:tool_choice] = tool_choice unless tool_choice.nil?
     post "/v1/inference/#{route}",
-      params: JSON.generate(model: model, stream: true, messages: []),
+      params: JSON.generate(body),
       headers: headers(@gateway_token).merge("X-Agent-Plane-Ticket" => ticket)
   end
 
@@ -430,10 +636,15 @@ class DynamicInferenceForwardingTest < PlacementsTest
         actual_path = request_line.split(" ")[1]
         raise "wrong path: #{actual_path.inspect} != #{expected_path.inspect}" unless actual_path == expected_path
 
-        credentials = head.scan(/^(authorization|x-api-key|x-agent-plane-ticket|anthropic-version): ([^\r\n]+)/i)
+        all_headers = head.scan(/^([A-Za-z0-9-]+): ([^\r\n]+)/).to_h { |k, v| [k.downcase, v] }
+        credentials = head.scan(/^(authorization|x-api-key|x-agent-plane-ticket|anthropic-version|anthropic-beta): ([^\r\n]+)/i)
         actual_headers = credentials.to_h.transform_keys(&:downcase)
-        unless credentials.size == expected_headers.size && actual_headers == expected_headers
-          raise "wrong headers: #{actual_headers.inspect} != #{expected_headers.inspect}"
+        expected_auth = expected_headers.slice("authorization", "x-api-key", "x-agent-plane-ticket", "anthropic-version", "anthropic-beta")
+        unless credentials.size == expected_auth.size && actual_headers == expected_auth
+          raise "wrong headers: #{actual_headers.inspect} != #{expected_auth.inspect}"
+        end
+        expected_headers.each do |k, v|
+          raise "wrong header #{k}: #{all_headers[k].inspect} != #{v.inspect}" unless all_headers[k] == v
         end
 
         data = JSON.parse(socket.read(Integer(head[/content-length: (\d+)/i, 1])))

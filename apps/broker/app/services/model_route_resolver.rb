@@ -14,7 +14,7 @@ class ModelRouteResolver
     "claude" => "https://api.anthropic.com/v1/messages",
     "claude-code" => "https://api.anthropic.com/v1/messages",
     "openai" => "https://api.openai.com/v1/chat/completions",
-    "chatgpt" => "https://api.openai.com/v1/chat/completions",
+    "chatgpt" => "https://chatgpt.com/backend-api/codex/responses",
     "baseten" => "https://inference.baseten.co/v1/chat/completions",
     "google" => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     "google-api" => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
@@ -22,6 +22,14 @@ class ModelRouteResolver
     "vercel" => "https://ai-gateway.vercel.sh/v1/chat/completions",
     "vercel-ai-gateway" => "https://ai-gateway.vercel.sh/v1/chat/completions"
   }.freeze
+
+  def self.codex_responses_route?(route_name:, provider:, auth_mode:)
+    route_name == "chatgpt" || provider == "chatgpt" || (auth_mode == "oauth_egress" && provider == "openai")
+  end
+
+  def self.claude_oauth_route?(provider:, auth_mode:)
+    ANTHROPIC_API_KEY_PROVIDERS.include?(provider) && %w[oauth_egress first_party_passthrough].include?(auth_mode)
+  end
 
   def initialize(settings, env: nil)
     @settings = settings
@@ -296,6 +304,10 @@ class ModelRouteResolver
     env_provider_url = non_empty(@env["BROKER_#{env_slug(provider)}_UPSTREAM_URL"]) ||
       non_empty(@env["BROKER_#{env_slug(provider)}_BASE_URL"])
     return env_provider_url if env_provider_url
+
+    if self.class.codex_responses_route?(route_name: name, provider: provider, auth_mode: auth_mode)
+      return DEFAULT_UPSTREAM_URLS["chatgpt"]
+    end
 
     DEFAULT_UPSTREAM_URLS[provider]
   end

@@ -21,6 +21,8 @@ class InferenceRoute
 
   def inspect = "#<InferenceRoute url=#{url.inspect} model=#{model.inspect}>"
 
+  def wire_protocol = :passthrough
+
   def disclosed_in?(event) = @key && event.include?(@key)
 
   def headers
@@ -58,14 +60,28 @@ class InferenceRoute
   end
 
   class Dynamic
-    attr_reader :url, :model, :digest
+    CLAUDE_OAUTH_BETA = "claude-code-20250219,oauth-2025-04-20"
+    CLAUDE_OAUTH_USER_AGENT = "claude-cli/2.1.334 (external, cli)"
+
+    attr_reader :url, :model, :digest, :wire_protocol
 
     def initialize(route:, resolved:, model_id:)
       raw_url = resolved["upstream_url"]
       auth_header = resolved["auth_header"]
       raise ArgumentError, "Missing upstream URL or auth header" if raw_url.to_s.strip.empty? || auth_header.to_s.strip.empty?
 
-      @url = normalize_url(raw_url.strip, route, resolved["provider"]).freeze
+      route_name = resolved["route_name"]
+      provider = resolved["provider"]
+      auth_mode = resolved["auth_mode"]
+      @wire_protocol = if route == "chat/completions" &&
+          ModelRouteResolver.codex_responses_route?(route_name: route_name, provider: provider, auth_mode: auth_mode)
+        :codex_responses
+      else
+        :passthrough
+      end
+      @claude_oauth = ModelRouteResolver.claude_oauth_route?(provider: provider, auth_mode: auth_mode)
+
+      @url = normalize_url(raw_url.strip, route, provider).freeze
       @model = (resolved["upstream_model"] || model_id).to_s.freeze
       raise ArgumentError, "Invalid upstream model" unless /\A[A-Za-z0-9][A-Za-z0-9_.:\/-]{0,199}\z/.match?(@model)
 
@@ -78,7 +94,8 @@ class InferenceRoute
       @secret = @auth_header_value.delete_prefix("Bearer ").freeze
       @digest = Digest::SHA256.hexdigest(JSON.generate([
         route,
-        resolved["route_name"],
+        route_name,
+        @wire_protocol.to_s,
         @url,
         @model,
         @auth_header_name,
@@ -93,7 +110,11 @@ class InferenceRoute
 
     def headers
       result = {}
-      result["anthropic-version"] = "2023-06-01" if @messages
+      result["anthropic-version"] = "2023-06-01" if @messages || @claude_oauth
+      if @claude_oauth
+        result["anthropic-beta"] = CLAUDE_OAUTH_BETA
+        result["user-agent"] = CLAUDE_OAUTH_USER_AGENT
+      end
       result[@auth_header_name] = @auth_header_value
       result
     end
@@ -107,7 +128,9 @@ class InferenceRoute
         raise ArgumentError, "Invalid dynamic inference route URL"
       end
 
-      if ["", "/"].include?(uri.path) || ["/v1", "/v1/"].include?(uri.path)
+      if @wire_protocol == :codex_responses
+        uri.path = "/backend-api/codex/responses" if ["", "/"].include?(uri.path)
+      elsif ["", "/"].include?(uri.path) || ["/v1", "/v1/"].include?(uri.path)
         uri.path = "/v1/#{route}"
       elsif route == "chat/completions" && ModelRouteResolver::ANTHROPIC_API_KEY_PROVIDERS.include?(provider) && uri.path == "/v1/messages"
         uri.path = "/v1/chat/completions"
