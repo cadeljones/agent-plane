@@ -17,6 +17,12 @@ Rails.application.routes.draw do
       resource :state, only: %i[show create], controller: "session_states"
       resource :usage, only: %i[show create], controller: "session_usages"
       resources :attachments, only: :create, controller: "session_attachments"
+      resources :invocations, controller: "session_invocations", only: %i[index create], param: :invocation_id,
+        constraints: {session_id: /[0-9a-f]{32}/, invocation_id: /[0-9a-f]{32}/} do
+        post :cancel, on: :member
+      end
+      resources :events, controller: "session_events", only: %i[index create],
+        constraints: {session_id: /[0-9a-f]{32}/}
     end
 
     resources :projects, only: :index do

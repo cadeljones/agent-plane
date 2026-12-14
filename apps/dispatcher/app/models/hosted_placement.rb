@@ -79,6 +79,30 @@ class HostedPlacement < ActiveRecord::Base
     end
   end
 
+  def resume_for_invocation!(bindings)
+    with_lock do
+      raise Conflict unless latest_confirmed == self
+      raise Conflict if status == "stopping"
+      return self unless TERMINAL_STATUSES.include?(status)
+
+      self.class.create!(
+        bindings.merge(
+          "session_id" => session_id,
+          "harness" => harness,
+          "interface" => interface,
+          "model_id" => model_id,
+          "sandbox_id" => sandbox_id,
+          "workspace_seconds" => workspace_seconds,
+          "resume_from" => harness_id,
+          "operation_id" => SecureRandom.hex(16),
+          "launch_digest" => "resume:#{launch_digest}",
+          "harness_id" => SecureRandom.hex(16),
+          "status" => "running"
+        )
+      )
+    end
+  end
+
   private
 
   def latest_confirmed

@@ -4,7 +4,13 @@ class HostedLaunch
   CLAIMS = %w[aud compartment exp harness iat interface jti lease_seconds model_id policy_revision project repository resume_from sandbox_id session_id].freeze
   DEMAND_CLAIMS = (CLAIMS + %w[workspace_seconds]).sort.freeze
   SUSPEND_CLAIMS = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
-  INTERFACES = {"pi" => %w[tui rpc], "claude" => %w[tui stream-json]}.freeze
+  INTERFACES = {
+    "pi" => %w[tui rpc].freeze,
+    "claude" => %w[tui stream-json].freeze,
+    "codex" => %w[tui rpc stream-json].freeze,
+    "agy" => %w[tui rpc stream-json].freeze
+  }.freeze
+  HARNESSES = INTERFACES.keys.freeze
   MODEL_ID = %r{\A[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}\z}
   PLACEMENT_FIELDS = %w[harness interface model_id sandbox_id resume_from session_id workspace_seconds].freeze
 
