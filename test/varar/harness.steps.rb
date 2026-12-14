@@ -50,7 +50,7 @@ module HarnessSteps
       spec: "spec/4_harness.md#where-it-runs",
       sentences: [
         "A harness host runs harnesses and nothing a session asks it to run.",
-        "It holds no repository checkout, and no command the agent chooses runs on it."
+        "It holds no repository checkout, never mounts a host or container control socket (such as a Docker socket) or infrastructure credentials into a harness, and no command the agent chooses runs on it."
       ],
       status: :implemented,
       files: [

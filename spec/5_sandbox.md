@@ -6,7 +6,7 @@ Every sandbox belongs to a project, and optionally to a session.
 
 A command finishing and a sandbox ending are separate events. A launch can request cleanup when a command exits, or keep the workspace for later commands within its authorized lifetime. A session may use several sandboxes, for example to edit code and run tests in parallel, each with its own sandbox identity and lease. An API client may launch an app directly in a project without a session.
 
-Every sandbox in a project starts from that project's newest [snapshot](3_provisioner.md#snapshots) for its sandbox runtime (or from a sealed prepared base when no snapshot exists), so dependencies and builds are already in its workspace. Hosted sessions may also launch with a deferred workspace that materializes on demand on the first sandbox tool call.
+Every sandbox in a project starts from that project's newest [snapshot](3_provisioner.md#snapshots) for its sandbox runtime (or from a sealed prepared base when no snapshot exists), so dependencies and builds are already in its workspace. Hosted sessions authorized for workspace tools may also launch with a deferred workspace—starting inference before any sandbox exists and waiting for on-demand placement on the first workspace tool call—while sessions without workspace authority receive no workspace tools.
 
 Workspace handoff between sandboxes happens only via Git: an additional sandbox checks out a repository ref through its git sandbox grant rather than mounting or copying another sandbox's filesystem.
 
