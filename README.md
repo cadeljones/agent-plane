@@ -53,14 +53,19 @@ grants:
   sandbox:
     granted: {cpu: 2, memory: 4GiB, surfaces: [owned]}
     requestable: {cpu: 8, memory: 16GiB, surfaces: [owned]}
-  github:
-    sandbox: true
-    env: GH_TOKEN
-    repositories: [acme/web-app]
-    permissions: {contents: write, pull_requests: write}
+  env:
+    GH_TOKEN:
+      connection: acme-github
+      repositories: [acme/web-app]
+      permissions: {contents: write, pull_requests: write}
   mcp:
-    granted: [sentry.list_issues, linear.list_issues, linear.create_comment]
-    requestable: [github.merge_pull_request]
+    sentry:
+      connection: acme-sentry
+      granted: [list_issues]
+      requestable: [resolve_issue]
+    linear:
+      connection: acme-linear
+      granted: [list_issues, create_comment]
 ```
 
 This session starts with all its `granted` compute in one sandbox. It may ask an operator for up to 8 CPUs and 16 GiB total on owned hardware, but cannot ask for an elastic surface. See [grant policies](spec/6_capabilities.md#grant-policies).
