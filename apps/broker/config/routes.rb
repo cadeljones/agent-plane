@@ -11,6 +11,9 @@ Rails.application.routes.draw do
       post :suspend, on: :member
       post :workspace, on: :member
     end
+    resources :connections, param: :name, only: %i[index create] do
+      post :revoke, on: :member
+    end
   end
   post "/v1/sandboxes", to: "sandboxes#create"
   post "/v1/sandboxes/:id/:operation", to: "sandboxes#lifecycle",
