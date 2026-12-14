@@ -63,10 +63,6 @@ class HarnessesTest < PlacementsTest
     demand(lease, key)
     assert_equal "suspended", response.parsed_body.fetch("status")
     demand(lease, key, after: id)
-    assert_error 409, "capacity_exhausted"
-    assert @provider.requests.empty?
-    travel 91.seconds
-    demand(lease, key, after: id)
     assert_response :ok
     replacement = response.parsed_body
     refute_equal id, replacement.fetch("sandbox_id")
@@ -525,8 +521,6 @@ class HarnessesTest < PlacementsTest
     place(token)
     assert_response :ok
     assert @provider.requests.empty?
-    submit(launch({"memory_mib" => 1024}))
-    assert_error 409, "capacity_exhausted"
     place(hosted("resume_from" => lease.harness_id))
     assert_error 409, "operation_conflict"
 
@@ -721,6 +715,18 @@ class HarnessesTest < PlacementsTest
     get "/v1/harnesses/#{lease.harness_id}", headers: headers
     assert_response :ok
     assert_equal({"status" => "expired", "harness_id" => lease.harness_id}, response.parsed_body)
+  end
+
+  test "multiple concurrent harness and sandbox leases exceeding aggregate bounds are all allowed" do
+    3.times do
+      provider_status("running")
+      place(hosted("session_id" => SecureRandom.hex(16)))
+      assert_response :ok
+    end
+    submit(launch({"cpus" => 2, "memory_mib" => 2048}))
+    assert_response :ok
+    assert_equal 3, HarnessLease.count
+    assert_equal 1, SandboxLease.count
   end
 
   private

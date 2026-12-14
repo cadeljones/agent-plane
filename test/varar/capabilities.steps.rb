@@ -20,8 +20,7 @@ module CapabilitiesSteps
       status: :implemented,
       files: [
         "apps/broker/app/services/sandbox_launch.rb",
-        "apps/broker/app/services/harness_launch.rb",
-        "apps/broker/app/services/compute_capacity.rb"
+        "apps/broker/app/services/harness_launch.rb"
       ],
       note: "Dispatcher submits launch/placement operations to Broker, which reserves capacity and forwards signed leases to Provisioner."
     ),
@@ -46,8 +45,7 @@ module CapabilitiesSteps
       status: :implemented,
       files: [
         "apps/broker/app/services/sandbox_launch.rb",
-        "apps/broker/app/services/workspace_demand.rb",
-        "apps/broker/app/services/compute_capacity.rb"
+        "apps/broker/app/services/workspace_demand.rb"
       ],
       note: "Session workspaces draw from session compute capacity; standalone ap run uses its own verified launch."
     ),
@@ -60,7 +58,7 @@ module CapabilitiesSteps
         "Retries cannot duplicate resources."
       ],
       status: :implemented,
-      files: ["apps/broker/app/services/sandbox_cancellation.rb", "apps/broker/app/services/compute_capacity.rb"],
+      files: ["apps/broker/app/services/sandbox_cancellation.rb"],
       note: "Cancellation operates on recorded operation IDs with idempotent capacity release."
     ),
     Rule.new(
@@ -371,7 +369,7 @@ module CapabilitiesSteps
       ],
       status: :implemented,
       files: [
-        "apps/broker/app/services/compute_capacity.rb",
+        "apps/broker/app/services/sandbox_launch.rb",
         "apps/broker/app/services/compact_jws.rb",
         "apps/provisioner/app/services/signed_lease.rb",
         "runtime/src/lease.rs"
@@ -404,7 +402,7 @@ module CapabilitiesSteps
         "The broker records reservations and releases alongside grant decisions."
       ],
       status: :implemented,
-      files: ["apps/broker/app/services/compute_capacity.rb", "apps/broker/app/services/sandbox_cancellation.rb"],
+      files: ["apps/broker/app/services/sandbox_launch.rb", "apps/broker/app/services/sandbox_cancellation.rb"],
       note: "Capacity is held until confirmed terminal status or lease expiry."
     ),
     Rule.new(

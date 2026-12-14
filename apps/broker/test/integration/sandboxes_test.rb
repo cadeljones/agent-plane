@@ -41,7 +41,7 @@ class SandboxesTest < PlacementsTest
     assert @provider.requests.empty?
   end
 
-  test "snapshot builds reserve the same capacity and retry with identical scoped signed claims" do
+  test "snapshot builds retry with identical scoped signed claims" do
     freeze_time do
       now = Time.now.to_i
       claims = snapshot_claims.merge("cpus" => 2, "exp" => now + 5)
@@ -60,11 +60,6 @@ class SandboxesTest < PlacementsTest
         "snapshot" => {"project" => "example", "compartment" => "lab", "build" => true}},
         CompactJws.verify(request.body.fetch("lease"), @runtime_key))
 
-      submit(launch)
-      assert_error 409, "capacity_exhausted"
-      submit(workspace_launch(SecureRandom.hex(16)))
-      assert_error 409, "capacity_exhausted"
-      assert @provider.requests.empty?
       SandboxLease.connection_pool.disconnect!
       travel 5.seconds
       submit(token)
@@ -155,17 +150,13 @@ class SandboxesTest < PlacementsTest
     assert @provider.requests.empty?
   end
 
-  test "an unconfirmed reply holds all capacity and retries with identical signed bytes after reconnecting" do
+  test "an unconfirmed reply retries with identical signed bytes after reconnecting" do
     token = launch({"cpus" => 2})
     @provider.replies << ->(_request) { [nil, nil] }
     submit(token)
     assert_error 502, "provisioner_unconfirmed"
     original = @provider.requests.pop(true).body
     assert_equal "reserved", SandboxLease.sole.status
-
-    submit(launch)
-    assert_error 409, "capacity_exhausted"
-    assert @provider.requests.empty?
 
     SandboxLease.connection_pool.disconnect!
     submit(token)
@@ -218,7 +209,7 @@ class SandboxesTest < PlacementsTest
     assert_equal 2, @provider.requests.size
   end
 
-  test "expiry releases capacity, scrubs the lease and retains a non-relaunchable operation record" do
+  test "expiry scrubs the lease and retains a non-relaunchable operation record" do
     freeze_time do
       token = launch({"memory_mib" => 1024, "lease_seconds" => 5})
       @provider.replies << ->(_request) { ["503 Unavailable", ""] }
@@ -227,8 +218,6 @@ class SandboxesTest < PlacementsTest
       @provider.requests.pop(true)
       lease = SandboxLease.sole
 
-      submit(launch)
-      assert_error 409, "capacity_exhausted"
       travel 5.seconds
       assert_equal 1, SandboxLease.expire_due!
       assert_equal 0, SandboxLease.expire_due!
@@ -245,7 +234,7 @@ class SandboxesTest < PlacementsTest
     end
   end
 
-  test "command exit is cached but capacity is held until lease expiry" do
+  test "command exit is cached across lease expiry" do
     freeze_time do
       token = launch({"cpus" => 2, "lease_seconds" => 3})
       @provider.replies << ->(request) { ["200 OK", JSON.generate(sandbox_id: payload(request.body.fetch("lease")).fetch("sub"), status: "exited")] }
@@ -253,8 +242,6 @@ class SandboxesTest < PlacementsTest
       assert_response :ok
       assert_equal "exited", response.parsed_body.fetch("status")
       @provider.requests.pop(true)
-      submit(launch)
-      assert_error 409, "capacity_exhausted"
       travel 3.seconds
       submit(token)
       assert_response :ok
@@ -265,9 +252,15 @@ class SandboxesTest < PlacementsTest
     end
   end
 
-  test "distinct requests racing for the same capacity can reserve only one allocation" do
+  test "concurrent allocations exceeding per-allocation bounds in aggregate are all allowed while oversized single requests are rejected" do
+    submit(launch({"cpus" => 3}))
+    assert_error 403, "launch_not_authorized"
+    submit(launch({"memory_mib" => 1025}))
+    assert_error 403, "launch_not_authorized"
+    assert_empty SandboxLease.all
+
     start = Queue.new
-    tokens = [launch({"cpus" => 2}), launch({"cpus" => 2})]
+    tokens = 3.times.map { launch({"cpus" => 2, "memory_mib" => 1024}) }
     results = tokens.map do |token|
       Thread.new do
         client = ActionDispatch::Integration::Session.new(Rails.application)
@@ -276,10 +269,10 @@ class SandboxesTest < PlacementsTest
         client.response.status
       end
     end
-    2.times { start << true }
-    assert_equal [200, 409], results.map(&:value).sort
-    assert_equal 1, SandboxLease.count
-    assert_equal 1, @provider.requests.size
+    3.times { start << true }
+    assert_equal [200, 200, 200], results.map(&:value)
+    assert_equal 3, SandboxLease.count
+    assert_equal 3, @provider.requests.size
   end
 
   test "does not reroute a reserved authorization to a changed target" do
@@ -394,8 +387,6 @@ class SandboxesTest < PlacementsTest
     refute_equal lease["workspace"]["token_sha256"], wake["workspace"]["token_sha256"]
     lifecycle(id, "archive", session)
     assert_error 409, "operation_conflict"
-    submit(launch)
-    assert_error 409, "capacity_exhausted"
     submit(token)
     assert_response :ok
     assert_equal "suspended", response.parsed_body.fetch("status")

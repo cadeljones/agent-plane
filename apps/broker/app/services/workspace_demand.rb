@@ -73,7 +73,6 @@ class WorkspaceDemand
 
   def reserve(prior, now)
     cpus, memory = NomadDispatch::SANDBOX_PROFILE
-    ComputeCapacity.check!(@settings, now, cpus, memory)
     id = SecureRandom.hex(16)
     lease = SandboxLease.new(@harness.attributes.slice("project", "compartment", "repository", "policy_revision",
       "runtime_id", "provisioner_url", "session_id"))

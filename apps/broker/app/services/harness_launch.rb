@@ -116,7 +116,6 @@ class HarnessLaunch
 
       raise LaunchAuthorization::Invalid unless claims["iat"] <= now && now < claims["exp"]
       check_session!(claims, now)
-      ComputeCapacity.check!(@settings, now, CPU, MEMORY)
       lease = HarnessLease.new(claims.slice("project", "compartment", "repository", "policy_revision", "template",
         "harness", "interface", "session_id", "model_id", "sandbox_id", "workspace_seconds"))
       lease.assign_attributes(operation_id: claims.fetch("jti"), harness_id: SecureRandom.hex(16),
