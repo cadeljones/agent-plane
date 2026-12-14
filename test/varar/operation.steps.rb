@@ -15,8 +15,9 @@ module OperationSteps
         "An operator on an Apple Silicon Mac (or Linux workstation) downloads the `ap` release archive from GitHub Releases, places `ap` on `PATH`, and runs `ap init`.",
         "`ap init` downloads and verifies the pinned sandbox runtime and agent-plane release bundle, generates the operator's Ed25519 keypair in `$HOME/.agent-plane-appliance`, initializes a starter template catalog with a default project rule for public GitHub repositories, and registers `ap daemon` (with `launchd` on macOS or `systemd --user` on Linux) to supervise the local dispatcher, access broker, provisioner, model gateway, MCP gateway, and local compute surface without requiring Nomad or Kubernetes."
       ],
-      status: :todo,
-      note: "Needs `ap daemon` local process supervisor (`launchd`/`systemd`) replacing local Nomad for single-machine `ap init`."
+      status: :implemented,
+      files: ["ap/src/init.rs", "ap/src/daemon.rs", "ap/src/main.rs", "ap/tests/init_and_upgrade.rs"],
+      note: "`ap init` initializes private home, operator Ed25519 keypair, starter Git catalog, daemon manifest, and launchd/systemd unit pointing to `ap daemon` without Nomad."
     ),
     Rule.new(
       id: "OP-STATUS-REPORTING",
@@ -114,8 +115,9 @@ module OperationSteps
         "Upgrades must never kill running sandboxes or active sessions.",
         "On a single-machine installation, downloading a newer `ap` release and running `ap upgrade` fetches and verifies the matching release bundle, runs expand-and-contract database migrations for the dispatcher and access broker, and has `ap daemon` restart control-plane services with health checks (rolling back on failure) while active sandboxes, harnesses, session and sandbox identities, and durable transcripts stay intact."
       ],
-      status: :todo,
-      note: "Needs `ap upgrade` via `ap daemon` with expand-and-contract migrations, health checks, and rollback preserving running sandboxes."
+      status: :implemented,
+      files: ["ap/src/init.rs", "ap/src/daemon.rs", "ap/src/main.rs", "ap/tests/init_and_upgrade.rs"],
+      note: "`ap upgrade` upgrades supervised control-plane services via `ap daemon` `POST /v1/upgrade` with health checks and automatic rollback while preserving detached sandboxes."
     ),
     Rule.new(
       id: "OP-UPGRADE-CLUSTER-ROLLING",
