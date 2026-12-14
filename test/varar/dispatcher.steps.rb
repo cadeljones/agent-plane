@@ -202,17 +202,6 @@ module DispatcherSteps
       ],
       status: :someday,
       note: "Deferred (Someday/Maybe): follow-up sessions via MCP and intercom."
-    ),
-    Rule.new(
-      id: "DISP-ADDITIONAL-SANDBOX-TOOL",
-      spec: "spec/2_dispatcher.md#launching-by-repository",
-      sentences: [
-        "The sandbox compute tool is a separate capability, not a dispatcher tool.",
-        "An additional sandbox requires a [compute lease](6_capabilities.md#leases) against the requesting session's grant, gets its own sandbox identity in the same compartment with the template's sandbox grants or a narrower subset, and checks out its code via Git.",
-        "The dispatcher reports completion or failure to the requesting session."
-      ],
-      status: :someday,
-      note: "Deferred (Someday/Maybe): multi-sandbox compute tool per session."
     )
   ])
 end

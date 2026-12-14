@@ -77,7 +77,7 @@ module HarnessSteps
       spec: "spec/4_harness.md#tools",
       sentences: [
         "Sandbox and MCP tools are optional and independent.",
-        "Without a sandbox endpoint the adapter omits shell and workspace tools; it never falls back to local execution.",
+        "Without a sandbox grant the adapter omits shell and workspace tools; it never falls back to local execution.",
         "Without a toolkit it exposes no MCP tools."
       ],
       status: :implemented,
@@ -89,12 +89,19 @@ module HarnessSteps
       id: "HARNESS-SANDBOX-ENDPOINT-TOOLS",
       spec: "spec/4_harness.md#tools",
       sentences: [
-        "**The sandbox endpoint,** for every shell command, file read, file write and edit.",
-        "A harness has no local filesystem or shell tool; a harness adapter turns those tools into sandbox calls."
+        "**The sandbox capability (via the MCP gateway),** for every shell command, file read, file write, edit, and sandbox lifecycle call provided by the [provisioner](3_provisioner.md#sandbox-compute-tools).",
+        "A harness has no local filesystem or shell tool; a harness adapter binds the session's default sandbox as the target for native workspace tools (`bash`, `read`, `write`, `edit`) and exposes the session's allowed features and compute bounds in its injected skills."
       ],
       status: :implemented,
-      files: ["harnesses/claude/restrictions.py", "harnesses/pi/launch.mjs", "runtime/src/workspace.rs", "runtime/src/tool.py"],
-      note: "Hosted Pi and Claude adapters proxy shell and file tools to the sandbox endpoint."
+      files: [
+        "harnesses/adapter/config_layout.mjs",
+        "harnesses/adapter/index.mjs",
+        "harnesses/pi/sandbox.mjs",
+        "harnesses/claude/restrictions.py",
+        "runtime/src/workspace.rs",
+        "runtime/src/tool.py"
+      ],
+      note: "Harness adapter binds the session's default sandbox through the unified sandbox capability MCP API and injects read-only sandbox-compute/SKILL.md with allowed features and compute bounds."
     ),
     Rule.new(
       id: "HARNESS-MCP-GATEWAY-TOOLS",
