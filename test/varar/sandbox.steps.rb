@@ -60,7 +60,7 @@ module SandboxSteps
       id: "SANDBOX-DEFERRED-WORKSPACE",
       spec: "spec/5_sandbox.md#sandbox",
       sentences: [
-        "Hosted sessions may also launch with a deferred workspace that materializes on demand on the first sandbox tool call."
+        "Hosted sessions authorized for workspace tools may also launch with a deferred workspace—starting inference before any sandbox exists and waiting for on-demand placement on the first workspace tool call—while sessions without workspace authority receive no workspace tools."
       ],
       status: :implemented,
       files: ["runtime/src/harness/demand.rs", "apps/broker/app/services/workspace_demand.rb"],
