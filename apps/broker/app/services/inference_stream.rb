@@ -74,7 +74,12 @@ class InferenceStream
       data = translate_codex_responses_request(data)
     else
       data["model"] = @provider.model
-      data["stream_options"] = {"include_usage" => true} if @call.route == "chat/completions"
+      if @call.route == "chat/completions"
+        data["stream_options"] = {"include_usage" => true}
+        inject_vertex_thought_signatures!(data)
+      elsif @call.route == "messages"
+        ensure_claude_oauth_system!(data)
+      end
     end
     @worker = Thread.new { receive(data) }
     @first = @events.pop
@@ -274,6 +279,43 @@ class InferenceStream
     end
   end
 
+  CLAUDE_CODE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude."
+  VERTEX_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+  def inject_vertex_thought_signatures!(data)
+    return unless @provider.url.include?("endpoints/openapi")
+    return unless data["messages"].is_a?(Array)
+
+    data["messages"].each do |msg|
+      next unless msg.is_a?(Hash) && msg["role"] == "assistant" && msg["tool_calls"].is_a?(Array)
+      msg["tool_calls"].each do |tc|
+        next unless tc.is_a?(Hash)
+        next if tc.dig("extra_content", "google", "thought_signature").is_a?(String)
+        extra = tc["extra_content"].is_a?(Hash) ? tc["extra_content"].dup : {}
+        google = extra["google"].is_a?(Hash) ? extra["google"].dup : {}
+        google["thought_signature"] = VERTEX_SKIP_THOUGHT_SIGNATURE
+        extra["google"] = google
+        tc["extra_content"] = extra
+      end
+    end
+  end
+
+  def ensure_claude_oauth_system!(data)
+    return unless @provider.headers["anthropic-beta"].to_s.include?("oauth-")
+
+    existing = data["system"]
+    blocks = case existing
+    when Array then existing.dup
+    when String then existing.empty? ? [] : [{"type" => "text", "text" => existing}]
+    else []
+    end
+    first_text = blocks.first.is_a?(Hash) ? blocks.first["text"].to_s : ""
+    unless first_text.start_with?(CLAUDE_CODE_SYSTEM_PREFIX)
+      blocks.unshift({"type" => "text", "text" => CLAUDE_CODE_SYSTEM_PREFIX})
+    end
+    data["system"] = blocks
+  end
+
   def receive(data)
     headers = {"Accept" => "text/event-stream", "Accept-Encoding" => "identity", "Connection" => "close"}
     headers.merge!(@provider.headers)
@@ -284,8 +326,11 @@ class InferenceStream
     stream = session.post(@provider.url, json: data, stream: true)
     stream.request.on(:response_started) do |response|
       next if response.is_a?(HTTPX::ErrorResponse)
-      unless response.status == 200 &&
-          response.headers["content-type"].to_s.split(";").first == "text/event-stream"
+      ct = response.headers["content-type"].to_s.split(";").first.to_s.strip
+      valid_ct = ct == "text/event-stream" ||
+        ((@provider.codex_responses_upstream? || @provider.wire_protocol == :codex_responses) && ct.empty?)
+      unless response.status == 200 && valid_ct
+        Rails.logger.warn("inference upstream_rejected session_id=#{@call.session_id} request=#{@call.id} status=#{response.status} content_type=#{ct.inspect}")
         raise Interrupted
       end
     end
