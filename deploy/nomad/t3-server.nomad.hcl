@@ -2,26 +2,26 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
-#   - Binds strictly to work-vm's Nomad client network_interface (`tailscale0`).
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
+#   - Binds strictly to the control-plane host's private Nomad client network_interface.
 #   - Runs `agent-plane-t3` ACP bridge against `dispatcher` via `nomadService`.
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane-t3/t3-server:latest"
+  default     = "ghcr.io/example/agent-plane-t3/t3-server:latest"
   description = "T3 Code server image with agent-plane-t3 ACP bridge (pin to @sha256 digest in production)"
 }
 
 job "t3-server" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {
@@ -80,7 +80,7 @@ job "t3-server" {
         data        = <<-EOF
 {
   "schemaVersion": 1,
-  "organization": "Speedshop Homelab",
+  "organization": "Agent Plane",
   "limits": {
     "clients": ["local-browser", "remote"],
     "connect": false,

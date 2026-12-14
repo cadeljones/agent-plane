@@ -2,7 +2,7 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
 #   - Credential-less MCP gateway; all upstream authorization flows through Broker.
 
 variable "image" {
@@ -13,14 +13,14 @@ variable "image" {
 
 job "mcp-gateway" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {

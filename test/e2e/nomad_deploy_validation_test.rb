@@ -44,9 +44,9 @@ class NomadDeployValidationTest < Minitest::Test
 
       assert_match(/namespace\s*=\s*"services"/, content, "#{filename} must use services namespace")
       assert_match(/type\s*=\s*"service"/, content, "#{filename} must be type = service")
-      assert_match(/datacenters\s*=\s*\["homelab"\]/, content, "#{filename} must target homelab datacenter")
+      assert_match(/datacenters\s*=\s*\["dc1"\]/, content, "#{filename} must target dc1 datacenter")
       assert_match(/driver\s*=\s*"docker"/, content, "#{filename} must use docker driver")
-      assert_match(/attribute\s*=\s*"\$\{meta\.vm_role\}"/, content, "#{filename} must constrain to work-vm")
+      assert_match(/attribute\s*=\s*"\$\{meta\.ap_role\}"/, content, "#{filename} must constrain to control-plane")
       assert_match(/value\s*=\s*"work"/, content, "#{filename} must constrain vm_role = work")
 
       update_block = extract_block(content, "update")
@@ -67,7 +67,7 @@ class NomadDeployValidationTest < Minitest::Test
 
       assert_match(/namespace\s*=\s*"sandboxes"/, content, "#{filename} must use sandboxes namespace")
       assert_match(/type\s*=\s*"batch"/, content, "#{filename} must be type = batch")
-      assert_match(/datacenters\s*=\s*\["homelab"\]/, content, "#{filename} must target homelab datacenter")
+      assert_match(/datacenters\s*=\s*\["dc1"\]/, content, "#{filename} must target dc1 datacenter")
       assert_match(/attribute\s*=\s*"\$\{meta\.smolvm\}"/, content, "#{filename} must constrain on meta.smolvm")
       assert_match(/value\s*=\s*"true"/, content, "#{filename} must require meta.smolvm == true")
       assert_match(/parameterized\s*\{/, content, "#{filename} must be a parameterized job")

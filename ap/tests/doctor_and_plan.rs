@@ -300,21 +300,21 @@ grants:
 fn credential_plan_supports_catalog_list_grant_format() {
     let catalog = tempfile::tempdir().unwrap();
     write_file(
-        &catalog.path().join("templates/peopleforce.yml"),
-        r#"name: peopleforce
+        &catalog.path().join("templates/acme.yml"),
+        r#"name: acme
 repositories:
-  - url: https://github.com/peopleforce/web.git
+  - url: https://github.com/acme/web.git
     path: /work/web
 grants:
   - capability: github
-    resources: [peopleforce/web]
+    resources: [acme/web]
     actions: [read, comment, open_pr]
   - capability: sentry
-    resources: [peopleforce]
+    resources: [acme]
     actions: [read]
 sandbox_grants:
   - capability: git
-    resources: [peopleforce/web]
+    resources: [acme/web]
     actions: [fetch, push_branch]
 "#,
     );
@@ -322,7 +322,7 @@ sandbox_grants:
     let out = run_ap(&[
         "credential",
         "plan",
-        "peopleforce",
+        "acme",
         "--catalog",
         catalog.path().to_str().unwrap(),
     ]);
@@ -332,10 +332,10 @@ sandbox_grants:
         String::from_utf8_lossy(&out.stderr)
     );
     let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(plan["template"], "peopleforce");
+    assert_eq!(plan["template"], "acme");
     assert_eq!(
         plan["providers"]["github"]["repositories"],
-        json!(["peopleforce/web"])
+        json!(["acme/web"])
     );
     assert_eq!(plan["providers"]["github"]["permissions"]["contents"], "write");
     assert_eq!(

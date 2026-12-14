@@ -2,25 +2,25 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
 #   - Holds zero upstream provider credentials; exchanges session proofs with Broker.
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane/model-gateway:latest"
+  default     = "ghcr.io/example/agent-plane/model-gateway:latest"
   description = "Model Gateway container image (pin to @sha256 digest in production)"
 }
 
 job "model-gateway" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {

@@ -2,12 +2,12 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
-#   - Binds to work-vm's Nomad client network_interface (`tailscale0`)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
+#   - Binds to the control-plane host's private Nomad client network_interface
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane/broker:latest"
+  default     = "ghcr.io/example/agent-plane/broker:latest"
   description = "Broker container image (pin to @sha256 digest in production)"
 }
 
@@ -25,14 +25,14 @@ variable "policy_revision" {
 
 job "broker" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {
@@ -146,13 +146,13 @@ EOF
         PORT                            = "4060"
         BROKER_BIND                     = "0.0.0.0"
         BROKER_DB_PATH                  = "/var/lib/broker/production.sqlite3"
-        BROKER_ID                       = "homelab-broker"
+        BROKER_ID                       = "agent-plane-broker"
         BROKER_CATALOG_PATH             = "/etc/agent-plane-catalog"
         BROKER_POLICY_REVISION          = var.policy_revision
         BROKER_PROJECT                  = "scratch"
         BROKER_COMPARTMENT              = "personal"
-        BROKER_REPOSITORY               = "speedshop/agent-plane"
-        BROKER_RUNTIME_ID               = "sfactory-nomad"
+        BROKER_REPOSITORY               = "example/app"
+        BROKER_RUNTIME_ID               = "agent-plane-runtime"
         BROKER_MAX_CPUS                 = "4"
         BROKER_MAX_MEMORY_MIB           = "4096"
         BROKER_MAX_LEASE_SECONDS        = "3600"
