@@ -3,8 +3,12 @@ class SandboxLease < ActiveRecord::Base
   scope :active_at, ->(now) { where("expires_at > ?", now) }
 
   def self.authorized(settings)
-    where(project: settings.project, compartment: settings.compartment,
-      policy_revision: settings.policy_revision, repository: settings.repository)
+    if settings.catalog
+      where(policy_revision: settings.catalog.accepted_revisions)
+    else
+      where(project: settings.project, compartment: settings.compartment,
+        policy_revision: settings.policy_revision, repository: settings.repository)
+    end
   end
 
   def sign!(settings, now, command)

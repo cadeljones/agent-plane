@@ -90,8 +90,8 @@ class SandboxLaunch
         session_id: launch.session_id, workspace_id: workspace_id, resume_from: launch.resume_from,
         snapshot_build: launch.snapshot_build?,
         operation_id: launch.operation_id, sandbox_id: sandbox_id, launch_digest: launch.digest,
-        project: @settings.project, compartment: @settings.compartment, policy_revision: @settings.policy_revision,
-        repository: @settings.repository, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
+        project: launch.project, compartment: launch.compartment, policy_revision: launch.policy_revision,
+        repository: launch.repository, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
         cpus: launch.cpus, memory_mib: launch.memory_mib, status: "reserved", expires_at: now + launch.lease_seconds
       ).sign!(@settings, now, launch.command)
     end

@@ -15,7 +15,9 @@ class LaunchAuthorization
 
   def initialize(token, settings)
     @claims = CompactJws.verify(token, settings.operator_key)
-    unless @claims.is_a?(Hash) && [COMMAND_CLAIMS, SNAPSHOT_CLAIMS, WORKSPACE_CLAIMS].include?(@claims.keys.sort) &&
+    claim_keys = @claims.is_a?(Hash) ? (@claims.keys - %w[template]).sort : nil
+    unless @claims.is_a?(Hash) && [COMMAND_CLAIMS, SNAPSHOT_CLAIMS, WORKSPACE_CLAIMS].include?(claim_keys) &&
+        (!@claims.key?("template") || (@claims["template"].is_a?(String) && !@claims["template"].strip.empty?)) &&
         @claims["jti"].is_a?(String) && OPERATION_ID.match?(@claims["jti"]) && @claims["aud"] == settings.broker_id
       raise Invalid
     end
@@ -25,6 +27,11 @@ class LaunchAuthorization
   end
 
   def operation_id = @claims.fetch("jti")
+  def project = @claims.fetch("project")
+  def compartment = @claims.fetch("compartment")
+  def policy_revision = @claims.fetch("policy_revision")
+  def repository = @claims.fetch("repository")
+  def template = @claims["template"]
   def session_id = @claims.dig("workspace", "session_id")
   def resume_from = @claims.dig("workspace", "resume_from")
   def cpus = @claims.fetch("cpus")
@@ -38,9 +45,13 @@ class LaunchAuthorization
       raise Invalid
     end
 
-    unless @claims.values_at("project", "compartment", "policy_revision", "repository") == [settings.project, settings.compartment, settings.policy_revision, settings.repository]
-      raise Invalid
-    end
+    settings.authorize_catalog_binding!(
+      project: project,
+      compartment: compartment,
+      policy_revision: policy_revision,
+      repository: repository,
+      template: template
+    )
 
     if @claims.key?("workspace")
       workspace = @claims["workspace"]

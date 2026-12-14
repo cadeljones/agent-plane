@@ -9,6 +9,10 @@ class PlacementsController < ActionController::API
     refuse("launch_not_authorized", 403)
   end
 
+  rescue_from TemplateCatalog::SupersededRevision do
+    refuse("catalog_revision_superseded", 409)
+  end
+
   rescue_from SandboxLaunch::CapacityExhausted do
     refuse("capacity_exhausted", 409)
   end
