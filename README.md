@@ -119,6 +119,8 @@ For users running `agent-plane` inside of orchestration, you'll just use our pub
 
 ## Architecture & specs
 
+Read the interactive spec viewer with live implementation status at **[speedshop.github.io/agent-plane](https://speedshop.github.io/agent-plane/)**.
+
 | File | Job |
 |---|---|
 | [spec/](spec/) | Canonical specification for operation, clients, dispatcher, provisioner, harnesses, sandboxes, capabilities, and session lifecycle |
