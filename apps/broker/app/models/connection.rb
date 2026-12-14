@@ -1,17 +1,25 @@
+require "base64"
 require "digest"
 require "json"
+require "openssl"
 
 class Connection < ActiveRecord::Base
   KINDS = %w[oauth github_app static_token].freeze
   NAME_SLUG = /\A[a-z0-9]+(?:-[a-z0-9]+)*\z/
   SERVICE_NAME = /\A[a-z0-9]+(?:[._-][a-z0-9]+)*\z/
   SECRET_DIGEST_FORMAT = /\A[0-9a-f]{64}\z/
+  ENCRYPTION_PREFIX = "enc:v1:".freeze
+  ENCRYPTION_CIPHER = "aes-256-gcm".freeze
+  ENCRYPTION_KEY_HEX = /\A[0-9a-f]{64}\z/i
+  ENCRYPTION_IV_BYTES = 12
+  ENCRYPTION_TAG_BYTES = 16
   MAX_NAME_LENGTH = 64
   MAX_COMPARTMENT_BYTES = 256
   MAX_SERVICE_LENGTH = 128
   MAX_METADATA_BYTES = 16_384
 
   class NotFound < ActiveRecord::RecordNotFound; end
+  class DecryptionError < StandardError; end
 
   self.filter_attributes += [:secret_value]
 
@@ -39,8 +47,60 @@ class Connection < ActiveRecord::Base
     connection
   end
 
+  def self.encryption_key_bytes
+    raw = ENV["BROKER_ENCRYPTION_KEY"]
+    return nil if raw.nil? || raw.empty?
+
+    unless ENCRYPTION_KEY_HEX.match?(raw)
+      raise DecryptionError, "BROKER_ENCRYPTION_KEY must be 64 hex characters"
+    end
+
+    [raw].pack("H*")
+  end
+
+  def self.encrypt_secret(plaintext)
+    key = encryption_key_bytes
+    return plaintext unless key
+
+    cipher = OpenSSL::Cipher.new(ENCRYPTION_CIPHER)
+    cipher.encrypt
+    cipher.key = key
+    iv = cipher.random_iv
+    cipher.auth_data = ""
+    ciphertext = cipher.update(plaintext) + cipher.final
+    tag = cipher.auth_tag(ENCRYPTION_TAG_BYTES)
+    "#{ENCRYPTION_PREFIX}#{Base64.strict_encode64(iv + tag + ciphertext)}"
+  end
+
+  def self.decrypt_secret(stored)
+    return nil if stored.nil?
+    return stored unless stored.start_with?(ENCRYPTION_PREFIX)
+
+    key = encryption_key_bytes
+    raise DecryptionError, "BROKER_ENCRYPTION_KEY is required to decrypt stored secret" unless key
+
+    blob = Base64.strict_decode64(stored.delete_prefix(ENCRYPTION_PREFIX))
+    min_bytes = ENCRYPTION_IV_BYTES + ENCRYPTION_TAG_BYTES
+    raise DecryptionError, "invalid encrypted secret payload" if blob.bytesize < min_bytes
+
+    iv = blob.byteslice(0, ENCRYPTION_IV_BYTES)
+    tag = blob.byteslice(ENCRYPTION_IV_BYTES, ENCRYPTION_TAG_BYTES)
+    ciphertext = blob.byteslice(min_bytes, blob.bytesize - min_bytes)
+
+    cipher = OpenSSL::Cipher.new(ENCRYPTION_CIPHER)
+    cipher.decrypt
+    cipher.key = key
+    cipher.iv = iv
+    cipher.auth_tag = tag
+    cipher.auth_data = ""
+    plaintext = cipher.update(ciphertext) + cipher.final
+    plaintext.force_encoding(Encoding::UTF_8)
+  rescue ArgumentError, OpenSSL::Cipher::CipherError
+    raise DecryptionError, "failed to decrypt connection secret"
+  end
+
   def secret
-    secret_value
+    self.class.decrypt_secret(secret_value)
   end
 
   def secret=(value)
@@ -50,7 +110,7 @@ class Connection < ActiveRecord::Base
       self.secret_value = nil
     elsif value.is_a?(String) && !value.empty? && value.valid_encoding?
       self.secret_digest = Digest::SHA256.hexdigest(value)
-      self.secret_value = value
+      self.secret_value = self.class.encrypt_secret(value)
     else
       @invalid_secret = true
       self.secret_digest = nil
@@ -100,7 +160,7 @@ class Connection < ActiveRecord::Base
   end
 
   def to_api_hash
-    safe_metadata = metadata.except("private_key_pem")
+    safe_metadata = metadata.except("private_key_pem", "client_secret", "oauth_pending")
     {
       "name" => name,
       "compartment" => compartment,

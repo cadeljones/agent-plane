@@ -1,0 +1,208 @@
+class McpController < ActionController::API
+  MAX_BODY_BYTES = 32_768
+  CREATE_KEYS = %w[session_id compartment toolkit connection_name upstream_url allowed_tools forbidden_tools ttl_seconds].freeze
+  AUTHORIZE_KEYS = %w[mcp_token toolkit method tool_name].freeze
+
+  before_action :set_no_store
+  before_action :authenticate_dispatcher, only: %i[create_token revoke_session]
+  before_action :authenticate_gateway_or_dispatcher, only: %i[authorize]
+
+  def create_token
+    payload = read_json
+    return unless payload
+
+    return refuse("invalid_request", 400) unless (payload.keys - CREATE_KEYS).empty?
+
+    compartment = payload.key?("compartment") ? payload["compartment"] : @settings.compartment
+    return refuse("invalid_request", 400) unless compartment.is_a?(String)
+    return refuse("compartment_not_authorized", 403) unless compartment == @settings.compartment
+
+    %w[session_id toolkit connection_name upstream_url].each do |field|
+      return refuse("invalid_request", 400) unless payload[field].is_a?(String)
+    end
+    if payload.key?("allowed_tools") && !payload["allowed_tools"].nil? && !payload["allowed_tools"].is_a?(Array)
+      return refuse("invalid_request", 400)
+    end
+    if payload.key?("forbidden_tools") && !payload["forbidden_tools"].nil? && !payload["forbidden_tools"].is_a?(Array)
+      return refuse("invalid_request", 400)
+    end
+    if payload.key?("ttl_seconds") && !payload["ttl_seconds"].nil? && !payload["ttl_seconds"].is_a?(Integer)
+      return refuse("invalid_request", 400)
+    end
+
+    mcp_token, raw_token = McpToken.issue!(
+      session_id: payload["session_id"],
+      compartment: compartment,
+      toolkit: payload["toolkit"],
+      connection_name: payload["connection_name"],
+      upstream_url: payload["upstream_url"],
+      allowed_tools: payload["allowed_tools"],
+      forbidden_tools: payload["forbidden_tools"],
+      ttl_seconds: payload["ttl_seconds"],
+      max_ttl_seconds: @settings.max_lease_seconds
+    )
+
+    Rails.logger.info(
+      "mcp_token issued session_id=#{mcp_token.session_id} toolkit=#{mcp_token.toolkit} connection=#{mcp_token.connection_name} compartment=#{mcp_token.compartment}"
+    )
+    render json: mcp_token.to_api_hash.merge("token" => raw_token), status: :created
+  rescue Connection::NotFound
+    refuse("connection_unavailable", 404)
+  rescue ActiveRecord::RecordInvalid
+    refuse("invalid_mcp_token", 422)
+  end
+
+  def revoke_session
+    return refuse("invalid_request", 400) unless request.query_string.empty?
+
+    session_id = request.path_parameters.fetch(:session_id)
+    revoked_count = McpToken.revoke_session!(session_id: session_id, compartment: @settings.compartment)
+
+    Rails.logger.info("mcp_tokens revoked session_id=#{session_id} compartment=#{@settings.compartment} count=#{revoked_count}")
+    render json: {
+      session_id: session_id,
+      compartment: @settings.compartment,
+      status: "revoked",
+      revoked_count: revoked_count
+    }
+  end
+
+  def authorize
+    payload = read_json
+    return unless payload
+
+    return refuse("invalid_request", 400) unless (payload.keys - AUTHORIZE_KEYS).empty?
+    %w[mcp_token toolkit].each do |field|
+      return refuse("invalid_request", 400) unless payload[field].is_a?(String) && !payload[field].empty?
+    end
+    %w[method tool_name].each do |field|
+      if payload.key?(field) && !payload[field].nil? && !payload[field].is_a?(String)
+        return refuse("invalid_request", 400)
+      end
+    end
+
+    mcp_token = McpToken.authenticate(payload["mcp_token"])
+    unless mcp_token && mcp_token.compartment == @settings.compartment
+      return refuse("invalid_mcp_token", 403)
+    end
+    return refuse("mcp_token_revoked", 403) if mcp_token.revoked?
+    return refuse("mcp_token_expired", 403) if mcp_token.expired?
+    return refuse("toolkit_mismatch", 403) unless mcp_token.toolkit == payload["toolkit"]
+
+    connection = mcp_token.resolve_connection!
+
+    if payload["method"] == "tools/call"
+      tool_name = payload["tool_name"]
+      return refuse("tool_not_granted", 403) unless tool_name.is_a?(String) && !tool_name.strip.empty?
+      return refuse("tool_forbidden", 403) if mcp_token.tool_forbidden?(tool_name)
+      return refuse("tool_not_granted", 403) unless mcp_token.tool_allowed?(tool_name)
+    end
+
+    authorization = resolve_upstream_authorization!(connection)
+
+    Rails.logger.info(
+      "mcp authorized session_id=#{mcp_token.session_id} toolkit=#{mcp_token.toolkit} method=#{payload["method"]} connection=#{connection.name} compartment=#{mcp_token.compartment}"
+    )
+    render json: {
+      authorized: true,
+      toolkit: mcp_token.toolkit,
+      upstream_url: mcp_token.upstream_url,
+      authorization: authorization,
+      allowed_tools: mcp_token.allowed_tools,
+      forbidden_tools: mcp_token.forbidden_tools
+    }
+  rescue Connection::NotFound
+    refuse("connection_unavailable", 403)
+  rescue Connection::DecryptionError
+    refuse("secret_decryption_failed", 500)
+  rescue OauthConnectionManager::OauthError => e
+    Rails.logger.warn("mcp oauth token resolution failed error=#{e.message}")
+    refuse("oauth_token_error", 502)
+  rescue GithubAppMinter::MintError => e
+    Rails.logger.warn("mcp github token mint failed error=#{e.message}")
+    refuse("credential_mint_failed", 502)
+  end
+
+  private
+
+  def set_no_store
+    response.headers["Cache-Control"] = "no-store"
+    @settings = BrokerSettings.current
+  end
+
+  def authenticate_dispatcher
+    candidate = bearer_token
+    return if candidate && ActiveSupport::SecurityUtils.secure_compare(@settings.dispatcher_token, candidate)
+
+    response.headers["WWW-Authenticate"] = "Bearer"
+    refuse("unauthorized", 401)
+  end
+
+  def authenticate_gateway_or_dispatcher
+    candidate = bearer_token
+    authorized = candidate && (
+      (@settings.gateway_token && ActiveSupport::SecurityUtils.secure_compare(@settings.gateway_token, candidate)) ||
+      ActiveSupport::SecurityUtils.secure_compare(@settings.dispatcher_token, candidate)
+    )
+    return if authorized
+
+    response.headers["WWW-Authenticate"] = "Bearer"
+    refuse("unauthorized", 401)
+  end
+
+  def resolve_upstream_authorization!(connection)
+    case connection.kind
+    when "oauth"
+      OauthConnectionManager.authorization_header!(connection)
+    when "static_token"
+      raw_secret = connection.secret
+      raise Connection::NotFound, "connection secret missing" if raw_secret.blank?
+
+      scheme = connection.metadata["auth_scheme"]
+      if scheme.is_a?(String)
+        trimmed = scheme.strip
+        return raw_secret if trimmed.empty? || trimmed.casecmp("none").zero?
+        "#{trimmed} #{raw_secret}"
+      else
+        "Bearer #{raw_secret}"
+      end
+    when "github_app"
+      minted = GithubAppMinter.mint!(connection)
+      "Bearer #{minted.fetch(:token)}"
+    else
+      raise Connection::NotFound, "unsupported connection kind"
+    end
+  end
+
+  def bearer_token
+    /\ABearer (\S+)\z/i.match(request.authorization.to_s)&.[](1)
+  end
+
+  def read_json
+    unless request.media_type == "application/json" && request.query_string.empty?
+      refuse("invalid_request", 400)
+      return nil
+    end
+
+    body = request.body.read(MAX_BODY_BYTES + 1)
+    if body.nil? || body.bytesize > MAX_BODY_BYTES
+      refuse("invalid_request", 400)
+      return nil
+    end
+
+    data = JSON.parse(body, allow_duplicate_key: false, max_nesting: 16)
+    unless data.is_a?(Hash)
+      refuse("invalid_request", 400)
+      return nil
+    end
+    data
+  rescue JSON::ParserError
+    refuse("invalid_request", 400)
+    nil
+  end
+
+  def refuse(error, status)
+    Rails.logger.info("mcp request refused error=#{error}")
+    render json: {error: error}, status: status
+  end
+end
