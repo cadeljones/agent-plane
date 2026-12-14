@@ -90,9 +90,9 @@ module HarnessSteps
       spec: "spec/4_harness.md#tools",
       sentences: [
         "**The sandbox capability (via the MCP gateway),** for every shell command, file read, file write, edit, and sandbox lifecycle call provided by the [provisioner](3_provisioner.md#sandbox-compute-tools).",
-        "A harness has no local filesystem or shell tool; a harness adapter binds the session's default sandbox as the target for native workspace tools (`bash`, `read`, `write`, `edit`) and exposes the session's allowed features and compute bounds in its injected skills."
+        "A harness has no local filesystem or shell tool; a harness adapter binds the session's default sandbox as the target for native workspace tools (`bash`, `read`, `write`, `edit`) and—only when `grants.sandbox` declares a `granted` or `requestable` scope—injects a read-only `sandbox-compute` skill stating the session's active `network` policy, `granted` and `requestable` compute bounds, allowed features, snapshot status (warm project snapshot or bare base image), and how to unblock via `requestable` or (when granted) [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals)."
       ],
-      status: :implemented,
+      status: :todo,
       files: [
         "harnesses/adapter/config_layout.mjs",
         "harnesses/adapter/index.mjs",
@@ -101,7 +101,7 @@ module HarnessSteps
         "runtime/src/workspace.rs",
         "runtime/src/tool.py"
       ],
-      note: "Harness adapter binds the session's default sandbox through the unified sandbox capability MCP API and injects read-only sandbox-compute/SKILL.md with allowed features and compute bounds."
+      note: "Harness adapter already binds default sandbox and injects sandbox-compute/SKILL.md when sandboxCapability is set; needs active network policy, requestable bounds, snapshot status, and propose_catalog_change guidance."
     ),
     Rule.new(
       id: "HARNESS-MCP-GATEWAY-TOOLS",

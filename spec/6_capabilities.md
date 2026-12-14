@@ -107,6 +107,10 @@ The broker resolves reusable policies against the verified project and repositor
 
 The broker pins the resolved policy revision to the session, issues its `granted` scope and assigns only the template's sandbox grants or a narrower subset to each sandbox. Waking or replacing an identity does not refresh the policy, restore spent approvals or reset reservations. A catalog edit affects new launches only.
 
+### Catalog change proposals
+
+When a template explicitly grants the `propose_catalog_change` capability (omitted means forbidden, so unattended or read-only templates never expose it), a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template's `grants.sandbox` (such as `network` or compute bounds). A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`). On operator approval, the plane commits the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision.
+
 ### Leases
 
 For reusable capacity the broker checks and reserves all dimensions atomically before authorizing work. The broker persists the reservation before returning authorization. A lease binds one operation to its session, grant, exact scope and expiry, signed by the broker's Ed25519 key and independently verified by both the provisioner and compute host runtime. Retries with the same operation ID and arguments return the existing lease or its terminal status. Reusing that ID with different arguments is refused. Queued and starting operations count too. Identity rotation does not create a second pool.

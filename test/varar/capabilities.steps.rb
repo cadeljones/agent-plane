@@ -369,6 +369,17 @@ module CapabilitiesSteps
       note: "Needs immutable per-session policy revision pinning across wake and identity replacement."
     ),
     Rule.new(
+      id: "CAP-PROPOSE-CATALOG-CHANGE",
+      spec: "spec/6_capabilities.md#catalog-change-proposals",
+      sentences: [
+        "When a template explicitly grants the `propose_catalog_change` capability (omitted means forbidden, so unattended or read-only templates never expose it), a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template's `grants.sandbox` (such as `network` or compute bounds).",
+        "A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`).",
+        "On operator approval, the plane commits the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision."
+      ],
+      status: :todo,
+      note: "Needs grantable propose_catalog_change capability, operator approval queue, Git catalog commit + reload, and snapshot rebuild trigger."
+    ),
+    Rule.new(
       id: "CAP-SIGNED-COMPUTE-LEASES",
       spec: "spec/6_capabilities.md#leases",
       sentences: [
