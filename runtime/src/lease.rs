@@ -2,7 +2,10 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +37,234 @@ pub struct Lease {
     pub scratch_git_url: Option<String>,
     #[serde(default)]
     pub git_ref: Option<String>,
+    #[serde(default)]
+    pub network: Option<SandboxNetworkPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxNetworkPolicy {
+    pub mode: String, // "none" | "public" | "allowlist"
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_patterns: Vec<String>,
+    #[serde(default)]
+    pub allow_private: Vec<String>,
+    #[serde(default)]
+    pub deny_cidrs: Vec<String>,
+}
+
+fn valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn valid_host_pattern(pattern: &str) -> bool {
+    let Some(domain) = pattern.strip_prefix("*.") else {
+        return false;
+    };
+    domain.contains('.') && valid_hostname(domain)
+}
+
+fn parse_cidr(cidr: &str) -> Option<(IpAddr, u8)> {
+    let (ip_str, prefix_str) = cidr.split_once('/')?;
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ip: IpAddr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    let max = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    (prefix <= max).then_some((ip, prefix))
+}
+
+fn ipv4_cidrs_overlap(a: Ipv4Addr, pa: u8, b: Ipv4Addr, pb: u8) -> bool {
+    let min_p = pa.min(pb);
+    if min_p == 0 {
+        return true;
+    }
+    let mask = !0u32 << (32 - min_p);
+    (u32::from(a) & mask) == (u32::from(b) & mask)
+}
+
+fn ipv6_cidrs_overlap(a: Ipv6Addr, pa: u8, b: Ipv6Addr, pb: u8) -> bool {
+    let min_p = pa.min(pb);
+    if min_p == 0 {
+        return true;
+    }
+    let mask = !0u128 << (128 - min_p);
+    (u128::from(a) & mask) == (u128::from(b) & mask)
+}
+
+fn valid_cidr(cidr: &str) -> bool {
+    parse_cidr(cidr).is_some()
+}
+
+fn valid_allow_private_cidr(cidr: &str) -> bool {
+    let Some((ip, prefix)) = parse_cidr(cidr) else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            !ipv4_cidrs_overlap(v4, prefix, Ipv4Addr::new(127, 0, 0, 0), 8)
+                && !ipv4_cidrs_overlap(v4, prefix, Ipv4Addr::new(0, 0, 0, 0), 8)
+                && !ipv4_cidrs_overlap(v4, prefix, Ipv4Addr::new(169, 254, 0, 0), 16)
+        }
+        IpAddr::V6(v6) => {
+            !ipv6_cidrs_overlap(v6, prefix, Ipv6Addr::LOCALHOST, 128)
+                && !ipv6_cidrs_overlap(v6, prefix, Ipv6Addr::UNSPECIFIED, 128)
+                && !ipv6_cidrs_overlap(v6, prefix, Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10)
+                && !ipv6_cidrs_overlap(v6, prefix, Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0), 104)
+                && !ipv6_cidrs_overlap(v6, prefix, Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 104)
+                && !ipv6_cidrs_overlap(v6, prefix, Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0), 112)
+        }
+    }
+}
+
+impl SandboxNetworkPolicy {
+    pub fn validate(&self) -> bool {
+        let mode_ok = match self.mode.as_str() {
+            "none" => {
+                self.allow_hosts.is_empty()
+                    && self.allow_patterns.is_empty()
+                    && self.allow_private.is_empty()
+            }
+            "public" => self.allow_hosts.is_empty() && self.allow_patterns.is_empty(),
+            "allowlist" => true,
+            _ => false,
+        };
+        mode_ok
+            && self.allow_hosts.iter().all(|h| valid_hostname(h))
+            && self.allow_patterns.iter().all(|p| valid_host_pattern(p))
+            && self
+                .allow_private
+                .iter()
+                .all(|c| valid_allow_private_cidr(c))
+            && self.deny_cidrs.iter().all(|c| valid_cidr(c))
+    }
+}
+
+fn egress_gateway_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        hostport.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+pub fn network_args(
+    policy: Option<&SandboxNetworkPolicy>,
+    egress_gateway_url: Option<&str>,
+) -> Vec<String> {
+    let gw_host = egress_gateway_url.and_then(egress_gateway_host);
+    match policy.map(|p| p.mode.as_str()) {
+        Some("public") => {
+            let policy = policy.unwrap();
+            let mut args = vec!["--block-private".to_owned()];
+            for cidr in &policy.allow_private {
+                args.push("--allow-private".to_owned());
+                args.push(cidr.clone());
+            }
+            for cidr in &policy.deny_cidrs {
+                args.push("--deny-cidr".to_owned());
+                args.push(cidr.clone());
+            }
+            if let Some(ip) = gw_host.and_then(|h| h.parse::<IpAddr>().ok()) {
+                let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                if !policy.allow_private.iter().any(|c| c == &cidr) {
+                    args.push("--allow-private".to_owned());
+                    args.push(cidr);
+                }
+            }
+            args
+        }
+        Some("allowlist") => {
+            let policy = policy.unwrap();
+            let mut args = vec!["--block-private".to_owned()];
+            for host in &policy.allow_hosts {
+                args.push("--allow-host".to_owned());
+                args.push(host.clone());
+            }
+            for pattern in &policy.allow_patterns {
+                args.push("--allow-host-pattern".to_owned());
+                args.push(pattern.clone());
+            }
+            for cidr in &policy.allow_private {
+                args.push("--allow-private".to_owned());
+                args.push(cidr.clone());
+                args.push("--allow-cidr".to_owned());
+                args.push(cidr.clone());
+            }
+            for cidr in &policy.deny_cidrs {
+                args.push("--deny-cidr".to_owned());
+                args.push(cidr.clone());
+            }
+            if let Some(host) = gw_host {
+                match host.parse::<IpAddr>() {
+                    Ok(ip) => {
+                        let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                        if !policy.allow_private.iter().any(|c| c == &cidr) {
+                            args.push("--allow-private".to_owned());
+                            args.push(cidr.clone());
+                            args.push("--allow-cidr".to_owned());
+                            args.push(cidr);
+                        }
+                    }
+                    Err(_)
+                        if !policy
+                            .allow_hosts
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case(host)) =>
+                    {
+                        args.push("--allow-host".to_owned());
+                        args.push(host.to_owned());
+                    }
+                    Err(_) => {}
+                }
+            }
+            args
+        }
+        _ => {
+            let Some(host) = gw_host else {
+                return Vec::new();
+            };
+            let mut args = vec!["--block-private".to_owned()];
+            match host.parse::<IpAddr>() {
+                Ok(ip) => {
+                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                    args.push("--allow-private".to_owned());
+                    args.push(cidr.clone());
+                    args.push("--allow-cidr".to_owned());
+                    args.push(cidr);
+                }
+                Err(_) => {
+                    args.push("--allow-host".to_owned());
+                    args.push(host.to_owned());
+                }
+            }
+            args
+        }
+    }
 }
 
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -339,6 +570,13 @@ impl Lease {
         ensure!(
             lease.git_ref.as_deref().is_none_or(valid_git_ref),
             "invalid git ref"
+        );
+        ensure!(
+            lease
+                .network
+                .as_ref()
+                .is_none_or(SandboxNetworkPolicy::validate),
+            "invalid network policy"
         );
         wait_for_issue(lease.iat).await?;
         Ok(lease)

@@ -11,7 +11,7 @@ class LaunchAuthorization
 
   class Invalid < StandardError; end
 
-  attr_reader :digest
+  attr_reader :digest, :resolved
 
   def initialize(token, settings)
     @claims = CompactJws.verify(token, settings.operator_key)
@@ -45,7 +45,7 @@ class LaunchAuthorization
       raise Invalid
     end
 
-    settings.authorize_catalog_binding!(
+    @resolved = settings.authorize_catalog_binding!(
       project: project,
       compartment: compartment,
       policy_revision: policy_revision,

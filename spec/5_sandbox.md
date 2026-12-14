@@ -10,7 +10,7 @@ Every sandbox in a project starts from that project's newest [snapshot](3_provis
 
 Workspace handoff between sandboxes happens only via Git: an additional sandbox checks out a repository ref through its git sandbox grant rather than mounting or copying another sandbox's filesystem. To run a sandbox against uncommitted edits without polluting upstream remotes or requiring upstream push grants, a session may snapshot its current workspace as a detached Git tree pushed to a plane-internal ephemeral Git store scoped to that session (explicitly or automatically when `create_sandbox` omits `ref`).
 
-The sandbox runtime determines its OS access and isolation level. Every runtime keeps a sandbox out of other sandboxes' filesystems and processes (including other sandboxes belonging to the same session), out of every harness host, and out of the compute surface's own files and credentials. A template can disable a sandbox's direct outbound network access so only explicitly granted brokered endpoints remain reachable.
+The sandbox runtime determines its OS access and isolation level. Every runtime keeps a sandbox out of other sandboxes' filesystems and processes (including other sandboxes belonging to the same session), out of every harness host, and out of the compute surface's own files and credentials. By default, a sandbox has no direct outbound network access so only explicitly granted brokered endpoints remain reachable; a template may opt in via `grants.sandbox.granted.network` (`none`, `public`, a list of public hosts/wildcards, or `{public, private, deny}`).
 
 ## Sandbox endpoint
 

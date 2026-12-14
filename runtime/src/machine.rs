@@ -99,36 +99,38 @@ pub async fn run(job: &Path, config: &crate::Config, lease: Lease) -> Result<Out
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
     let seconds = deadline.duration_since(SystemTime::now())?.as_secs();
     ensure!(seconds > 0, "lease too short to start");
-    let mut child = self::command(job, &config.smolvm)
-        .args([
-            "machine",
-            "run",
-            "--image",
-            &image,
-            "--block-private",
-            "--allow-host",
-            "github.com",
-            "--storage",
-            "2",
-            "--overlay",
-            "2",
-            "--cpus",
-            &lease.cpus.to_string(),
-            "--mem",
-            &lease.memory_mib.to_string(),
-            "--timeout",
-            &format!("{seconds}s"),
-            "-i",
-            "--",
-            "/bin/sh",
-            "-ec",
-            START,
-            "sh",
-            &format!("https://github.com/{}.git", lease.repository),
-            &command.len().to_string(),
-            ".agents/setup",
-        ])
-        .spawn()?;
+    let mut args = vec![
+        "machine".to_owned(),
+        "run".to_owned(),
+        "--image".to_owned(),
+        image,
+    ];
+    args.extend(crate::lease::network_args(
+        lease.network.as_ref(),
+        config.egress_gateway_url.as_deref(),
+    ));
+    args.extend([
+        "--storage".to_owned(),
+        "2".to_owned(),
+        "--overlay".to_owned(),
+        "2".to_owned(),
+        "--cpus".to_owned(),
+        lease.cpus.to_string(),
+        "--mem".to_owned(),
+        lease.memory_mib.to_string(),
+        "--timeout".to_owned(),
+        format!("{seconds}s"),
+        "-i".to_owned(),
+        "--".to_owned(),
+        "/bin/sh".to_owned(),
+        "-ec".to_owned(),
+        START.to_owned(),
+        "sh".to_owned(),
+        format!("https://github.com/{}.git", lease.repository),
+        command.len().to_string(),
+        ".agents/setup".to_owned(),
+    ]);
+    let mut child = self::command(job, &config.smolvm).args(&args).spawn()?;
 
     let mut input = child.stdin.take().context("missing stdin")?;
     let output = child.stdout.take().context("missing stdout")?;

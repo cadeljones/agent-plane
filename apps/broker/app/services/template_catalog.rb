@@ -70,6 +70,10 @@ class TemplateCatalog
 
       allowed_routes.include?(route_name)
     end
+
+    def sandbox_network_policy
+      grants.dig("sandbox", "granted", "network") || SandboxNetworkPolicy.default
+    end
   end
 
   ResolvedProject = Data.define(
@@ -903,11 +907,17 @@ class TemplateCatalog
   end
 
   def validate_template_grants(raw_grants, template_name:)
-    return {} if raw_grants.nil?
-    return {"legacy" => raw_grants} if raw_grants.is_a?(Array)
+    if raw_grants.nil?
+      return {"sandbox" => {"granted" => {"network" => SandboxNetworkPolicy.default}}}
+    end
+    if raw_grants.is_a?(Array)
+      return {"legacy" => raw_grants, "sandbox" => {"granted" => {"network" => SandboxNetworkPolicy.default}}}
+    end
     raise InvalidCatalog, "Template #{template_name} grants must be a mapping" unless raw_grants.is_a?(Hash)
 
-    env_grants = raw_grants["env"]
+    grants = raw_grants.dup
+
+    env_grants = grants["env"]
     if !env_grants.nil?
       raise InvalidCatalog, "Template #{template_name} grants.env must be a mapping" unless env_grants.is_a?(Hash)
       env_grants.each do |var_name, entry|
@@ -918,7 +928,7 @@ class TemplateCatalog
       end
     end
 
-    mcp_grants = raw_grants["mcp"]
+    mcp_grants = grants["mcp"]
     if !mcp_grants.nil?
       raise InvalidCatalog, "Template #{template_name} grants.mcp must be a mapping" unless mcp_grants.is_a?(Hash)
       mcp_grants.each do |toolkit, entry|
@@ -926,7 +936,45 @@ class TemplateCatalog
       end
     end
 
-    raw_grants
+    grants["sandbox"] = validate_sandbox_grants(grants["sandbox"], template_name: template_name)
+    grants
+  end
+
+  def validate_sandbox_grants(raw_sandbox, template_name:)
+    if raw_sandbox.nil?
+      return {"granted" => {"network" => SandboxNetworkPolicy.default}}
+    end
+    raise InvalidCatalog, "Template #{template_name} grants.sandbox must be a mapping" unless raw_sandbox.is_a?(Hash)
+
+    sandbox = raw_sandbox.dup
+
+    raw_granted = sandbox["granted"]
+    if raw_granted.nil?
+      sandbox["granted"] = {"network" => SandboxNetworkPolicy.default}
+    else
+      raise InvalidCatalog, "Template #{template_name} grants.sandbox.granted must be a mapping" unless raw_granted.is_a?(Hash)
+      granted = raw_granted.dup
+      granted["network"] = parse_sandbox_network_policy(granted["network"], template_name: template_name, section: "granted")
+      sandbox["granted"] = granted
+    end
+
+    raw_requestable = sandbox["requestable"]
+    if !raw_requestable.nil?
+      raise InvalidCatalog, "Template #{template_name} grants.sandbox.requestable must be a mapping" unless raw_requestable.is_a?(Hash)
+      requestable = raw_requestable.dup
+      if requestable.key?("network")
+        requestable["network"] = parse_sandbox_network_policy(requestable["network"], template_name: template_name, section: "requestable")
+      end
+      sandbox["requestable"] = requestable
+    end
+
+    sandbox
+  end
+
+  def parse_sandbox_network_policy(raw, template_name:, section:)
+    SandboxNetworkPolicy.parse(raw)
+  rescue ArgumentError => error
+    raise InvalidCatalog, "Template #{template_name} grants.sandbox.#{section}.network is invalid: #{error.message}"
   end
 
   def load_projects

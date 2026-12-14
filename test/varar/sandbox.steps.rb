@@ -96,10 +96,18 @@ module SandboxSteps
       id: "SANDBOX-DISABLE-OUTBOUND-NETWORK",
       spec: "spec/5_sandbox.md#sandbox",
       sentences: [
-        "A template can disable a sandbox's direct outbound network access so only explicitly granted brokered endpoints remain reachable."
+        "By default, a sandbox has no direct outbound network access so only explicitly granted brokered endpoints remain reachable; a template may opt in via `grants.sandbox.granted.network` (`none`, `public`, a list of public hosts/wildcards, or `{public, private, deny}`)."
       ],
-      status: :someday,
-      note: "Needs template-level network policy to disable direct outbound sandbox egress."
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/template_catalog.rb",
+        "apps/broker/app/models/sandbox_lease.rb",
+        "apps/provisioner/app/services/sandbox_lease.rb",
+        "runtime/src/lease.rs",
+        "runtime/src/workspace.rs",
+        "runtime/src/machine.rs"
+      ],
+      note: "Sandboxes default to zero direct outbound network; templates opt in via grants.sandbox.*.network signed into the broker lease and enforced by smolvm flags."
     ),
     Rule.new(
       id: "SANDBOX-UNIFIED-API",

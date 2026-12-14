@@ -85,6 +85,31 @@ class WorkspaceDemand
       resume_from: prior&.sandbox_id, sandbox_id: id, operation_id: SecureRandom.hex(16),
       launch_digest: @digest,
       cpus: cpus, memory_mib: memory, status: "reserved", expires_at: now + @harness.workspace_seconds)
-    lease.sign!(@settings, now, nil)
+    lease.sign!(@settings, now, nil, network: resolve_network_policy)
+  end
+
+  def resolve_network_policy
+    catalog = @settings.catalog
+    return nil unless catalog
+
+    template_name = @harness.template.presence
+    resolved = begin
+      catalog.resolve_project(
+        project: @harness.project,
+        repository: @harness.repository,
+        visibility: "private",
+        template: template_name
+      )
+    rescue TemplateCatalog::UnmatchedRepository
+      catalog.resolve_project(
+        project: @harness.project,
+        repository: @harness.repository,
+        visibility: "public",
+        template: template_name
+      )
+    rescue TemplateCatalog::Error
+      nil
+    end
+    resolved&.template&.sandbox_network_policy
   end
 end

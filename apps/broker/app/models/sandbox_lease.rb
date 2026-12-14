@@ -11,9 +11,10 @@ class SandboxLease < ActiveRecord::Base
     end
   end
 
-  def sign!(settings, now, command)
+  def sign!(settings, now, command, network: nil)
     claims = {"aud" => runtime_id, "jti" => operation_id, "sub" => sandbox_id, "iat" => now, "exp" => expires_at,
       "repository" => repository, "cpus" => cpus, "memory_mib" => memory_mib}
+    claims["network"] = SandboxNetworkPolicy.validate!(network) unless network.nil?
     if workspace_id
       token = settings.workspace_token(session_id, sandbox_id, bound_harness_id)
       workspace_claims = {"session_id" => session_id, "resume_from" => resume_from, "id" => workspace_id,

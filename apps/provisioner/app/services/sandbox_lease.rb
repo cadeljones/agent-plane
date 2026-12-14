@@ -1,6 +1,9 @@
+require "ipaddr"
+
 class SandboxLease < SignedLease
   REPOSITORY = /\A[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}\z/
   COMMON_CLAIMS = %w[aud cpus exp iat jti memory_mib repository sub].freeze
+  OPTIONAL_CLAIMS = %w[network].freeze
   COMMAND = (COMMON_CLAIMS + %w[command]).sort.freeze
   SNAPSHOT_COMMAND = (COMMAND + %w[snapshot]).sort.freeze
   SNAPSHOT_BUILD = (COMMON_CLAIMS + %w[snapshot]).sort.freeze
@@ -11,6 +14,21 @@ class SandboxLease < SignedLease
   STAND_IN_TOKEN = /\Aap_si_[0-9a-f]{16,128}\z/
   GIT_IDENTITY_KEYS = %w[email name].freeze
   SNAPSHOT_BINDINGS = %w[build compartment project].freeze
+  NETWORK_KEYS = %w[allow_hosts allow_patterns allow_private deny_cidrs mode].freeze
+  NETWORK_MODES = %w[none public allowlist].freeze
+  DNS_LABEL = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
+  CIDR_PREFIX = /\A(?:0|[1-9]\d{0,2})\z/
+  FORBIDDEN_PRIVATE_CIDRS = %w[
+    127.0.0.0/8
+    0.0.0.0/8
+    169.254.0.0/16
+    ::1/128
+    ::/128
+    fe80::/10
+    ::ffff:127.0.0.0/104
+    ::ffff:0.0.0.0/104
+    ::ffff:169.254.0.0/112
+  ].map { |cidr| IPAddr.new(cidr) }.freeze
 
   def self.verify_lifecycle(compact, configuration, action, sandbox_id)
     raise Invalid unless %w[suspend archive].include?(action)
@@ -30,7 +48,7 @@ class SandboxLease < SignedLease
 
   def self.verify(compact, configuration)
     claims = decode_grant(compact, configuration, "JWT")
-    case claims.keys.sort
+    case (claims.keys - OPTIONAL_CLAIMS).sort
     when COMMAND, SNAPSHOT_COMMAND
       command = claims.fetch("command")
       raise Invalid unless command.is_a?(String) && command.present? && command.bytesize <= 32_768 && !command.include?("\0")
@@ -42,6 +60,7 @@ class SandboxLease < SignedLease
     else
       raise Invalid
     end
+    verify_network(claims["network"]) if claims.key?("network")
     raise Invalid unless claims.values_at("jti", "sub").all? { |value| valid_id?(value) }
     raise Invalid unless claims["repository"].is_a?(String) && REPOSITORY.match?(claims["repository"]) &&
       !%w[. ..].include?(claims["repository"].split("/").last)
@@ -88,5 +107,80 @@ class SandboxLease < SignedLease
     raise Invalid unless snapshot.values_at("project", "compartment").all? { |value| scope_name?(value) }
   end
 
-  private_class_method :verify_workspace, :verify_git, :verify_snapshot
+  def self.verify_network(network)
+    raise Invalid unless network.is_a?(Hash) && network.keys.sort == NETWORK_KEYS
+
+    mode = network["mode"]
+    raise Invalid unless NETWORK_MODES.include?(mode)
+
+    allow_hosts, allow_patterns, allow_private, deny_cidrs =
+      network.values_at("allow_hosts", "allow_patterns", "allow_private", "deny_cidrs")
+    raise Invalid unless [allow_hosts, allow_patterns, allow_private, deny_cidrs].all? { |list|
+      list.is_a?(Array) && list.all? { |item| item.is_a?(String) }
+    }
+
+    raise Invalid unless allow_hosts.all? { |host| valid_dns_host?(host) }
+    raise Invalid unless allow_patterns.all? { |pattern| valid_dns_pattern?(pattern) }
+
+    allow_private.each do |cidr|
+      parsed = parse_cidr(cidr)
+      raise Invalid unless parsed && !forbidden_private_cidr?(parsed)
+    end
+
+    deny_cidrs.each do |cidr|
+      raise Invalid unless parse_cidr(cidr)
+    end
+
+    if mode == "none"
+      raise Invalid unless allow_hosts.empty? && allow_patterns.empty? && allow_private.empty?
+    elsif mode == "public"
+      raise Invalid unless allow_hosts.empty? && allow_patterns.empty?
+    end
+  end
+
+  def self.valid_dns_host?(value)
+    return false unless value.is_a?(String) && value.ascii_only? && value.bytesize.between?(1, 253)
+    return false unless /\A[a-z0-9.-]+\z/.match?(value)
+
+    labels = value.split(".", -1)
+    return false if labels.any? { |label| !DNS_LABEL.match?(label) }
+    return false if /\A\d+\z/.match?(labels.last)
+
+    true
+  end
+
+  def self.valid_dns_pattern?(value)
+    return false unless value.is_a?(String) && value.start_with?("*.")
+
+    domain = value.delete_prefix("*.")
+    return false unless domain.include?(".")
+
+    valid_dns_host?(domain)
+  end
+
+  def self.parse_cidr(value)
+    return nil unless value.is_a?(String) && value.ascii_only?
+
+    parts = value.split("/", -1)
+    return nil unless parts.length == 2
+
+    addr_str, prefix_str = parts
+    return nil if addr_str.empty? || addr_str.match?(/[\s%]/) || !CIDR_PREFIX.match?(prefix_str)
+
+    ip = IPAddr.new(addr_str)
+    prefix = prefix_str.to_i
+    max_prefix = ip.ipv4? ? 32 : 128
+    return nil unless prefix.between?(0, max_prefix)
+
+    IPAddr.new("#{addr_str}/#{prefix}")
+  rescue IPAddr::Error
+    nil
+  end
+
+  def self.forbidden_private_cidr?(parsed_cidr)
+    FORBIDDEN_PRIVATE_CIDRS.any? { |forbidden| parsed_cidr.ipv4? == forbidden.ipv4? && (parsed_cidr.include?(forbidden) || forbidden.include?(parsed_cidr)) }
+  end
+
+  private_class_method :verify_workspace, :verify_git, :verify_snapshot, :verify_network,
+    :valid_dns_host?, :valid_dns_pattern?, :parse_cidr, :forbidden_private_cidr?
 end

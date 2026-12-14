@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/6_capabilities.md",
-  "sourceHash": "fnv1a:0010b2db",
+  "sourceHash": "fnv1a:1bb80ba4",
   "examples": [
     {
       "name": "Capability providers › A capability names what can be used; a provider implements it",
