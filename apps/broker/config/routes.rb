@@ -17,6 +17,10 @@ Rails.application.routes.draw do
     resources :routes, controller: :model_routes, param: :name, only: %i[index create] do
       post :revoke, on: :member
     end
+    post "policies/evaluate", to: "policies#evaluate"
+    post "stand_ins", to: "stand_ins#create"
+    post "stand_ins/egress", to: "stand_ins#egress"
+    post "stand_ins/:sandbox_id/revoke", to: "stand_ins#revoke", constraints: {sandbox_id: /[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/}
   end
   post "/v1/sandboxes", to: "sandboxes#create"
   post "/v1/sandboxes/:id/:operation", to: "sandboxes#lifecycle",
