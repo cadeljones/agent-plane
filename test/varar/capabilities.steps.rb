@@ -106,7 +106,6 @@ module CapabilitiesSteps
         "It holds only the template's sandbox grants (or a narrower subset): the git remote, upstream APIs that tools in the sandbox call themselves, and dynamic secrets that tools in the sandbox use directly."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Per-sandbox identity exists; template sandbox grants, stand-ins, and dynamic secrets are todo."
     ),
     Rule.new(
@@ -203,7 +202,6 @@ module CapabilitiesSteps
         "When a harness or sandbox is replaced, its grants move to its new identity, including grants from approved access requests."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs granular per-capability grants, 1-minute revocation, and grant transfer across identity replacement."
     ),
     Rule.new(
@@ -216,7 +214,6 @@ module CapabilitiesSteps
         "A stand-in grant does not invent a custom HTTP action vocabulary or path parser in the broker: the upstream credential's own scope is its limit."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs brokered sandbox stand-in proxy for git/gh and upstream APIs."
     ),
     Rule.new(
@@ -227,7 +224,6 @@ module CapabilitiesSteps
         "At sandbox launch, the broker mints a short-lived token scoped strictly to that native block and the project's compartment, hides it behind a stand-in, and revokes it within one minute of sandbox termination."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs ephemeral GitHub App / AWS STS downscoped minting and revocation in apps/broker."
     ),
     Rule.new(
@@ -247,7 +243,6 @@ module CapabilitiesSteps
         "**Unscoped personal tokens (MCP-only):** Capabilities whose upstream service offers only all-or-nothing personal tokens with no upstream scoping are refused as sandbox stand-ins and must be exposed only through the MCP gateway, where native MCP tool names bound every call."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs broker refusal of unscoped personal tokens as sandbox stand-ins."
     ),
     Rule.new(
@@ -278,7 +273,6 @@ module CapabilitiesSteps
         "A direct filing gets the same check; no operator prompt is sent."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs template grant policy parser and granted/requestable/forbidden evaluator in apps/broker."
     ),
     Rule.new(
@@ -291,7 +285,6 @@ module CapabilitiesSteps
         "A stand-in or disclosed secret cannot promise finer control than the underlying credential allows."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs strict native scope dimension validation in apps/broker."
     ),
     Rule.new(
@@ -303,7 +296,6 @@ module CapabilitiesSteps
         "The dispatcher supplies a reference, never a list of grants."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs independent Git template catalog fetch and revision enforcement in apps/broker."
     ),
     Rule.new(
@@ -330,7 +322,6 @@ module CapabilitiesSteps
         "For repository-only launches the broker checks the declared project or first matching project rule and default template in that revision."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs compartment-bound follow-up authorization and project-rule resolution for repo-only launches."
     ),
     Rule.new(
@@ -341,7 +332,7 @@ module CapabilitiesSteps
         "It grants inference only for models in the template's model set on routes that accept that policy and permit the selected harness via `allowed_harnesses`."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs effective inference policy derivation and allowed_harnesses enforcement in apps/broker."
     ),
     Rule.new(
@@ -353,7 +344,6 @@ module CapabilitiesSteps
         "A catalog edit affects new launches only."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs immutable per-session policy revision pinning across wake and identity replacement."
     ),
     Rule.new(
@@ -472,7 +462,6 @@ module CapabilitiesSteps
         "Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and named connection binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs config-driven Streamable HTTP MCP gateway and catalog toolkit definitions."
     ),
     Rule.new(
@@ -485,7 +474,6 @@ module CapabilitiesSteps
         "A session's token reaches only its template's toolkits and cannot manage the gateway."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs MCP gateway broker proxy, hold-and-retry on access requests, and toolkit-scoped tokens."
     ),
     Rule.new(
@@ -532,7 +520,7 @@ module CapabilitiesSteps
         "**Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs catalog-driven model routes with protocol translation and OAuth egress injection."
     ),
     Rule.new(
@@ -544,7 +532,7 @@ module CapabilitiesSteps
         "Any other harness attempting to use the route is rejected."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs pass-through subscription route mode and allowed_harnesses enforcement for Claude."
     ),
     Rule.new(
@@ -565,7 +553,6 @@ module CapabilitiesSteps
         "When multiple model routes serve the same model, the plane selects by explicit route priority (for example, preferring a flat-rate subscription route on `unrestricted` projects, falling back to an API-key route only when exhausted and fallback is enabled, and automatically filtering out subscription routes on `usa-no-train` projects)."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs priority-ordered route selection, exhaustion fallback, and inference-policy filtering."
     ),
     Rule.new(
@@ -577,7 +564,7 @@ module CapabilitiesSteps
         "When a GUI client opens a thread for a project and harness, the dispatcher returns the intersection of available models satisfying the project's inference policy, the template's model set, and `allowed_harnesses`."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs dynamic model discovery in Dispatcher filtered by inference policy, model set, and allowed_harnesses."
     )
   ])

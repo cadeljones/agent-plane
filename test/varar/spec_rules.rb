@@ -2,14 +2,14 @@
 
 # Shared registry for wiring verbatim sentences in SECURITY.md and spec/*.md
 # to their implementation status (:implemented, :todo, :someday), tags
-# (:t3_blocker, :every_harness), and notes.
+# (:every_harness), and notes.
 #
 # Today most rules are declarative status overlays verified for verbatim match
 # against the spec via Varar. As automated checks are wired up, replace or
 # augment `verify!` with real executable assertions per rule ID.
 module SpecRules
   VALID_STATUSES = %i[implemented todo someday].freeze
-  VALID_TAGS = %i[t3_blocker every_harness].freeze
+  VALID_TAGS = %i[every_harness].freeze
 
   Rule = Data.define(:id, :spec, :sentences, :status, :tags, :files, :note) do
     def initialize(id:, spec:, sentences:, status:, tags: [], files: [], note: nil)

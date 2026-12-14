@@ -13,7 +13,7 @@ This includes:
 
 A capability names what can be used; a provider implements it. The dispatcher requests operations through the broker, not a privileged provider API. The broker checks the caller, action and scope, reserves capacity where required and forwards only the authorized operation to the provider. Results and resource handles return to the dispatcher. A handle identifies a resource; it is not authority to operate on it.
 
-For example, a client-run chatbot needs no provisioner call. A hosted chatbot needs only harness placement. A coding session with a workspace also needs sandbox compute. The broker checks each operation separately:
+For example, a chatbot needs only harness placement. A coding session with a workspace also needs sandbox compute. The broker checks each operation separately:
 
 - Starting or recovering a hosted harness uses the dispatcher's service grant bound to a verified hosted session, not a grant available to the agent. It permits one current harness for that session, not arbitrary code execution.
 - Starting or waking a session sandbox draws on the session's compute grant, even when the dispatcher arranges the initial allocation before the harness starts. Standalone work uses its own verified launch.

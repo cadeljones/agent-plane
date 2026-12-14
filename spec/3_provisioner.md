@@ -3,7 +3,7 @@
 The provisioner supplies two [capabilities](6_capabilities.md#capability-providers). It receives an authorized operation, not a launch. It does not select a grant policy, route inference or decide whether a session needs a sandbox.
 
 - **Sandbox compute.** Choose a qualifying compute surface, start the requested runtime with the sandbox's own identity and prepare its workspace. Start from the project's newest snapshot for that runtime, check out the requested refs through the sandbox's git grant, rerun setup if any commit differs and run resume. Run any requested command and report its state and output. Return an endpoint if a harness needs access. Release the sandbox according to the requested lifetime, not on every command exit.
-- **Hosted harness placement.** Place the harness on a harness host on an allowed surface. Start it through the adapter with the session's identity and only the configured endpoints. This operation neither creates nor requires a sandbox. Client-run harnesses skip it.
+- **Hosted harness placement.** Place the harness on a harness host on an allowed surface. Start it through the adapter with the session's identity and only the configured endpoints. This operation neither creates nor requires a sandbox.
 
 For leased work the provisioner checks the lease before starting or waking, places only within its constraints and stops work at expiry unless renewed. It reports failure, suspension and termination for release.
 

@@ -19,7 +19,7 @@ Experiences in this bucket stay interactive without breaking the operator's flow
 
 7. Launching a deferred hosted session (`ap new --defer` or a new GUI thread) becomes ready for its first prompt within 1 second without waiting on sandbox boot.
 8. Reattaching to a running hosted session (`ap resume` or GUI reconnect after reload or server restart) completes within 1 second.
-9. Starting a sandbox-less client-run session (`ap claude` or `ap pi` on an MCP-only template) opens the local harness within 1 second.
+9. Starting a sandbox-less hosted session (`ap claude` or `ap pi` on an MCP-only template) attaches the terminal pane within 1 second.
 10. Cancelling an in-flight invocation or standalone command (`ap cancel` or GUI stop) propagates and interrupts execution within 1 second.
 11. Opening, signing into, or revoking a preview tunnel (`ap preview start`, `ap preview login`, `ap preview revoke`) completes within 1 second.
 12. Populating a GUI client's dynamic model picker from the dispatcher's filtered model intersection completes within 1 second.
@@ -42,7 +42,7 @@ Experiences in this bucket cover security revocation SLAs, cold starts without s
 
 20. Closing a session or sandbox identity, or revoking an operator or device, causes all subsequent broker, gateway, and stand-in calls to be refused within 1 minute.
 21. Cold-starting a sandbox with no project snapshot (prepared base, git clone, and lightweight `.agents/setup`) completes within 1 minute.
-22. A zero-downtime control-plane rolling upgrade (`ap upgrade` with health checks and `auto_revert`) completes within 1 minute without dropping running sandboxes.
+22. A zero-downtime control-plane rolling upgrade (via `ap upgrade` on `ap daemon`, or a Helm/Nomad rolling deploy on a cluster) completes within 1 minute without dropping running sandboxes.
 23. Mid-session sandbox replacement after an unexpected sandbox crash or host drain completes within 1 minute while keeping the harness alive.
 
 ## ≤ 10 minutes
@@ -52,3 +52,11 @@ Experiences in this bucket are infrequent, one-time, or heavy dependency builds.
 24. A fresh single-machine `ap init` (downloading verified sandbox runtime, release bundle, harness images, and staging the prepared sandbox base) completes within 10 minutes.
 25. A cold project snapshot build (running full `.agents/setup` for toolchains, dependencies, and migrations, then freezing the snapshot disk) completes within 10 minutes.
 26. Enrolling a new remote Nomad compute host (`ap install --runtime-only` and `ap deploy --worker`) completes within 10 minutes.
+
+## Resource budgets
+
+Memory and CPU overhead budgets on a local machine or compute host, split between fixed control-plane overhead and per-session overhead.
+
+27. Fixed control-plane overhead (dispatcher, access broker, provisioner, gateways, and `ap daemon`) stays within 2 GiB RAM and minimal idle CPU regardless of active session count.
+28. Per-session harness microVM overhead stays within 64 MiB RAM and negligible idle CPU beyond what the harness process itself uses natively.
+29. Per-sandbox microVM overhead stays within 64 MiB RAM and negligible idle CPU beyond what the workspace processes use natively, and suspended sandboxes and detached harnesses consume zero active CPU and RAM.

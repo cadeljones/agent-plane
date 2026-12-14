@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/2_dispatcher.md",
-  "sourceHash": "fnv1a:069bf311",
+  "sourceHash": "fnv1a:1c78873e",
   "examples": [
     {
       "name": "Dispatcher",

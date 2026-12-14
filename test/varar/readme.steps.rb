@@ -7,73 +7,52 @@ require_relative "spec_rules"
 module ReadmeSteps
   ALIASES = [
     SpecRules.alias_rule(
-      "CAP-MODEL-GATEWAY-BUDGETS",
-      spec: "README.md#whats-agent-plane",
-      sentences: ["Budgets, for tokens"]
-    ),
-    SpecRules.alias_rule(
       "CAP-MCP-CONFIG-DRIVEN-TOOLKITS",
-      spec: "README.md#whats-agent-plane",
-      sentences: ["MCP tool use policies."]
+      spec: "README.md#agent-plane",
+      sentences: ["Specify which agents can access which, and what tools or privileges they get."]
     ),
     SpecRules.alias_rule(
-      "SANDBOX-MULTI-SANDBOX-PER-SESSION",
-      spec: "README.md#whats-agent-plane",
-      sentences: [
-        "The ability to create 1-to-infinite subagents or collaborator agents with arbitrarily scalable compute backing them"
-      ]
+      "CAP-MINTED-DOWNSCOPED-CREDENTIALS",
+      spec: "README.md#agent-plane",
+      sentences: ["Mint short-lived access tokens by default."]
     ),
     SpecRules.alias_rule(
       "SEC-P01-CREDENTIALS-IN-BROKER",
-      spec: "README.md#whats-agent-plane",
-      sentences: ["Isolation from secret values, such as API keys"]
+      spec: "README.md#agent-plane",
+      sentences: ["`agent-plane` uses a proxy so your agents _cannot access any secret value at any time_, including your inference keys."]
+    ),
+    SpecRules.alias_rule(
+      "CAP-MODEL-GATEWAY-BUDGETS",
+      spec: "README.md#agent-plane",
+      sentences: ["Budgets, subscriptions, mapping to particular API keys for different agents."]
+    ),
+    SpecRules.alias_rule(
+      "CLI-GUI-INTEGRATION",
+      spec: "README.md#agent-plane",
+      sentences: ["The same running harness can be accessed via your laptop's CLI, clients like T3 Code, or messaging channels like Slack."]
     ),
     SpecRules.alias_rule(
       "SANDBOX-PREVIEW-TUNNELS",
-      spec: "README.md#whats-agent-plane",
-      sentences: ["Tunnels out from the agents' sandbox, e.g. for preview environments"]
+      spec: "README.md#agent-plane",
+      sentences: ["**Tunnels** allow you to see running examples of what an agent is working on."]
+    ),
+    SpecRules.alias_rule(
+      "CAP-IMMUTABLE-AUDIT-LOG",
+      spec: "README.md#agent-plane",
+      sentences: ["All agents and services point into the same log drain."]
     ),
     SpecRules.alias_rule(
       "DISP-TEMPLATE-CATALOG",
-      spec: "README.md#deploy-an-agent-with-one-file",
+      spec: "README.md#templates-deploy-an-agent-with-one-file",
       sentences: [
         "In agent-plane, an agent is defined by its **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:"
       ]
     ),
     SpecRules.alias_rule(
-      "SEC-P02-IDENTITY-ONLY-SECRET",
-      spec: "README.md#paranoid-security-without-terrible-ux",
-      sentences: ["Agents only get one secret: their own session identity."]
-    ),
-    SpecRules.alias_rule(
-      "CLI-AP-HARNESS-ZERO-FLAG",
-      spec: "README.md#client-neutral",
+      "OP-UPGRADE-SINGLE-MACHINE",
+      spec: "README.md#upgrading-agent-plane",
       sentences: [
-        "Claude Code, Codex, OpenCode or Pi running on your local laptop (as a \"head\", with all tool calls running inside an agent-plane sandbox's \"hands\")"
-      ]
-    ),
-    SpecRules.alias_rule(
-      "CLI-GUI-INTEGRATION",
-      spec: "README.md#client-neutral",
-      sentences: ["ADEs like T3Code, bb, Orca, Herdr Paseo and Conductor"]
-    ),
-    SpecRules.alias_rule(
-      "CLI-API-CLIENT",
-      spec: "README.md#client-neutral",
-      sentences: ["Software factories like Fabro"]
-    ),
-    SpecRules.alias_rule(
-      "CLI-MESSAGE-ACCOUNT-LINK",
-      spec: "README.md#client-neutral",
-      sentences: ["Messaging channels like Slack, Telegram, and Whatsapp."]
-    ),
-    SpecRules.alias_rule(
-      "CAP-IMMUTABLE-AUDIT-LOG",
-      spec: "README.md#complete-observability",
-      sentences: [
-        "All your session logs",
-        "Every MCP tool call",
-        "Every LLM inference call"
+        "You can upgrade your `agent-plane` control plane at any time without killing a running sandbox or harness session."
       ]
     )
   ].freeze

@@ -56,7 +56,6 @@ module SecuritySteps
         "A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Currently single static repo/model; needs template catalog, stand-ins, and MCP tool-name gating."
     ),
     Rule.new(
@@ -77,7 +76,6 @@ module SecuritySteps
         "A session's grants, and each sandbox's grants, reach only their own compartment."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs multi-compartment template catalog and broker enforcement."
     ),
     Rule.new(
@@ -183,7 +181,6 @@ module SecuritySteps
         "A session's inference grants permit only models in its template's model set on routes that accept its effective inference policy."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs multi-route model catalog, inference_policy enforcement, and allowed_harnesses."
     ),
     Rule.new(

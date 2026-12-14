@@ -22,11 +22,7 @@ The dispatcher's per-client mapping between a message client's threads and sessi
 
 **Client**
 
-Anything that starts, watches, or steers sessions through the dispatcher, signed in as one operator. Terminal, message, GUI, harness and API clients. Anything that starts sessions on a schedule or an event, such as a Fabro workflow, is an API client.
-
-**Client-run session**
-
-A session whose harness a harness client runs.
+Anything that starts, watches, or steers sessions through the dispatcher, signed in as one operator. Terminal, message, GUI, and API clients. Anything that starts sessions on a schedule or an event, such as a Fabro workflow, is an API client.
 
 **Compartment**
 
@@ -64,13 +60,9 @@ The session's head: the trusted agent loop that talks to the model and calls too
 
 Our per-harness interface to a harness. It points the harness's tools at the sandbox endpoint and the gateways, and turns every harness into the one structured protocol that the dispatcher and GUI clients use.
 
-**Harness client**
-
-A client that runs a session's harness itself, on its operator's machine, optionally with a sandbox from the plane. Claude Code on a laptop.
-
 **Harness host**
 
-A machine a harness runs on: a host the plane provisions for hosted harnesses, or a harness client's machine. It runs no command the agent chooses.
+A machine the plane provisions to run hosted harnesses. It runs no command the agent chooses.
 
 **Hosted session**
 

@@ -22,7 +22,7 @@ module PerfSteps
       spec: "PERF.md#-100ms",
       sentences: ["Each structured event (assistant text delta, tool call, tool result, state hook) propagates from the harness adapter through the dispatcher to subscribed clients within 100ms."],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs structured harness adapter streaming + p95 benchmark."
     ),
     Rule.new(
@@ -44,7 +44,6 @@ module PerfSteps
       spec: "PERF.md#-100ms",
       sentences: ["Up-front launch refusals (unmatched repository, invalid `(harness, model, thinking_level)`, untrusted `.agent-plane`, or `forbidden` MCP tool) fail within 100ms."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs up-front validation paths + benchmark."
     ),
     Rule.new(
@@ -61,7 +60,7 @@ module PerfSteps
       spec: "PERF.md#-1s",
       sentences: ["Launching a deferred hosted session (`ap new --defer` or a new GUI thread) becomes ready for its first prompt within 1 second without waiting on sandbox boot."],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs deferred launch latency benchmark."
     ),
     Rule.new(
@@ -69,23 +68,21 @@ module PerfSteps
       spec: "PERF.md#-1s",
       sentences: ["Reattaching to a running hosted session (`ap resume` or GUI reconnect after reload or server restart) completes within 1 second."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs reconnect latency benchmark."
     ),
     Rule.new(
-      id: "PERF-09-CLIENT-RUN-NO-SANDBOX",
+      id: "PERF-09-HOSTED-NO-SANDBOX",
       spec: "PERF.md#-1s",
-      sentences: ["Starting a sandbox-less client-run session (`ap claude` or `ap pi` on an MCP-only template) opens the local harness within 1 second."],
+      sentences: ["Starting a sandbox-less hosted session (`ap claude` or `ap pi` on an MCP-only template) attaches the terminal pane within 1 second."],
       status: :todo,
       tags: [:every_harness],
-      note: "Needs client-run mode + startup benchmark."
+      note: "Needs sandbox-less hosted terminal startup benchmark."
     ),
     Rule.new(
       id: "PERF-10-CANCEL-PROPAGATION",
       spec: "PERF.md#-1s",
       sentences: ["Cancelling an in-flight invocation or standalone command (`ap cancel` or GUI stop) propagates and interrupts execution within 1 second."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs cancel propagation latency benchmark."
     ),
     Rule.new(
@@ -100,7 +97,6 @@ module PerfSteps
       spec: "PERF.md#-1s",
       sentences: ["Populating a GUI client's dynamic model picker from the dispatcher's filtered model intersection completes within 1 second."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs dynamic model discovery + benchmark."
     ),
     Rule.new(
@@ -117,7 +113,6 @@ module PerfSteps
       spec: "PERF.md#-10s",
       sentences: ["Starting a sandbox from a warm project snapshot (copy-on-write clone, microVM boot, `.agents/resume`, and sandbox endpoint readiness) completes within 10 seconds."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Snapshots implemented; needs warm boot p95 benchmark."
     ),
     Rule.new(
@@ -125,7 +120,6 @@ module PerfSteps
       spec: "PERF.md#-10s",
       sentences: ["Waking a suspended sandbox or suspended hosted harness (opening fresh identities and resuming from saved disk) completes within 10 seconds."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Wake implemented; needs p95 wake benchmark."
     ),
     Rule.new(
@@ -133,7 +127,6 @@ module PerfSteps
       spec: "PERF.md#-10s",
       sentences: ["On-demand workspace materialization on the first sandbox tool call of a deferred session completes within 10 seconds."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "On-demand demand.rs implemented; needs p95 materialization benchmark."
     ),
     Rule.new(
@@ -141,7 +134,7 @@ module PerfSteps
       spec: "PERF.md#-10s",
       sentences: ["In-place cross-harness handoff (stopping the previous harness, rotating the session identity, and attaching the new harness to the existing sandbox endpoint) completes within 10 seconds."],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs in-place handoff + benchmark."
     ),
     Rule.new(
@@ -149,7 +142,6 @@ module PerfSteps
       spec: "PERF.md#-10s",
       sentences: ["Context forking (starting a fresh sandbox from snapshot and a new harness seeded with forked context) completes within 10 seconds."],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs context fork + benchmark."
     ),
     Rule.new(
@@ -178,7 +170,7 @@ module PerfSteps
     Rule.new(
       id: "PERF-22-ROLLING-UPGRADE",
       spec: "PERF.md#-1-minute",
-      sentences: ["A zero-downtime control-plane rolling upgrade (`ap upgrade` with health checks and `auto_revert`) completes within 1 minute without dropping running sandboxes."],
+      sentences: ["A zero-downtime control-plane rolling upgrade (via `ap upgrade` on `ap daemon`, or a Helm/Nomad rolling deploy on a cluster) completes within 1 minute without dropping running sandboxes."],
       status: :todo,
       note: "Needs rolling upgrade benchmark."
     ),
@@ -211,6 +203,28 @@ module PerfSteps
       sentences: ["Enrolling a new remote Nomad compute host (`ap install --runtime-only` and `ap deploy --worker`) completes within 10 minutes."],
       status: :todo,
       note: "Worker enrollment implemented; needs end-to-end timing verification."
+    ),
+    Rule.new(
+      id: "PERF-27-CONTROL-PLANE-MEMORY",
+      spec: "PERF.md#resource-budgets",
+      sentences: ["Fixed control-plane overhead (dispatcher, access broker, provisioner, gateways, and `ap daemon`) stays within 2 GiB RAM and minimal idle CPU regardless of active session count."],
+      status: :todo,
+      note: "Needs RSS/CPU measurement across control-plane microVMs under idle and active sessions."
+    ),
+    Rule.new(
+      id: "PERF-28-PER-SESSION-HARNESS-OVERHEAD",
+      spec: "PERF.md#resource-budgets",
+      sentences: ["Per-session harness microVM overhead stays within 64 MiB RAM and negligible idle CPU beyond what the harness process itself uses natively."],
+      status: :todo,
+      tags: [:every_harness],
+      note: "Needs per-harness microVM RSS/CPU overhead verification across supported harnesses."
+    ),
+    Rule.new(
+      id: "PERF-29-PER-SANDBOX-OVERHEAD-AND-SUSPEND",
+      spec: "PERF.md#resource-budgets",
+      sentences: ["Per-sandbox microVM overhead stays within 64 MiB RAM and negligible idle CPU beyond what the workspace processes use natively, and suspended sandboxes and detached harnesses consume zero active CPU and RAM."],
+      status: :todo,
+      note: "Needs sandbox microVM overhead measurement and zero-active-compute verification after suspend."
     )
   ])
 end

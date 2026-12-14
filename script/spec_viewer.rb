@@ -80,7 +80,6 @@ docs = DOC_ORDER.map do |rel|
       implemented: doc_rules.count { |r| r[:status] == "implemented" },
       todo: doc_rules.count { |r| r[:status] == "todo" },
       someday: doc_rules.count { |r| r[:status] == "someday" },
-      t3_blocker: doc_rules.count { |r| r[:tags].include?("t3_blocker") },
       every_harness: doc_rules.count { |r| r[:tags].include?("every_harness") }
     }
   }
@@ -92,7 +91,6 @@ summary = {
   implemented: all_rules.count { |r| r.status == :implemented },
   todo: all_rules.count { |r| r.status == :todo },
   someday: all_rules.count { |r| r.status == :someday },
-  t3_blocker: all_rules.count { |r| r.tags.include?(:t3_blocker) },
   every_harness: all_rules.count { |r| r.tags.include?(:every_harness) }
 }
 
@@ -482,7 +480,6 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         implemented: "Implemented",
         todo: "Todo",
         someday: "Someday",
-        t3_blocker: "@t3-blocker",
         every_harness: "@every-harness"
       };
 
@@ -491,7 +488,6 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
           ["implemented", `Implemented (${DATA.summary.implemented})`],
           ["todo", `Todo (${DATA.summary.todo})`],
           ["someday", `Someday (${DATA.summary.someday})`],
-          ["t3_blocker", `@t3-blocker (${DATA.summary.t3_blocker})`],
           ["every_harness", `@every-harness (${DATA.summary.every_harness})`]
         ];
         document.getElementById("filters").innerHTML = opts.map(([k, label]) =>
@@ -699,4 +695,4 @@ HTML
 
 FileUtils.mkdir_p(File.dirname(OUT_PATH))
 File.write(OUT_PATH, html)
-puts "Wrote #{OUT_PATH} (#{summary[:implemented]} implemented, #{summary[:todo]} todo, #{summary[:someday]} someday; #{summary[:t3_blocker]} @t3-blocker)"
+puts "Wrote #{OUT_PATH} (#{summary[:implemented]} implemented, #{summary[:todo]} todo, #{summary[:someday]} someday)"

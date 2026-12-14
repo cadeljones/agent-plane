@@ -6,7 +6,7 @@ agent-plane supports two primary deployment topologies—a single-machine instal
 
 An operator on an Apple Silicon Mac (or Linux workstation) downloads the `ap` release archive from GitHub Releases, places `ap` on `PATH`, and runs `ap init`.
 
-`ap init` downloads and verifies the pinned sandbox runtime and agent-plane release bundle, generates the operator's Ed25519 keypair in `$HOME/.agent-plane-appliance`, initializes a starter template catalog with a default project rule for public GitHub repositories, and starts the local dispatcher, access broker, provisioner, model gateway, MCP gateway, and local compute surface.
+`ap init` downloads and verifies the pinned sandbox runtime and agent-plane release bundle, generates the operator's Ed25519 keypair in `$HOME/.agent-plane-appliance`, initializes a starter template catalog with a default project rule for public GitHub repositories, and registers `ap daemon` (with `launchd` on macOS or `systemd --user` on Linux) to supervise the local dispatcher, access broker, provisioner, model gateway, MCP gateway, and local compute surface without requiring Nomad or Kubernetes.
 
 `ap status` reports the health and version of every control-plane service and enrolled compute surface.
 
@@ -34,8 +34,8 @@ Once installed, the operator points the dispatcher and access broker at a review
 
 Upgrades must never kill running sandboxes or active sessions.
 
-On a single-machine installation, downloading a newer `ap` release and running `ap upgrade` fetches and verifies the matching release bundle, runs expand-and-contract database migrations for the dispatcher and access broker, and restarts control-plane services while active sandboxes, harnesses, session and sandbox identities, and durable transcripts stay intact.
+On a single-machine installation, downloading a newer `ap` release and running `ap upgrade` fetches and verifies the matching release bundle, runs expand-and-contract database migrations for the dispatcher and access broker, and has `ap daemon` restart control-plane services with health checks (rolling back on failure) while active sandboxes, harnesses, session and sandbox identities, and durable transcripts stay intact.
 
-On an existing Nomad cluster, running `ap upgrade` rolls each service in the `services` namespace with `max_parallel = 1`, health checks, and `auto_revert` while running sandbox and hosted harness allocations in the `sandboxes` namespace continue uninterrupted. If a new service version fails its health check, Nomad automatically reverts to the previous healthy version.
+On a Kubernetes or Nomad cluster, operators upgrade through their existing deployment workflow (bumping the Helm chart or Nomad job image tags) using expand-and-contract migrations, `/health` readiness checks, and rolling updates (`max_parallel = 1` with `auto_revert` or `RollingUpdate`) in the `services` namespace while running sandbox and hosted harness allocations in the `sandboxes` namespace continue uninterrupted. If a new service version fails its health check, the orchestrator automatically halts or reverts to the previous healthy version.
 
 Upgrading a compute host's sandbox runtime or harness images leaves existing running sandboxes untouched on their copy-on-write snapshot clones, while new snapshot builds and newly launched sandboxes use the upgraded runtime and harness images.
