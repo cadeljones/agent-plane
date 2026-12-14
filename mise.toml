@@ -8,7 +8,7 @@ typos = "1.51.1"
 
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:links", "lint:typos", "lint:secrets", "lint:rails-tests"]
+depends = ["lint:links", "lint:typos", "lint:secrets", "lint:test-layout"]
 
 [tasks."lint:links"]
 description = "Check that local Markdown links and anchors resolve"
@@ -25,31 +25,10 @@ description = "Scan working tree for hardcoded secrets"
 sources = [".git/index", ".env", ".gitleaks.toml", ".gitleaksignore"]
 run = "gitleaks dir --redact=75 --no-banner --no-color --max-target-megabytes 5 ."
 
-[tasks."lint:rails-tests"]
-description = "Ensure all Rails tests live under apps/*/test/integration/"
-sources = ["apps/*/test/**/*"]
-run = """
-ruby -e '
-  errors = []
-  Dir.glob("apps/*/test").sort.each do |test_dir|
-    Dir.children(test_dir).sort.each do |entry|
-      path = File.join(test_dir, entry)
-      if File.directory?(path) && !%w[integration support].include?(entry)
-        errors << "disallowed test directory: #{path} (only integration/ and support/ are allowed)"
-      end
-    end
-    Dir.glob(File.join(test_dir, "**", "*_test.rb")).sort.each do |file|
-      unless file.start_with?("#{test_dir}/integration/")
-        errors << "disallowed test file outside integration/: #{file}"
-      end
-    end
-  end
-  unless errors.empty?
-    errors.each { |e| warn "error: #{e}" }
-    exit 1
-  end
-'
-"""
+[tasks."lint:test-layout"]
+description = "Ban unit tests across Rails, Rust, and Go sub-packages (E2E and integration tests only)"
+sources = ["script/lint_test_layout.rb", "apps/*/test/**/*", "ap/src/**/*.rs", "runtime/src/**/*.rs", "harnesses/guest/src/**/*.rs", "gateways/**/*_test.go"]
+run = "ruby script/lint_test_layout.rb"
 
 [tasks."spec:test"]
 description = "Verify Varar spec traceability steps against README.md, SECURITY.md, PERF.md, and spec/*.md"
