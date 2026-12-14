@@ -379,7 +379,15 @@ class InvocationBridge
         return nil if cancelled?(entry)
 
         begin
-          return broker.pane_token(placement.harness_id)
+          token = broker.pane_token(placement.harness_id)
+          if placement.status == "starting"
+            with_db_connection do
+              HostedPlacement.where(id: placement.id, status: "starting")
+                .update_all(status: "running", updated_at: Time.current)
+              placement.reload
+            end
+          end
+          return token
         rescue HostedPlacement::Conflict => error
           raise unless error.status == "starting"
 
