@@ -25,7 +25,6 @@ Every agent running on `agent-plane` gets:
 * **CPU & RAM (overhead on top of running harnesses natively):**
   * **Fixed (control plane):** about 2 GiB RAM and minimal idle CPU, regardless of how many sessions you run.
   * **Per active session:** about 128 MiB RAM of microVM overhead and negligible idle CPU on top of what your harness and workspace already use. Idle sandboxes and detached harnesses suspend automatically to free CPU and RAM.
-* **What `ap` installs:** everything lives privately in `$HOME/.agent-plane-appliance`—a pinned [`smolvm`](https://github.com/smol-machines/smolvm) microVM runtime, `ap daemon` (a lightweight local supervisor registered with `launchd`/`systemd`), the control-plane OCI microVMs (`dispatcher`, `access broker`, `provisioner`, and gateways), your Ed25519 operator keypair, and local SQLite state. No Nomad, Docker Desktop, Ruby, Go, or Node required on the host.
 
 ## Install locally (60 second quickstart)
 
