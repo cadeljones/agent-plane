@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 )
@@ -92,11 +93,13 @@ func (e *streamEvent) frame(p protocol) (frame []byte, terminal, content bool) {
 
 func stream(w http.ResponseWriter, response *http.Response, err error, p protocol, confirmCompletion func() bool) {
 	if err != nil {
+		log.Printf("stream upstream error route=%s err=%v", p.route, err)
 		refuse(w, 502)
 		return
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 || strings.TrimSpace(strings.SplitN(response.Header.Get("Content-Type"), ";", 2)[0]) != "text/event-stream" {
+		log.Printf("stream upstream rejected route=%s status=%d content_type=%q", p.route, response.StatusCode, response.Header.Get("Content-Type"))
 		refuse(w, 502)
 		return
 	}
