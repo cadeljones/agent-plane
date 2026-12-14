@@ -1,5 +1,5 @@
 require "tmpdir"
-require_relative "../support/placements_test"
+require_relative "../support/placements_test_case"
 
 class NomadDispatchTest < PlacementsTest
   setup do

@@ -1,4 +1,4 @@
-require_relative "../support/placements_test"
+require_relative "../support/placements_test_case"
 
 class PreviewsTest < PlacementsTest
   setup do

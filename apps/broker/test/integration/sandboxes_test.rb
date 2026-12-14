@@ -1,4 +1,4 @@
-require_relative "../support/placements_test"
+require_relative "../support/placements_test_case"
 
 class SandboxesTest < PlacementsTest
   test "authorizes independently and sends only the signed lease over HTTP after the reservation commits" do

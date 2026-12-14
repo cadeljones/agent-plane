@@ -1,4 +1,4 @@
-require_relative "../support/placements_test"
+require_relative "../support/placements_test_case"
 
 class SandboxCancellationTest < PlacementsTest
   test "cancel sends only a short runtime lease, reports status without output, and holds capacity until allocation expiry" do
