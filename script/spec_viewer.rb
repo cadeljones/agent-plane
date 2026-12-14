@@ -21,6 +21,7 @@ DOC_ORDER = %w[
   README.md
   SECURITY.md
   PERF.md
+  GLOSSARY.md
   spec/0_operation.md
   spec/1_client.md
   spec/2_dispatcher.md
@@ -30,6 +31,38 @@ DOC_ORDER = %w[
   spec/6_capabilities.md
   spec/7_session-lifecycle.md
 ].select { |rel| File.exist?(File.join(ROOT, rel)) }
+
+def parse_glossary(root)
+  path = File.join(root, "GLOSSARY.md")
+  return [] unless File.exist?(path)
+
+  entries = []
+  blocks = File.read(path).split(/\n{2,}/)
+  i = 0
+  while i < blocks.length
+    if blocks[i].strip =~ /\A\*\*([^*]+)\*\*\z/
+      term = Regexp.last_match(1).strip
+      defn = (blocks[i + 1] || "").strip
+      slug = term.downcase.gsub(/[^a-z0-9]+/, "-").gsub(/\A-|-\z/, "")
+      variants = [term.downcase]
+      base = term.downcase
+      if base.end_with?("y") && !%w[ay ey oy uy].any? { |s| base.end_with?(s) }
+        variants << "#{base[0..-2]}ies"
+      elsif base.end_with?("x", "s", "ch", "sh")
+        variants << "#{base}es"
+      else
+        variants << "#{base}s"
+      end
+      entries << { term: term, slug: slug, definition: defn, variants: variants.uniq }
+      i += 2
+    else
+      i += 1
+    end
+  end
+  entries
+end
+
+glossary = parse_glossary(ROOT)
 
 file_contents = {}
 rules_by_doc = Hash.new { |h, k| h[k] = [] }
@@ -94,7 +127,7 @@ summary = {
   every_harness: all_rules.count { |r| r.tags.include?(:every_harness) }
 }
 
-payload_json = JSON.generate({ root: ROOT, summary: summary, docs: docs, file_contents: file_contents })
+payload_json = JSON.generate({ root: ROOT, summary: summary, docs: docs, file_contents: file_contents, glossary: glossary })
   .gsub("</", "<\\/")
   .gsub("\u2028", "\\u2028")
   .gsub("\u2029", "\\u2029")
@@ -372,6 +405,62 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         font-size: 12.5px;
       }
       .muted { color: var(--muted); }
+      .glossary-term {
+        border-bottom: 1px dotted #94a3b8;
+        cursor: help;
+      }
+      .glossary-term:hover {
+        border-bottom-color: var(--accent);
+        color: #fff;
+      }
+      #glossary-popover {
+        position: fixed;
+        z-index: 1000;
+        max-width: 340px;
+        background: #0f172a;
+        border: 1px solid #475569;
+        border-radius: 8px;
+        padding: 10px 12px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+        font-size: 12.5px;
+        line-height: 1.45;
+        color: var(--text);
+        pointer-events: none;
+        display: none;
+      }
+      #glossary-popover .gp-title {
+        font-weight: 700;
+        color: var(--accent);
+        margin-bottom: 4px;
+      }
+      #glossary-popover .gp-hint {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .glossary-highlight {
+        background: rgba(96, 165, 250, 0.2);
+        border-radius: 4px;
+        padding: 2px 4px;
+        transition: background 0.6s;
+      }
+      pre { position: relative; }
+      .code-lang {
+        position: absolute;
+        top: 6px;
+        right: 10px;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        user-select: none;
+      }
+      .tok-com { color: #64748b; font-style: italic; }
+      .tok-key { color: #7dd3fc; }
+      .tok-str { color: #fcd34d; }
+      .tok-num { color: #c4b5fd; }
+      .tok-cmd { color: #86efac; }
+      .tok-flg { color: #93c5fd; }
     </style>
   </head>
   <body>
@@ -387,6 +476,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
       <div class="inspector-title">Oath Inspector</div>
       <div id="inspector"></div>
     </aside>
+    <div id="glossary-popover"></div>
     <script>
       const DATA = __PAYLOAD_JSON__;
       const ALL_CANONICAL_RULES = DATA.docs.flatMap(d => d.rules.filter(r => !r.aliased));
@@ -422,28 +512,81 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         return html;
       }
 
+      function highlightCode(raw, lang) {
+        const l = (lang || "").toLowerCase();
+        const lines = raw.split("\n");
+        if (l === "yaml" || l === "yml") {
+          return lines.map(line => {
+            if (/^\s*#/.test(line)) return `<span class="tok-com">${esc(line)}</span>`;
+            const idx = line.indexOf(":");
+            if (idx > 0 && /^(\s*-?\s*)([A-Za-z0-9_.-]+)$/.test(line.slice(0, idx))) {
+              const m = line.slice(0, idx).match(/^(\s*-?\s*)([A-Za-z0-9_.-]+)$/);
+              let rest = esc(line.slice(idx + 1));
+              rest = rest.replace(/(&quot;[^&]*&quot;|'[^']*')/g, '<span class="tok-str">$1</span>');
+              rest = rest.replace(/\b(true|false|null|\d+(?:GiB|MiB)?)\b/g, '<span class="tok-num">$1</span>');
+              rest = rest.replace(/(#.*)$/, '<span class="tok-com">$1</span>');
+              return `${esc(m[1])}<span class="tok-key">${esc(m[2])}</span>:${rest}`;
+            }
+            return esc(line)
+              .replace(/(&quot;[^&]*&quot;|'[^']*')/g, '<span class="tok-str">$1</span>')
+              .replace(/(#.*)$/, '<span class="tok-com">$1</span>');
+          }).join("\n");
+        }
+        if (l === "sh" || l === "shell" || l === "bash" || l === "zsh") {
+          return lines.map(line => {
+            if (/^\s*#/.test(line)) return `<span class="tok-com">${esc(line)}</span>`;
+            const m = line.match(/^(\s*)(\$\s+)?([A-Za-z0-9_./-]+)(.*)$/);
+            if (!m) return esc(line);
+            const [, ws, prompt, cmd, restRaw] = m;
+            let rest = esc(restRaw)
+              .replace(/(&quot;[^&]*&quot;|'[^']*')/g, '<span class="tok-str">$1</span>')
+              .replace(/(\s--?[A-Za-z0-9_-]+)/g, '<span class="tok-flg">$1</span>');
+            return `${esc(ws)}${prompt ? `<span class="tok-com">${esc(prompt)}</span>` : ""}<span class="tok-cmd">${esc(cmd)}</span>${rest}`;
+          }).join("\n");
+        }
+        if (l === "json") {
+          return esc(raw)
+            .replace(/(&quot;[^&]*&quot;)(\s*:)/g, '<span class="tok-key">$1</span>$2')
+            .replace(/(:\s*)(&quot;[^&]*&quot;)/g, '$1<span class="tok-str">$2</span>')
+            .replace(/\b(true|false|null|-?\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
+        }
+        return esc(raw);
+      }
+
       function renderMarkdown(md, rules) {
         const lines = md.split("\n");
         let out = [];
         let inCode = false;
+        let codeLang = "";
+        let codeIndent = 0;
         let codeBuf = [];
         let inList = false;
         let inTable = false;
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
-          if (line.startsWith("```")) {
+          const fence = line.match(/^(\s*)```(\S*)\s*$/);
+          if (fence) {
             if (inList) { out.push("</ul>"); inList = false; }
             if (inTable) { out.push("</tbody></table>"); inTable = false; }
             if (inCode) {
-              out.push(`<pre><code>${codeBuf.join("\n")}</code></pre>`);
+              const langTag = codeLang ? `<span class="code-lang">${esc(codeLang)}</span>` : "";
+              out.push(`<pre>${langTag}<code>${highlightCode(codeBuf.join("\n"), codeLang)}</code></pre>`);
               codeBuf = [];
+              codeLang = "";
+              codeIndent = 0;
               inCode = false;
             } else {
               inCode = true;
+              codeIndent = fence[1].length;
+              codeLang = fence[2] || "";
             }
             continue;
           }
-          if (inCode) { codeBuf.push(esc(line)); continue; }
+          if (inCode) {
+            const stripped = codeIndent > 0 && line.startsWith(" ".repeat(codeIndent)) ? line.slice(codeIndent) : line;
+            codeBuf.push(stripped);
+            continue;
+          }
           if (line.trim().startsWith("|") && line.trim().endsWith("|")) {
             if (inList) { out.push("</ul>"); inList = false; }
             const cells = line.trim().slice(1, -1).split("|").map(c => c.trim());
@@ -609,6 +752,114 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         }
       }
 
+      const GLOSSARY_BY_SLUG = Object.fromEntries((DATA.glossary || []).map(g => [g.slug, g]));
+      const GLOSSARY_VARIANT_TO_SLUG = {};
+      const allVariants = [];
+      for (const g of (DATA.glossary || [])) {
+        for (const v of g.variants) {
+          GLOSSARY_VARIANT_TO_SLUG[v] = g.slug;
+          allVariants.push(v);
+        }
+      }
+      allVariants.sort((a, b) => b.length - a.length);
+      const GLOSSARY_RE = allVariants.length
+        ? new RegExp("\\b(" + allVariants.map(v => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")\\b", "gi")
+        : null;
+
+      function jumpToGlossaryTerm(slug) {
+        activeFilter = null;
+        activeDoc = "GLOSSARY.md";
+        selectedRuleId = null;
+        selectedFileIdx = 0;
+        renderAll();
+        const entry = GLOSSARY_BY_SLUG[slug];
+        if (!entry) return;
+        const strongs = document.querySelectorAll("#content strong");
+        for (const el of strongs) {
+          if (el.textContent.trim().toLowerCase() === entry.term.toLowerCase()) {
+            el.classList.add("glossary-highlight");
+            el.scrollIntoView({ behavior: "smooth", block: "center" });
+            break;
+          }
+        }
+      }
+
+      const popover = document.getElementById("glossary-popover");
+      function wireGlossaryPopovers(root) {
+        root.querySelectorAll(".glossary-term").forEach(el => {
+          el.addEventListener("mouseenter", e => {
+            const g = GLOSSARY_BY_SLUG[el.dataset.term];
+            if (!g) return;
+            popover.innerHTML = `<div class="gp-title">${esc(g.term)}</div><div>${esc(g.definition)}</div><div class="gp-hint">Click to open in GLOSSARY.md</div>`;
+            popover.style.display = "block";
+            const rect = el.getBoundingClientRect();
+            const top = rect.bottom + 8 + popover.offsetHeight > window.innerHeight
+              ? Math.max(8, rect.top - popover.offsetHeight - 8)
+              : rect.bottom + 8;
+            const left = Math.min(window.innerWidth - popover.offsetWidth - 12, Math.max(8, rect.left));
+            popover.style.top = top + "px";
+            popover.style.left = left + "px";
+          });
+          el.addEventListener("mouseleave", () => {
+            popover.style.display = "none";
+          });
+          el.addEventListener("click", e => {
+            e.preventDefault();
+            e.stopPropagation();
+            popover.style.display = "none";
+            jumpToGlossaryTerm(el.dataset.term);
+          });
+        });
+      }
+
+      function annotateGlossary(root) {
+        if (!GLOSSARY_RE || activeDoc === "GLOSSARY.md") return new Set();
+        const found = new Set();
+        const skipTags = new Set(["CODE", "PRE", "A", "H1", "H2", "H3", "H4", "SCRIPT", "STYLE"]);
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+            let p = node.parentNode;
+            while (p && p !== root) {
+              if (skipTags.has(p.nodeName) || (p.classList && p.classList.contains("glossary-term"))) {
+                return NodeFilter.FILTER_REJECT;
+              }
+              p = p.parentNode;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        });
+        const nodes = [];
+        while (walker.nextNode()) nodes.push(walker.currentNode);
+        for (const node of nodes) {
+          const text = node.nodeValue;
+          GLOSSARY_RE.lastIndex = 0;
+          if (!GLOSSARY_RE.test(text)) continue;
+          GLOSSARY_RE.lastIndex = 0;
+          const frag = document.createDocumentFragment();
+          let last = 0;
+          let m;
+          while ((m = GLOSSARY_RE.exec(text)) !== null) {
+            if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+            const slug = GLOSSARY_VARIANT_TO_SLUG[m[0].toLowerCase()];
+            if (slug) {
+              found.add(slug);
+              const span = document.createElement("span");
+              span.className = "glossary-term";
+              span.dataset.term = slug;
+              span.textContent = m[0];
+              frag.appendChild(span);
+            } else {
+              frag.appendChild(document.createTextNode(m[0]));
+            }
+            last = m.index + m[0].length;
+          }
+          if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+          node.parentNode.replaceChild(frag, node);
+        }
+        wireGlossaryPopovers(root);
+      }
+
       function renderFilterList() {
         const list = ALL_CANONICAL_RULES.filter(matchesFilter);
         renderInspector(list);
@@ -657,6 +908,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
             renderAll();
           };
         });
+        annotateGlossary(document.getElementById("content"));
       }
 
       function renderDoc() {
@@ -680,6 +932,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
             renderDoc();
           };
         });
+        annotateGlossary(document.getElementById("content"));
       }
 
       function renderAll() {

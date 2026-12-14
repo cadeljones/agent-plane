@@ -36,7 +36,7 @@ module ClientSteps
         "A client acts with its operator's authority until its sign-in expires or is revoked.",
         "Revoking an operator, a device, or a message link makes the dispatcher end every session it started, closing all session and sandbox identities within one minute and opening no new ones."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs multi-operator/device revocation and 1-minute identity/session teardown."
     ),
     Rule.new(
@@ -45,7 +45,7 @@ module ClientSteps
       sentences: [
         "A person decides access requests in the [access broker's operator interface](6_capabilities.md#access-requests), which is not a client."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs dedicated access broker operator approval UI outside clients."
     ),
     Rule.new(
@@ -65,7 +65,7 @@ module ClientSteps
         "A harness is supported when it has a harness adapter.",
         "Only a supported harness can run a session."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs uniform harness adapter registry gating all sessions."
     ),
@@ -75,7 +75,7 @@ module ClientSteps
       sentences: [
         "Every kind of client can start, list, inspect and end sessions, and read transcripts."
       ],
-      status: :todo,
+      status: :someday,
       note: "Start/list/inspect/end exist for terminal CLI; needs transcript API and multi-client support."
     ),
     Rule.new(
@@ -94,7 +94,7 @@ module ClientSteps
       sentences: [
         "Only GUI clients get structured events."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs normalized SSE/WebSocket structured event stream for GUI clients."
     ),
@@ -114,7 +114,7 @@ module ClientSteps
         "Where possible, we expose multiple projects to a client in their native format.",
         "A client needs no list of projects: it can start a session by naming a repository, and the dispatcher [finds or creates its project](2_dispatcher.md#launching-by-repository)."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs project resolution and rule-based project creation by repository in Dispatcher."
     ),
     Rule.new(
@@ -125,7 +125,8 @@ module ClientSteps
         "Inside a git checkout, `ap <harness>` infers the repository from `git remote`, submits a signed launch to the dispatcher, resolves the project and default template via project rules, and attaches or omits a sandbox automatically based on the resolved template.",
         "Outside a git checkout, `ap <harness>` launches a session bound to the declared `scratch` project and compartment, and `ap <harness> owner/repo` targets a repository directly without requiring `--github`."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["ap/src/ergonomics.rs", "ap/src/client.rs", "ap/src/main.rs"],
       tags: [:every_harness],
       note: "Needs zero-flag `ap <harness>` hosted terminal UX, git remote inference, and `scratch` fallback."
     ),
@@ -135,7 +136,8 @@ module ClientSteps
       sentences: [
         "`ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["ap/src/ergonomics.rs", "ap/src/client.rs"],
       tags: [:every_harness],
       note: "Needs transparent CLI argument, `--continue`, stdio, and exit-status forwarding in `ap <harness>`."
     ),
@@ -147,7 +149,8 @@ module ClientSteps
         "`plane` resolves only against named planes pre-registered in the operator's local config.",
         "`ap` refuses any untrusted or modified `.agent-plane` file until the operator explicitly runs `ap trust`, and never allows `.agent-plane` to specify an arbitrary dispatcher URL, execute host commands, or widen grants beyond the template catalog."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["ap/src/trust.rs", "ap/src/ergonomics.rs", "ap/src/main.rs"],
       note: "Needs `.agent-plane` directory hint discovery and `ap trust` allowlisting."
     ),
     Rule.new(
@@ -156,7 +159,7 @@ module ClientSteps
       sentences: [
         "A GUI client (such as T3 Code, BB, or Paseo) connects to the dispatcher through the session API to launch, stream, cancel, and resume hosted sessions across all supported harnesses (`pi`, `claude`, `codex`, `agy`)."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs client-neutral GUI session API support across all four harnesses."
     ),
@@ -166,7 +169,7 @@ module ClientSteps
       sentences: [
         "**Streaming, cancellation, and resume:** Invocations stream incremental assistant text, tool calls, tool results, and thread title updates from the harness adapter; stopping an invocation cancels it cleanly without breaking the session; reconnecting or sending a follow-up to a suspended session reattaches to the existing session, opens fresh identities in the access broker, and wakes the harness and sandbox transparently."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs incremental event streaming, clean cancellation, and transparent reconnect/wake."
     ),
@@ -176,7 +179,7 @@ module ClientSteps
       sentences: [
         "**Attachments and usage:** Image attachments are forwarded to the harness and model gateway, and per-session token and cost usage is readable from the dispatcher."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs image attachment forwarding and per-session usage reporting in Dispatcher."
     ),
@@ -186,7 +189,7 @@ module ClientSteps
       sentences: [
         "**In-place cross-harness handoff:** Handing off a session from one harness to another stops the previous harness, closes its session identity (refused within one minute), validates `allowed_harnesses` and the project's inference policy for the target harness, opens a fresh session identity on the same session, and attaches the new harness (seeded with handoff context) to the same session's existing sandbox endpoint—preserving uncommitted workspace state without ever mounting a sandbox disk across sessions."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs in-place harness handoff preserving the same session's sandbox endpoint."
     ),
@@ -196,7 +199,7 @@ module ClientSteps
       sentences: [
         "**Context forking:** Forking a session starts a new session in the same compartment seeded with the forked context, with an isolated sandbox and transcript and zero inherited grants or temporary approvals."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs session forking into a new isolated session with zero inherited grants."
     ),
     Rule.new(
@@ -205,7 +208,7 @@ module ClientSteps
       sentences: [
         "**Up-front model validation:** The dispatcher validates `(harness, model, thinking_level)` up front and rejects invalid combinations cleanly without leaving a session stuck in a failed state."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs up-front `(harness, model, thinking_level)` validation in Dispatcher."
     )

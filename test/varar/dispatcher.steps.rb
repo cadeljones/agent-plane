@@ -14,7 +14,7 @@ module DispatcherSteps
       sentences: [
         "The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session."
       ],
-      status: :todo,
+      status: :someday,
       note: "Basic session/sandbox records exist in apps/dispatcher; needs project, compute surface, cost/usage, and starter metadata."
     ),
     Rule.new(
@@ -24,7 +24,7 @@ module DispatcherSteps
         "The session API: start, list, inspect, submit and cancel structured invocations, stream transcript events over SSE or WebSocket, read the transcript, get an attach handle, suspend, archive, end.",
         "A client may also start, list, inspect, and cancel standalone sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project."
       ],
-      status: :todo,
+      status: :someday,
       note: "Start/list/inspect/end/attach and standalone sandboxes exist; needs structured invocations, SSE/WS streaming, transcripts, suspend/archive, and snapshot trigger."
     ),
     Rule.new(
@@ -57,7 +57,7 @@ module DispatcherSteps
       sentences: [
         "State hooks and client updates: per-harness state hooks report invocation transitions (`running`, `needs input`, `needs approval`, `finished`, `failed`) to the dispatcher, which persists session state and publishes updates to subscribed clients (and notifications out where configured)."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs per-harness state hooks and live client state broadcasting."
     ),
@@ -67,7 +67,7 @@ module DispatcherSteps
       sentences: [
         "Durable transcripts: session transcripts are persisted encrypted at rest apart from any harness host or sandbox, backed up to storage that no session, dispatcher, or other untrusted component can delete or overwrite, and remain readable after compute resources are archived, ended, or repaved."
       ],
-      status: :todo,
+      status: :someday,
       note: "Transcripts currently live on local harness host disk; needs encrypted off-host durable transcript storage."
     ),
     Rule.new(
@@ -77,7 +77,7 @@ module DispatcherSteps
         "The state of its sessions' access requests, as the access broker reports them.",
         "An invocation waiting on one is in `needs approval`."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs broker access-request state sync and `needs approval` invocation state."
     ),
     Rule.new(
@@ -86,7 +86,7 @@ module DispatcherSteps
       sentences: [
         "Tunnels and adapts clients to send and receive results of invocations to their harnesses."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Terminal pane tunneling exists; needs structured invocation forwarding to harness adapters."
     ),
@@ -99,7 +99,7 @@ module DispatcherSteps
         "It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch.",
         "When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed."
       ],
-      status: :todo,
+      status: :someday,
       note: "Launch forwarding to broker exists; needs full suspend/wake/replace closure confirmation and multi-sandbox identity lifecycle."
     ),
     Rule.new(
@@ -143,7 +143,7 @@ module DispatcherSteps
         "The dispatcher creates a project from that rule, in the rule's compartment, with the rule's inference policy and default template, and keeps it in the project list.",
         "A repository that matches no rule is refused, so a repository never reaches a compartment that an operator did not choose for it."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs repository-to-project matching, rule-based project creation, and unmatched-repo refusal."
     ),
     Rule.new(
@@ -153,7 +153,7 @@ module DispatcherSteps
         "**Template.** The launch's template if it names one, otherwise the project's default template.",
         "The usual rules still apply: the template must be allowed in the project's compartment."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs template resolution and compartment allowlist enforcement."
     ),
     Rule.new(
@@ -166,7 +166,7 @@ module DispatcherSteps
         "A route that lists `inference_policies` accepts only those policies; a missing or empty list imposes no restriction.",
         "The dispatcher refuses the launch if any check fails."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs effective inference_policy resolution, template model-set validation, and route allowed_harnesses gating."
     ),

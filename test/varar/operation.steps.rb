@@ -74,7 +74,7 @@ module OperationSteps
       sentences: [
         "`ap` deploys the dispatcher, access broker, provisioner, model gateway, and MCP gateway into the `services` namespace with rolling-upgrade checks (`max_parallel = 1`, health checks, `auto_revert`)."
       ],
-      status: :todo,
+      status: :someday,
       note: "Control-plane services deploy into Nomad, but MCP gateway and rolling-upgrade `auto_revert` stanzas are not yet complete."
     ),
     Rule.new(
@@ -104,7 +104,7 @@ module OperationSteps
       sentences: [
         "Once installed, the operator points the dispatcher and access broker at a reviewed revision of their template catalog Git repository and registers model routes and credentials without redeploying the cluster."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs Git template catalog loader and live route/credential registration without redeploying."
     ),
     Rule.new(
@@ -124,7 +124,7 @@ module OperationSteps
         "On a Kubernetes or Nomad cluster, operators upgrade through their existing deployment workflow (bumping the Helm chart or Nomad job image tags) using expand-and-contract migrations, `/health` readiness checks, and rolling updates (`max_parallel = 1` with `auto_revert` or `RollingUpdate`) in the `services` namespace while running sandbox and hosted harness allocations in the `sandboxes` namespace continue uninterrupted.",
         "If a new service version fails its health check, the orchestrator automatically halts or reverts to the previous healthy version."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs versioned OCI images, reference Helm chart / Nomad job specs, expand-and-contract migrations, and `/health` readiness probes."
     ),
     Rule.new(
@@ -133,7 +133,7 @@ module OperationSteps
       sentences: [
         "Upgrading a compute host's sandbox runtime or harness images leaves existing running sandboxes untouched on their copy-on-write snapshot clones, while new snapshot builds and newly launched sandboxes use the upgraded runtime and harness images."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs non-disruptive compute host runtime/image upgrades preserving live copy-on-write sandbox clones."
     )
   ])

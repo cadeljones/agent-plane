@@ -105,7 +105,7 @@ module CapabilitiesSteps
         "A sandbox's identity, held by that sandbox (whether attached to a session or standalone).",
         "It holds only the template's sandbox grants (or a narrower subset): the git remote, upstream APIs that tools in the sandbox call themselves, and dynamic secrets that tools in the sandbox use directly."
       ],
-      status: :todo,
+      status: :someday,
       note: "Per-sandbox identity exists; template sandbox grants, stand-ins, and dynamic secrets are todo."
     ),
     Rule.new(
@@ -116,7 +116,7 @@ module CapabilitiesSteps
         "It is still a secret: whoever holds it can do whatever its grants allow until it is closed.",
         "An identity lasts as long as its holder; the tokens it presents are short-lived and renewed."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs short-lived renewable identity tokens across harnesses and sandboxes."
     ),
     Rule.new(
@@ -139,7 +139,7 @@ module CapabilitiesSteps
         "When a gateway acts for a session, it exchanges the session's token for a broker token naming both the session and the gateway, and the broker requires both to be allowed.",
         "A gateway can act only for sessions currently calling it, and only until their tokens expire."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs audience-bound service tokens and gateway-to-broker dual-principal token exchange."
     ),
     Rule.new(
@@ -170,7 +170,7 @@ module CapabilitiesSteps
       sentences: [
         "Closing an identity ends its access within one minute."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs unified 1-minute identity revocation guarantee across all services."
     ),
     Rule.new(
@@ -179,7 +179,7 @@ module CapabilitiesSteps
       sentences: [
         "The broker records every brokered request, refusal, access request, and decision in an append-only, hash-chained audit log attributed to the session that made it, which no compromised gateway or dispatcher can update or delete, and which never records raw credentials."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs append-only, hash-chained AuditEntry table in apps/broker."
     ),
     Rule.new(
@@ -189,7 +189,7 @@ module CapabilitiesSteps
         "Enrolling or revoking a hardware authenticator in the access broker requires a fresh hardware authenticator assertion directly in the broker.",
         "Revoking an operator or device causes the dispatcher to end all running sessions started by that key and causes the broker to reject new launches and close all of its session and sandbox identities within one minute."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs WebAuthn/FIDO2 authenticator enrollment and operator/device revocation teardown."
     ),
     Rule.new(
@@ -201,7 +201,7 @@ module CapabilitiesSteps
         "A sandbox's grants end within one minute of that sandbox ending (or its session ending), and a session's grants end within one minute of the session ending.",
         "When a harness or sandbox is replaced, its grants move to its new identity, including grants from approved access requests."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs granular per-capability grants, 1-minute revocation, and grant transfer across identity replacement."
     ),
     Rule.new(
@@ -223,7 +223,7 @@ module CapabilitiesSteps
         "**Minted downscoped credentials:** For providers that support ephemeral downscoped minting (such as a GitHub App or AWS STS role), a template may declare the provider's own native permission block (for example, GitHub `repositories` and `permissions: { contents: write, pull_requests: write }`).",
         "At sandbox launch, the broker mints a short-lived token scoped strictly to that native block and the project's compartment, hides it behind a stand-in, and revokes it within one minute of sandbox termination."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs ephemeral GitHub App / AWS STS downscoped minting and revocation in apps/broker."
     ),
     Rule.new(
@@ -233,7 +233,7 @@ module CapabilitiesSteps
         "**Scoped static credentials with introspection:** For providers offering scoped static tokens (such as fine-grained GitHub PATs, JMAP tokens, Sentry, or Datadog), the operator registers a narrowly scoped credential in the broker.",
         "`ap doctor` calls optional provider introspection endpoints to flag expired, missing, or over-privileged scopes, and `ap credential plan <template>` outputs the minimal provider-native permission block required by a template."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs broker static credential registration, ap doctor scope introspection, and ap credential plan."
     ),
     Rule.new(
@@ -242,7 +242,7 @@ module CapabilitiesSteps
       sentences: [
         "**Unscoped personal tokens (MCP-only):** Capabilities whose upstream service offers only all-or-nothing personal tokens with no upstream scoping are refused as sandbox stand-ins and must be exposed only through the MCP gateway, where native MCP tool names bound every call."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs broker refusal of unscoped personal tokens as sandbox stand-ins."
     ),
     Rule.new(
@@ -252,7 +252,7 @@ module CapabilitiesSteps
         "A grant may instead disclose a dynamic secret, such as a database login the broker creates for the session and deletes when the grant ends.",
         "Only an operator, working directly in the broker, discloses a static credential."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs dynamic secret lifecycle and operator-only static credential disclosure."
     ),
     Rule.new(
@@ -284,7 +284,7 @@ module CapabilitiesSteps
         "It never combines a tool or action from one scope with a resource from another.",
         "A stand-in or disclosed secret cannot promise finer control than the underlying credential allows."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs strict native scope dimension validation in apps/broker."
     ),
     Rule.new(
@@ -321,7 +321,7 @@ module CapabilitiesSteps
         "A follow-up stays in the caller's compartment.",
         "For repository-only launches the broker checks the declared project or first matching project rule and default template in that revision."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs compartment-bound follow-up authorization and project-rule resolution for repo-only launches."
     ),
     Rule.new(
@@ -331,7 +331,7 @@ module CapabilitiesSteps
         "The broker resolves reusable policies against the verified project and repositories and derives the effective inference policy from the verified project and template.",
         "It grants inference only for models in the template's model set on routes that accept that policy and permit the selected harness via `allowed_harnesses`."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs effective inference policy derivation and allowed_harnesses enforcement in apps/broker."
     ),
@@ -343,7 +343,7 @@ module CapabilitiesSteps
         "Waking or replacing an identity does not refresh the policy, restore spent approvals or reset reservations.",
         "A catalog edit affects new launches only."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs immutable per-session policy revision pinning across wake and identity replacement."
     ),
     Rule.new(
@@ -378,7 +378,7 @@ module CapabilitiesSteps
         "An exception cannot extend the lifetime of existing work.",
         "A lease cannot outlive its grant; renewal requires a fresh check."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs requestable compute exception accounting and lease renewal checks."
     ),
     Rule.new(
@@ -415,7 +415,7 @@ module CapabilitiesSteps
         "Only `requestable` uses qualify.",
         "Neither the gateways nor the dispatcher decide approvals."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs access request filing API in apps/broker."
     ),
     Rule.new(
@@ -427,7 +427,7 @@ module CapabilitiesSteps
         "Approving takes their hardware authenticator's assertion, bound to that one request.",
         "An approved grant goes to the session's identity, never the sandbox's."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs Broker operator approval UI with hardware authenticator assertion."
     ),
     Rule.new(
@@ -438,7 +438,7 @@ module CapabilitiesSteps
         "It issues only the exact approved tool call (consumed atomically on execution) or a short-lived grant within that scope and project.",
         "Every approved grant expires, unless it is for a single use."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs atomic single-use and short-lived approved grant issuance in apps/broker."
     ),
     Rule.new(
@@ -451,7 +451,7 @@ module CapabilitiesSteps
         "Approving never changes the template.",
         "If a compromised gateway forwards an unapproved call anyway, the access broker refuses it."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs per-session request rate limiting, expiry-as-refusal, and broker-side refusal of unapproved calls."
     ),
     Rule.new(
@@ -461,7 +461,7 @@ module CapabilitiesSteps
         "Toolkits decide which tools a session sees, and grants decide which native MCP tool names are `granted`, `requestable`, or `forbidden`.",
         "Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and named connection binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs config-driven Streamable HTTP MCP gateway and catalog toolkit definitions."
     ),
     Rule.new(
@@ -473,7 +473,7 @@ module CapabilitiesSteps
         "Instead of returning the refusal, the gateway may hold the call while the session's access request is decided, then retry it.",
         "A session's token reaches only its template's toolkits and cannot manage the gateway."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs MCP gateway broker proxy, hold-and-retry on access requests, and toolkit-scoped tokens."
     ),
     Rule.new(
@@ -483,7 +483,7 @@ module CapabilitiesSteps
         "`ap doctor` and template catalog validation check every tool name in a template's `granted` and `requestable` lists against the MCP server's live `tools/list` schema, flagging unknown or drifted tool names before a session launches.",
         "`ap credential plan <template>` can scaffold a starter read-only tool allowlist from `tools/list`."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs live tools/list validation in ap doctor and allowlist scaffolding in ap credential plan."
     ),
     Rule.new(
@@ -492,7 +492,7 @@ module CapabilitiesSteps
       sentences: [
         "Inference routes through the model gateway, which tracks usage and enforces per-session token and dollar spend budgets (in addition to request limits) and reports cumulative session usage and cost to the dispatcher."
       ],
-      status: :todo,
+      status: :someday,
       note: "Request-count limits exist in apps/broker; per-session token/dollar spend budgets and dispatcher reporting are todo."
     ),
     Rule.new(
@@ -519,7 +519,7 @@ module CapabilitiesSteps
         "**API-key routes:** open to any harness through the model gateway with protocol translation and live model discovery.",
         "**Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs catalog-driven model routes with protocol translation and OAuth egress injection."
     ),
@@ -531,7 +531,7 @@ module CapabilitiesSteps
         "The official harness presents only its session identity and sends its native protocol through the model gateway in pass-through mode (without protocol rewriting), while the access broker injects the OAuth credential on egress and enforces budgets, revocation, and usage logging.",
         "Any other harness attempting to use the route is rejected."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs pass-through subscription route mode and allowed_harnesses enforcement for Claude."
     ),
@@ -542,7 +542,7 @@ module CapabilitiesSteps
         "**First-party host-authenticated subscription routes (such as agy):** pinned to `allowed_harnesses: [agy]`.",
         "The official harness runs on its harness host with its subscription auth isolated from the sandbox and from other compartments' credentials (an explicit accepted risk), reporting usage and events through the harness adapter, while any other harness attempting to use the route is rejected."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs host-authenticated subscription route support and allowed_harnesses enforcement for agy."
     ),
@@ -552,7 +552,7 @@ module CapabilitiesSteps
       sentences: [
         "When multiple model routes serve the same model, the plane selects by explicit route priority (for example, preferring a flat-rate subscription route on `unrestricted` projects, falling back to an API-key route only when exhausted and fallback is enabled, and automatically filtering out subscription routes on `usa-no-train` projects)."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs priority-ordered route selection, exhaustion fallback, and inference-policy filtering."
     ),
     Rule.new(
@@ -563,7 +563,7 @@ module CapabilitiesSteps
         "The dispatcher discovers available models dynamically from the model gateway (for API-key and ChatGPT routes) combined with configured first-party route metadata (for `claude` and `agy`) and catalog metadata (thinking levels, tags).",
         "When a GUI client opens a thread for a project and harness, the dispatcher returns the intersection of available models satisfying the project's inference policy, the template's model set, and `allowed_harnesses`."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs dynamic model discovery in Dispatcher filtered by inference policy, model set, and allowed_harnesses."
     )

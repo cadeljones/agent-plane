@@ -46,7 +46,7 @@ module SecuritySteps
       sentences: [
         "A closed identity is refused within one minute."
       ],
-      status: :todo,
+      status: :someday,
       note: "Lease expiry and manual suspend exist; needs unified 1-minute identity revocation sweep."
     ),
     Rule.new(
@@ -55,7 +55,7 @@ module SecuritySteps
       sentences: [
         "A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool."
       ],
-      status: :todo,
+      status: :someday,
       note: "Currently single static repo/model; needs template catalog, stand-ins, and MCP tool-name gating."
     ),
     Rule.new(
@@ -75,7 +75,7 @@ module SecuritySteps
       sentences: [
         "A session's grants, and each sandbox's grants, reach only their own compartment."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs multi-compartment template catalog and broker enforcement."
     ),
     Rule.new(
@@ -95,7 +95,7 @@ module SecuritySteps
       sentences: [
         "A session that schedules a follow-up session, or asks another session for something over the intercom, passes no useful privileges or credentials: the other session acts only with its own grants, never ones inherited from the caller."
       ],
-      status: :todo,
+      status: :someday,
       note: "Intercom and follow-up session scheduling not yet built."
     ),
     Rule.new(
@@ -104,7 +104,7 @@ module SecuritySteps
       sentences: [
         "The ceiling does not reach a stand-in's traffic, which the access broker does not check: the operator's choice of credential is its only limit."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs access request workflow for requestable MCP tools and stand-in issuance."
     ),
     Rule.new(
@@ -113,7 +113,7 @@ module SecuritySteps
       sentences: [
         "An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs WebAuthn/FIDO2 enrollment and approval flow in apps/broker."
     ),
     Rule.new(
@@ -123,7 +123,7 @@ module SecuritySteps
         "The approval shows what the action does: the session, the project, the compartment, the capability and the exact action with its arguments.",
         "It never shows the agent's explanation as fact."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs broker operator approval UI."
     ),
     Rule.new(
@@ -133,7 +133,7 @@ module SecuritySteps
         "An approval grants that one action, or a short-lived grant within the session's compartment, and nothing else.",
         "It cannot be replayed for another request."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs atomic single-use grant consumption in apps/broker."
     ),
     Rule.new(
@@ -142,7 +142,7 @@ module SecuritySteps
       sentences: [
         "No session, gateway, dispatcher or catalog edit can widen a live grant or decide an access request."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs hardware-authenticated broker administration and pinned policy enforcement."
     ),
     Rule.new(
@@ -151,7 +151,7 @@ module SecuritySteps
       sentences: [
         "If a compromised gateway forwards the call anyway, the access broker refuses it, because no grant covers it."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs MCP gateway authorization enforcement in apps/broker."
     ),
     Rule.new(
@@ -161,7 +161,7 @@ module SecuritySteps
         "Repeated requests are rate-limited per session, so a session cannot wear an operator down.",
         "An unanswered request expires and counts as refused."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs per-session access request rate limiter and expiry job."
     ),
     Rule.new(
@@ -180,7 +180,7 @@ module SecuritySteps
       sentences: [
         "A session's inference grants permit only models in its template's model set on routes that accept its effective inference policy."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs multi-route model catalog, inference_policy enforcement, and allowed_harnesses."
     ),
     Rule.new(
@@ -189,7 +189,7 @@ module SecuritySteps
       sentences: [
         "Storage that holds confidential information is encrypted at rest, and transcripts are copied only to such storage."
       ],
-      status: :todo,
+      status: :someday,
       note: "Transcripts currently live on local harness host disk; needs durable encrypted off-host storage."
     ),
     Rule.new(
@@ -198,7 +198,7 @@ module SecuritySteps
       sentences: [
         "agent-plane's own channels between sessions, the intercom and follow-up sessions, stay within one compartment."
       ],
-      status: :todo,
+      status: :someday,
       note: "Intercom and follow-up sessions not yet implemented."
     ),
     Rule.new(
@@ -249,7 +249,7 @@ module SecuritySteps
         "Every brokered request, refusal, access request and approval is logged with the session that made it.",
         "No session, gateway or dispatcher can change or delete that log."
       ],
-      status: :todo,
+      status: :someday,
       note: "Currently logs to Rails.logger; needs trigger-enforced hash-chained AuditEntry table."
     ),
     Rule.new(
@@ -258,7 +258,7 @@ module SecuritySteps
       sentences: [
         "Transcripts and the state of the access broker and the dispatcher are backed up to storage that no session or untrusted component can delete or overwrite, and restores are tested."
       ],
-      status: :todo,
+      status: :someday,
       note: "Backup and restore automation not yet wired."
     ),
     Rule.new(
@@ -287,7 +287,7 @@ module SecuritySteps
       sentences: [
         "Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs multi-operator/device revocation endpoint and active-session teardown."
     )
   ])
