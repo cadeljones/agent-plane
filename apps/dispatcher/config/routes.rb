@@ -29,6 +29,9 @@ Rails.application.routes.draw do
       post :resolve, on: :collection
     end
 
+    get "models", to: "models#index"
+    post "models/validate", to: "models#validate"
+
     resources :sandboxes, only: %i[create show index], constraints: {id: /[0-9a-f]{32}/} do
       post :suspend, on: :member
       post :archive, on: :member

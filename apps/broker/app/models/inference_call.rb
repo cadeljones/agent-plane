@@ -9,11 +9,30 @@ class InferenceCall < ActiveRecord::Base
 
   def self.active!(settings, harness_id, route, model_id, now)
     lease = HarnessLease.authorized(settings).find_by(harness_id: harness_id, status: "running")
-    unless lease && lease.expires_at > now && ROUTES.fetch(lease.harness) == route &&
-        settings.models[lease.harness] == model_id && lease.model_id == model_id && settings.inference.key?(route) &&
+    unless lease && lease.expires_at > now && ROUTES[lease.harness] == route &&
+        lease.model_id == model_id && settings.inference.key?(route) &&
         lease.inference_digest == settings.inference.fetch(route).digest && lease.request_limit == settings.request_limit
       raise Forbidden
     end
+
+    if settings.catalog
+      begin
+        settings.authorize_catalog_binding!(
+          project: lease.project,
+          compartment: lease.compartment,
+          policy_revision: lease.policy_revision,
+          repository: lease.repository,
+          template: lease.template,
+          harness: lease.harness,
+          model_id: model_id
+        )
+      rescue LaunchAuthorization::Invalid, TemplateCatalog::SupersededRevision
+        raise Forbidden
+      end
+    else
+      raise Forbidden unless settings.models[lease.harness] == model_id
+    end
+
     lease
   end
 

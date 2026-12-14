@@ -13,9 +13,13 @@ class SessionsController < OperatorController
     render_error("operation_conflict", 409)
   end
 
+  rescue_from TemplateCatalog::InvalidModelSelection do |error|
+    render json: {error: error.code, reason: error.message}, status: 422
+  end
+
   def create
     launch = HostedLaunch.new(@launch_token, configuration)
-    placement = HostedPlacement.reserve!(launch, bindings)
+    placement = HostedPlacement.reserve!(launch, bindings.merge(launch.scope_bindings))
     render json: placement.record_result!(broker.launch_harness(@launch_token))
   end
 
@@ -67,7 +71,15 @@ class SessionsController < OperatorController
   end
 
   def placements
-    HostedPlacement.confirmed.where(bindings)
+    if configuration.catalog
+      HostedPlacement.confirmed.where(
+        broker_id: configuration.broker_id,
+        owner: @owner,
+        policy_revision: configuration.catalog.accepted_revisions
+      )
+    else
+      HostedPlacement.confirmed.where(bindings)
+    end
   end
 
   def bindings

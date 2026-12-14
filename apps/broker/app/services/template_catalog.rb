@@ -7,6 +7,9 @@ class TemplateCatalog
   GITHUB_REPO = /\A[A-Za-z0-9_.-]{1,100}\z/
   ALLOWED_SCOPES = %w[reusable project-pinned compartment-pinned].freeze
   ALLOWED_VISIBILITIES = %w[public private].freeze
+  SUPPORTED_HARNESSES = %w[pi claude codex agy].freeze
+  DEFAULT_THINKING_LEVELS = %w[low medium high xhigh].freeze
+  DEFAULT_THINKING_LEVEL = "medium".freeze
 
   class Error < StandardError; end
   class UnknownRevision < Error; end
@@ -17,6 +20,15 @@ class TemplateCatalog
   class UnknownProject < Error; end
   class TemplateNotAllowed < Error; end
   class InvalidBinding < Error; end
+
+  class InvalidModelSelection < Error
+    attr_reader :code
+
+    def initialize(message, code: "invalid_model_selection")
+      super(message)
+      @code = code
+    end
+  end
 
   DeclaredProject = Data.define(
     :name, :title, :compartment, :inference_policy, :default_template,
@@ -29,13 +41,19 @@ class TemplateCatalog
 
   Template = Data.define(
     :name, :scope, :description, :inference_policy, :harness, :default_model,
-    :model_set, :model_route, :allowed_projects, :allowed_compartments
+    :default_thinking_level, :model_set, :model_route, :allowed_projects, :allowed_compartments
   ) do
     def allowed_for?(project:, compartment:)
       return false if !allowed_projects.empty? && !allowed_projects.include?(project)
       return false if !allowed_compartments.empty? && !allowed_compartments.include?(compartment)
 
       true
+    end
+
+    def allows_model?(model_id)
+      return false unless model_id.is_a?(String) && !model_id.empty?
+
+      model_set.any? { |pattern| pattern == model_id || File.fnmatch?(pattern, model_id) }
     end
   end
 
@@ -162,7 +180,180 @@ class TemplateCatalog
     )
   end
 
-  def verify_binding!(project:, compartment:, repository:, template: nil, harness: nil, model_id: nil, visibility: nil)
+  def effective_inference_policy(project_policy:, template_policy:)
+    proj = blank?(project_policy) ? "unrestricted" : project_policy
+    tpl = blank?(template_policy) ? "unrestricted" : template_policy
+    proj == "unrestricted" ? tpl : proj
+  end
+
+  def effective_policy_for(resolved)
+    effective_inference_policy(
+      project_policy: resolved.inference_policy,
+      template_policy: resolved.template.inference_policy
+    )
+  end
+
+  def discover_models(resolved:, harness: nil, active_routes: nil)
+    tpl = resolved.template
+    policy = effective_policy_for(resolved)
+    routes_map = build_active_routes_map(active_routes)
+
+    candidates_by_id = {}
+    @models.each_with_index do |entry, index|
+      model_id = entry["id"]
+      next unless tpl.allows_model?(model_id)
+      next if harness && entry["harnesses"].is_a?(Array) && !entry["harnesses"].empty? && !entry["harnesses"].include?(harness)
+
+      route_name = entry["route"]
+      route = routes_map[route_name]
+      if !routes_map.empty? || !active_routes.nil?
+        next unless route && route_accepts?(route, policy: policy, harness: harness)
+      end
+
+      priority = route_priority(route)
+      existing = candidates_by_id[model_id]
+      if existing.nil? || priority < existing[:priority]
+        candidates_by_id[model_id] = {
+          entry: entry,
+          route_name: route_name,
+          route: route,
+          priority: priority,
+          index: index
+        }
+      end
+    end
+
+    available_models = candidates_by_id.values
+      .sort_by { |item| [item[:priority], item[:index]] }
+      .map do |item|
+        entry = item[:entry]
+        route = item[:route]
+        {
+          "id" => entry["id"],
+          "route" => item[:route_name],
+          "provider" => route&.dig("provider") || route&.dig("inference_provider"),
+          "billing" => route&.dig("billing"),
+          "priority" => item[:priority],
+          "harnesses" => effective_harnesses(entry, route),
+          "thinking_levels" => model_thinking_levels(entry),
+          "tags" => Array(entry["tags"])
+        }
+      end
+
+    default_entry = available_models.find { |m| m["id"] == tpl.default_model } || available_models.first
+    default_model = default_entry&.fetch("id")
+    default_thinking = if default_entry
+      resolve_default_thinking_level(tpl, default_entry["thinking_levels"])
+    end
+
+    {
+      "project" => resolved.name,
+      "compartment" => resolved.compartment,
+      "template" => tpl.name,
+      "harness" => harness,
+      "inference_policy" => policy,
+      "policy_revision" => resolved.policy_revision,
+      "default" => {
+        "model" => default_model,
+        "thinking_level" => default_thinking
+      },
+      "models" => available_models
+    }
+  end
+
+  def validate_model_selection(resolved:, harness:, model_id: nil, thinking_level: nil, active_routes: nil)
+    unless harness.is_a?(String) && SUPPORTED_HARNESSES.include?(harness)
+      raise InvalidModelSelection.new("Unsupported harness: #{harness.inspect}", code: "invalid_harness")
+    end
+
+    tpl = resolved.template
+    selected_model = blank?(model_id) ? tpl.default_model : model_id
+    unless selected_model.is_a?(String) && !selected_model.strip.empty?
+      raise InvalidModelSelection.new("Model must be a non-empty string", code: "invalid_model")
+    end
+
+    unless tpl.allows_model?(selected_model)
+      raise InvalidModelSelection.new(
+        "Model #{selected_model} is not in template #{tpl.name} model set",
+        code: "model_not_in_template"
+      )
+    end
+
+    policy = effective_policy_for(resolved)
+    routes_map = build_active_routes_map(active_routes)
+
+    matched_route_name = nil
+    supported_levels = DEFAULT_THINKING_LEVELS
+
+    if !@models.empty?
+      matching_entries = @models.select { |entry| entry["id"] == selected_model }
+      if matching_entries.empty?
+        raise InvalidModelSelection.new(
+          "Model #{selected_model} is not defined in catalog models",
+          code: "unknown_model"
+        )
+      end
+
+      accepted = matching_entries.filter_map do |entry|
+        next if entry["harnesses"].is_a?(Array) && !entry["harnesses"].empty? && !entry["harnesses"].include?(harness)
+
+        route_name = entry["route"]
+        route = routes_map[route_name]
+        if !routes_map.empty? || !active_routes.nil?
+          next unless route && route_accepts?(route, policy: policy, harness: harness)
+        end
+
+        {entry: entry, route_name: route_name, priority: route_priority(route)}
+      end
+
+      if accepted.empty?
+        raise InvalidModelSelection.new(
+          "Model #{selected_model} is not allowed for harness #{harness} under policy #{policy}",
+          code: "route_not_allowed"
+        )
+      end
+
+      best = accepted.min_by { |item| item[:priority] }
+      matched_route_name = best[:route_name]
+      supported_levels = model_thinking_levels(best[:entry])
+    elsif tpl.model_route && (!routes_map.empty? || !active_routes.nil?)
+      route = routes_map[tpl.model_route]
+      unless route && route_accepts?(route, policy: policy, harness: harness)
+        raise InvalidModelSelection.new(
+          "Route #{tpl.model_route} does not accept harness #{harness} under policy #{policy}",
+          code: "route_not_allowed"
+        )
+      end
+      matched_route_name = tpl.model_route
+    end
+
+    resolved_thinking = if thinking_level.nil?
+      resolve_default_thinking_level(tpl, supported_levels)
+    else
+      unless thinking_level.is_a?(String) && supported_levels.include?(thinking_level)
+        raise InvalidModelSelection.new(
+          "Thinking level #{thinking_level.inspect} is not supported for model #{selected_model} (supported: #{supported_levels.join(", ")})",
+          code: "invalid_thinking_level"
+        )
+      end
+      thinking_level
+    end
+
+    {
+      "valid" => true,
+      "project" => resolved.name,
+      "compartment" => resolved.compartment,
+      "template" => tpl.name,
+      "harness" => harness,
+      "model" => selected_model,
+      "thinking_level" => resolved_thinking,
+      "route" => matched_route_name,
+      "inference_policy" => policy,
+      "policy_revision" => resolved.policy_revision
+    }
+  end
+
+  def verify_binding!(project:, compartment:, repository:, template: nil, harness: nil, model_id: nil, thinking_level: nil, visibility: nil, active_routes: nil)
     raise InvalidBinding, "Missing project or compartment" if blank?(project) || blank?(compartment)
 
     resolved = if project == "scratch"
@@ -189,8 +380,8 @@ class TemplateCatalog
 
     raise InvalidBinding, "Compartment mismatch for project #{project}" unless resolved.compartment == compartment
 
-    if harness || model_id
-      verify_inference_binding!(resolved, harness: harness, model_id: model_id)
+    if harness || model_id || thinking_level
+      verify_inference_binding!(resolved, harness: harness, model_id: model_id, thinking_level: thinking_level, active_routes: active_routes)
     end
 
     resolved
@@ -248,37 +439,69 @@ class TemplateCatalog
     end
   end
 
-  def verify_inference_binding!(resolved, harness:, model_id:)
+  def verify_inference_binding!(resolved, harness:, model_id:, thinking_level: nil, active_routes: nil)
     tpl = resolved.template
-    if model_id && !tpl.model_set.include?(model_id)
-      raise InvalidBinding, "Model #{model_id} is not in template #{tpl.name} model set"
+    effective_model = blank?(model_id) ? tpl.default_model : model_id
+    unless tpl.allows_model?(effective_model)
+      raise InvalidBinding, "Model #{effective_model} is not in template #{tpl.name} model set"
     end
 
-    return if @models.empty? && @routes.empty?
+    routes_map = build_active_routes_map(active_routes)
+    return if @models.empty? && routes_map.empty? && active_routes.nil?
 
-    effective_policy = resolved.inference_policy == "unrestricted" ? tpl.inference_policy : resolved.inference_policy
-    matching_entries = @models.select { |entry| entry["id"] == model_id }
-    raise InvalidBinding, "Model #{model_id} is not in catalog models" if !@models.empty? && matching_entries.empty?
+    effective_policy = effective_policy_for(resolved)
+    matching_entries = @models.select { |entry| entry["id"] == effective_model }
+    raise InvalidBinding, "Model #{effective_model} is not in catalog models" if !@models.empty? && matching_entries.empty?
 
     if !matching_entries.empty?
-      permitted = matching_entries.any? do |entry|
+      accepted = matching_entries.select do |entry|
         next false if harness && entry["harnesses"].is_a?(Array) && !entry["harnesses"].empty? && !entry["harnesses"].include?(harness)
 
-        route = @routes[entry["route"]]
-        next true if @routes.empty?
+        route = routes_map[entry["route"]]
+        next true if routes_map.empty? && active_routes.nil?
         next false unless route
 
         route_accepts?(route, policy: effective_policy, harness: harness)
       end
-      raise InvalidBinding, "Model #{model_id} is not allowed for harness #{harness} under policy #{effective_policy}" unless permitted
-    elsif tpl.model_route && @routes.key?(tpl.model_route)
-      unless route_accepts?(@routes.fetch(tpl.model_route), policy: effective_policy, harness: harness)
+      raise InvalidBinding, "Model #{effective_model} is not allowed for harness #{harness} under policy #{effective_policy}" if accepted.empty?
+
+      if thinking_level
+        best = accepted.min_by { |entry| route_priority(routes_map[entry["route"]]) }
+        supported = model_thinking_levels(best)
+        unless thinking_level.is_a?(String) && supported.include?(thinking_level)
+          raise InvalidBinding, "Thinking level #{thinking_level} is not supported for model #{effective_model}"
+        end
+      end
+    elsif tpl.model_route
+      route = routes_map[tpl.model_route]
+      if (!routes_map.empty? || !active_routes.nil?) && (!route || !route_accepts?(route, policy: effective_policy, harness: harness))
         raise InvalidBinding, "Route #{tpl.model_route} does not accept harness #{harness} under policy #{effective_policy}"
       end
     end
   end
 
+  def build_active_routes_map(active_routes)
+    return @routes if active_routes.nil?
+
+    merged = @routes.dup
+    if active_routes.is_a?(Array)
+      active_routes.each do |entry|
+        next unless entry.is_a?(Hash) && !blank?(entry["name"])
+        merged[entry["name"]] = (@routes[entry["name"]] || {}).merge(entry)
+      end
+    elsif active_routes.is_a?(Hash)
+      active_routes.each do |name, entry|
+        next unless entry.is_a?(Hash)
+        merged[name] = (@routes[name] || {}).merge(entry)
+      end
+    end
+    merged
+  end
+
   def route_accepts?(route, policy:, harness:)
+    return false unless route.is_a?(Hash)
+    return false if route["status"] == "revoked" || route["active"] == false
+
     policies = route["inference_policies"]
     if policies.is_a?(Array) && !policies.empty? && !policies.include?(policy)
       return false
@@ -290,6 +513,46 @@ class TemplateCatalog
     end
 
     true
+  end
+
+  def route_priority(route)
+    return 100 unless route.is_a?(Hash) && route["priority"].is_a?(Integer)
+
+    route["priority"]
+  end
+
+  def model_thinking_levels(entry)
+    levels = entry.is_a?(Hash) ? entry["thinking_levels"] : nil
+    if levels.is_a?(Array) && !levels.empty? && levels.all? { |item| item.is_a?(String) && !item.strip.empty? }
+      levels
+    else
+      DEFAULT_THINKING_LEVELS
+    end
+  end
+
+  def resolve_default_thinking_level(tpl, supported_levels)
+    if tpl.default_thinking_level && supported_levels.include?(tpl.default_thinking_level)
+      tpl.default_thinking_level
+    elsif supported_levels.include?(DEFAULT_THINKING_LEVEL)
+      DEFAULT_THINKING_LEVEL
+    else
+      supported_levels.first
+    end
+  end
+
+  def effective_harnesses(entry, route)
+    model_harnesses = entry["harnesses"].is_a?(Array) && !entry["harnesses"].empty? ? entry["harnesses"] : nil
+    route_harnesses = route.is_a?(Hash) && route["allowed_harnesses"].is_a?(Array) && !route["allowed_harnesses"].empty? ? route["allowed_harnesses"] : nil
+
+    if model_harnesses && route_harnesses
+      model_harnesses & route_harnesses
+    elsif model_harnesses
+      model_harnesses
+    elsif route_harnesses
+      route_harnesses
+    else
+      SUPPORTED_HARNESSES
+    end
   end
 
   def valid_revision_string?(value)
@@ -415,8 +678,13 @@ class TemplateCatalog
       raw_models.uniq
     end
 
-    unless model_set.include?(default_model)
+    unless model_set.any? { |pattern| pattern == default_model || File.fnmatch?(pattern, default_model) }
       raise InvalidCatalog, "Template #{name} default model #{default_model} is not in its model set"
+    end
+
+    default_thinking = data["default_thinking_level"] || data["thinking_level"]
+    if !default_thinking.nil? && blank?(default_thinking)
+      raise InvalidCatalog, "Template #{name} default_thinking_level must be a non-blank string"
     end
 
     singular_project = (scope == "project-pinned" || data["compartment"].nil?) ? data["project"] : nil
@@ -439,6 +707,7 @@ class TemplateCatalog
       inference_policy: inference_policy.freeze,
       harness: data["harness"]&.to_s&.freeze,
       default_model: default_model.freeze,
+      default_thinking_level: default_thinking&.to_s&.freeze,
       model_set: model_set.map(&:freeze).freeze,
       model_route: data["model_route"]&.to_s&.freeze,
       allowed_projects: allowed_projects.freeze,
@@ -541,10 +810,10 @@ class TemplateCatalog
 
       next if @models.empty?
 
-      tpl.model_set.each do |model_id|
-        candidates = @models.select { |entry| entry["id"] == model_id }
+      tpl.model_set.each do |pattern|
+        candidates = @models.select { |entry| pattern == entry["id"] || File.fnmatch?(pattern, entry["id"]) }
         if candidates.empty?
-          raise InvalidCatalog, "Template #{tpl.name} model #{model_id} is not defined in models.yml"
+          raise InvalidCatalog, "Template #{tpl.name} model #{pattern} is not defined in models.yml"
         end
 
         allowed = candidates.any? do |entry|
@@ -557,8 +826,24 @@ class TemplateCatalog
         end
 
         unless allowed
-          raise InvalidCatalog, "Template #{tpl.name} model #{model_id} has no allowed route for harness #{tpl.harness} and policy #{tpl.inference_policy}"
+          raise InvalidCatalog, "Template #{tpl.name} model #{pattern} has no allowed route for harness #{tpl.harness} and policy #{tpl.inference_policy}"
         end
+      end
+
+      default_candidates = @models.select { |entry| entry["id"] == tpl.default_model }
+      if default_candidates.empty?
+        raise InvalidCatalog, "Template #{tpl.name} default model #{tpl.default_model} is not defined in models.yml"
+      end
+      default_allowed = default_candidates.any? do |entry|
+        next false if tpl.model_route && entry["route"] != tpl.model_route
+        next false if tpl.harness && entry["harnesses"].is_a?(Array) && !entry["harnesses"].empty? && !entry["harnesses"].include?(tpl.harness)
+        next true if @routes.empty?
+
+        route = @routes[entry["route"]]
+        route && route_accepts?(route, policy: tpl.inference_policy, harness: tpl.harness)
+      end
+      unless default_allowed
+        raise InvalidCatalog, "Template #{tpl.name} default model #{tpl.default_model} has no allowed route for harness #{tpl.harness} and policy #{tpl.inference_policy}"
       end
     end
 
