@@ -334,8 +334,11 @@ impl Guest {
         {
             match host.parse::<std::net::IpAddr>() {
                 Ok(ip) => {
+                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                    args.push("--allow-private".to_owned());
+                    args.push(cidr.clone());
                     args.push("--allow-cidr".to_owned());
-                    args.push(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }));
+                    args.push(cidr);
                 }
                 Err(_) if !host.eq_ignore_ascii_case("github.com") => {
                     args.push("--allow-host".to_owned());
