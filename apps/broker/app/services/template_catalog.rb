@@ -11,6 +11,8 @@ class TemplateCatalog
   DEFAULT_THINKING_LEVELS = %w[low medium high xhigh].freeze
   DEFAULT_THINKING_LEVEL = "medium".freeze
 
+  GIT_IDENTITY = /\A([^<>\r\n\0]+?)\s*<([^<>\s\r\n\0]+@[^<>\s\r\n\0]+)>\z/
+
   class Error < StandardError; end
   class UnknownRevision < Error; end
   class SupersededRevision < Error; end
@@ -60,13 +62,30 @@ class TemplateCatalog
   ResolvedProject = Data.define(
     :name, :title, :compartment, :inference_policy, :default_template,
     :snapshot_template, :repositories, :setup_script, :resume_script,
-    :source, :template, :policy_revision
+    :git_author, :source, :template, :policy_revision
   )
 
   attr_reader :path, :revision, :resolved_revision, :projects, :project_rules, :templates, :routes, :models
 
   def self.load(path, revision:)
     new(path, revision: revision)
+  end
+
+  def self.parse_git_identity(raw)
+    return nil if raw.nil?
+    unless raw.is_a?(String) && raw.valid_encoding?
+      raise InvalidCatalog, "Invalid git identity: must be a string"
+    end
+
+    stripped = raw.strip
+    return nil if stripped.empty?
+
+    match = GIT_IDENTITY.match(stripped)
+    unless match && match[1].bytesize <= 256 && match[2].bytesize <= 256
+      raise InvalidCatalog, "Invalid git identity (expected 'Name <email>'): #{raw}"
+    end
+
+    {"name" => match[1].strip, "email" => match[2].strip}
   end
 
   def self.normalize_repository(raw)
@@ -186,6 +205,7 @@ class TemplateCatalog
       repositories: [slug].freeze,
       setup_script: nil,
       resume_script: nil,
+      git_author: rule.git_author,
       source: "rule",
       template: tpl,
       policy_revision: @resolved_revision
@@ -424,6 +444,7 @@ class TemplateCatalog
       repositories: declared.repositories,
       setup_script: declared.setup_script,
       resume_script: declared.resume_script,
+      git_author: declared.git_author || inherited_rule_git_author(declared),
       source: source,
       template: tpl,
       policy_revision: @resolved_revision
@@ -439,6 +460,14 @@ class TemplateCatalog
     end
 
     tpl
+  end
+
+  def inherited_rule_git_author(declared)
+    repo = declared.repositories.first
+    return nil if blank?(repo)
+
+    owner = repo.split("/", 2).first
+    match_rule(owner, visibility: nil)&.git_author
   end
 
   def match_rule(owner, visibility:)
@@ -762,7 +791,7 @@ class TemplateCatalog
         repositories: repos.freeze,
         setup_script: entry["setup"]&.to_s&.freeze,
         resume_script: entry["resume"]&.to_s&.freeze,
-        git_author: entry["git_author"]&.to_s&.freeze,
+        git_author: validate_optional_git_author(entry["git_author"], context: "project #{name}"),
         pinned: !!entry["pinned"]
       )
     end
@@ -795,7 +824,7 @@ class TemplateCatalog
         inference_policy: inference_policy.freeze,
         default_template: default_template.freeze,
         snapshot_template: entry["snapshot_template"]&.to_s&.freeze,
-        git_author: entry["git_author"]&.to_s&.freeze
+        git_author: validate_optional_git_author(entry["git_author"], context: "project rule for #{owner}")
       )
     end
 
@@ -900,6 +929,17 @@ class TemplateCatalog
       values << singular.freeze
     end
     values.uniq
+  end
+
+  def validate_optional_git_author(raw, context:)
+    return nil if raw.nil?
+
+    parsed = self.class.parse_git_identity(raw)
+    return nil unless parsed
+
+    "#{parsed["name"]} <#{parsed["email"]}>".freeze
+  rescue InvalidCatalog => error
+    raise InvalidCatalog, "#{context} has invalid git_author: #{error.message}"
   end
 
   def blank?(value)

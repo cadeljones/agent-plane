@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/5_sandbox.md",
-  "sourceHash": "fnv1a:766c4206",
+  "sourceHash": "fnv1a:4a2746a2",
   "examples": [
     {
       "name": "Sandbox",
@@ -34,11 +34,19 @@
       ]
     },
     {
-      "name": "Preview tunnels",
+      "name": "Commit identity",
       "status": "passed",
       "lines": [
         33,
         35
+      ]
+    },
+    {
+      "name": "Preview tunnels",
+      "status": "passed",
+      "lines": [
+        39,
+        41
       ]
     }
   ]

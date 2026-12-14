@@ -28,6 +28,12 @@ An app running without a session uses these same sandbox grants. It receives no 
 
 The sandbox is disposable. A sandbox may be suspended (stopped with its workspace disk preserved on the compute surface and no live identity) and woken on demand; its workspace is deleted when the sandbox is archived or ends. Unpushed workspace changes are lost with it unless pushed through its git grant, and the transcript or the command output reported to the dispatcher says what happened in it.
 
+## Commit identity
+
+A project or project rule may declare `git_author` (`Name <email>`). When present, the runtime configures Git inside the sandbox with that author identity, splits the committer identity to the compartment's configured GitHub App committer when one is present, and leaves Git unconfigured when neither the project nor its matching rule declares `git_author`.
+
+When a workspace belongs to a session with a known harness and model, the runtime installs a Git `prepare-commit-msg` hook that appends a `Co-authored-by:` trailer corresponding to that model and harness unless the commit message already attributes that provider.
+
 ## Preview tunnels
 
 An operator can expose a port running inside a sandbox through an authenticated preview tunnel (`ap preview start`, `ap preview list`, `ap preview revoke`).

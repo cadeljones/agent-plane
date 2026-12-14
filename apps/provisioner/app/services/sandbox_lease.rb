@@ -6,6 +6,9 @@ class SandboxLease < SignedLease
   SNAPSHOT_BUILD = (COMMON_CLAIMS + %w[snapshot]).sort.freeze
   WORKSPACE = (COMMON_CLAIMS + %w[workspace]).sort.freeze
   BINDINGS = %w[compartment id project resume_from session_id token_sha256].freeze
+  OPTIONAL_BINDINGS = %w[git].freeze
+  GIT_KEYS = %w[author co_author committer].freeze
+  GIT_IDENTITY_KEYS = %w[email name].freeze
   SNAPSHOT_BINDINGS = %w[build compartment project].freeze
 
   def self.verify_lifecycle(compact, configuration, action, sandbox_id)
@@ -48,10 +51,11 @@ class SandboxLease < SignedLease
   end
 
   def self.verify_workspace(space, placement)
-    raise Invalid unless space.is_a?(Hash) && space.keys.sort == BINDINGS
+    raise Invalid unless space.is_a?(Hash) && (space.keys - OPTIONAL_BINDINGS).sort == BINDINGS
     raise Invalid unless space.values_at("id", "session_id").all? { |value| valid_id?(value) }
     raise Invalid unless space.values_at("project", "compartment").all? { |value| scope_name?(value) }
     raise Invalid unless space["token_sha256"].is_a?(String) && /\A[0-9a-f]{64}\z/.match?(space["token_sha256"])
+    verify_git(space["git"]) if space.key?("git")
 
     previous = space["resume_from"]
     if previous.nil?
@@ -61,10 +65,23 @@ class SandboxLease < SignedLease
     end
   end
 
+  def self.verify_git(git)
+    raise Invalid unless git.is_a?(Hash) && !git.empty? && (git.keys - GIT_KEYS).empty?
+    raise Invalid if git.key?("committer") && !git.key?("author")
+
+    git.each_value do |identity|
+      raise Invalid unless identity.is_a?(Hash) && identity.keys.sort == GIT_IDENTITY_KEYS
+      identity.each_value do |value|
+        raise Invalid unless value.is_a?(String) && value.valid_encoding? && !value.strip.empty? &&
+          value.bytesize <= 256 && !value.match?(/[<>\r\n\0]/)
+      end
+    end
+  end
+
   def self.verify_snapshot(snapshot, build:)
     raise Invalid unless snapshot.is_a?(Hash) && snapshot.keys.sort == SNAPSHOT_BINDINGS && snapshot["build"] == build
     raise Invalid unless snapshot.values_at("project", "compartment").all? { |value| scope_name?(value) }
   end
 
-  private_class_method :verify_workspace, :verify_snapshot
+  private_class_method :verify_workspace, :verify_git, :verify_snapshot
 end
