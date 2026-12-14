@@ -66,7 +66,7 @@ A grant may instead disclose a dynamic secret, such as a database login the brok
 
 ### Grant policies
 
-A template declares a grant policy classifying each tool or capability as `granted`, `requestable`, or `forbidden` (omitted). The policy is not a grant: it describes what the broker may issue. For example:
+A blank template grants nothing—no inference, no sandbox, no network, no MCP toolkits, and no plane capabilities. Every capability is opt-in: a template declares a grant policy classifying each tool or capability as `granted`, `requestable`, or `forbidden` (omitted). The policy is not a grant: it describes what the broker may issue. For example:
 
 ```yaml
 grants:
@@ -109,7 +109,7 @@ The broker pins the resolved policy revision to the session, issues its `granted
 
 ### Catalog change proposals
 
-When a template explicitly grants the `propose_catalog_change` capability (omitted means forbidden, so unattended or read-only templates never expose it), a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template's `grants.sandbox` (such as `network` or compute bounds). A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`). On operator approval, the plane commits the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision.
+With the `propose_catalog_change` capability granted, a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template's `grants.sandbox` (such as `network` or compute bounds). A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`). On operator approval, the plane commits the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision.
 
 ### Leases
 

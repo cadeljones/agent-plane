@@ -108,6 +108,16 @@ module ProvisionerSteps
       note: "Needs repo-first simple override with projects.yml setup/resume fallback passed into snapshot builds and sandbox boot."
     ),
     Rule.new(
+      id: "PROV-SANDBOX-MCP-INSTRUCTIONS",
+      spec: "spec/3_provisioner.md#sandbox-compute-tools",
+      sentences: [
+        "In its MCP `initialize` `instructions`, the sandbox capability advertises the session's active `network` policy, `granted` and `requestable` compute bounds, allowed features, snapshot status (warm project snapshot or bare base image), and how to unblock via `requestable` or (when granted) [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals).",
+        "Because sandbox-less sessions do not connect to the sandbox capability, they pay zero prompt overhead."
+      ],
+      status: :todo,
+      note: "Needs MCP initialize instructions on provisioner /mcp/sandbox advertising active network policy, bounds, snapshot status, and unblock paths."
+    ),
+    Rule.new(
       id: "PROV-SNAPSHOT-BUILD",
       spec: "spec/3_provisioner.md#snapshots",
       sentences: [

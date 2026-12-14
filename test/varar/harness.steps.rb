@@ -86,32 +86,21 @@ module HarnessSteps
       note: "Harness adapter omits MCP config when no toolkits are granted and omits sandbox tools for sandbox-less sessions."
     ),
     Rule.new(
-      id: "HARNESS-SANDBOX-ENDPOINT-TOOLS",
+      id: "HARNESS-MCP-GATEWAY-TOOLS",
       spec: "spec/4_harness.md#tools",
       sentences: [
-        "**The sandbox capability (via the MCP gateway),** for every shell command, file read, file write, edit, and sandbox lifecycle call provided by the [provisioner](3_provisioner.md#sandbox-compute-tools).",
-        "A harness has no local filesystem or shell tool; a harness adapter binds the session's default sandbox as the target for native workspace tools (`bash`, `read`, `write`, `edit`) and—only when `grants.sandbox` declares a `granted` or `requestable` scope—injects a read-only `sandbox-compute` skill stating the session's active `network` policy, `granted` and `requestable` compute bounds, allowed features, snapshot status (warm project snapshot or bare base image), and how to unblock via `requestable` or (when granted) [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals)."
+        "**The MCP gateway,** for every tool under the session's grants—including the [provisioner's sandbox compute tools](3_provisioner.md#sandbox-compute-tools), upstream MCP toolkits, web search, scheduling, and [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals).",
+        "A harness has no local filesystem or shell tool; a harness adapter may optionally alias default-sandbox MCP calls to native tool names as a per-harness ergonomic layer, or expose the MCP tools directly."
       ],
-      status: :todo,
+      status: :implemented,
       files: [
         "harnesses/adapter/config_layout.mjs",
         "harnesses/adapter/index.mjs",
         "harnesses/pi/sandbox.mjs",
         "harnesses/claude/restrictions.py",
-        "runtime/src/workspace.rs",
-        "runtime/src/tool.py"
+        "harnesses/adapter/test/adapter.integration.test.mjs"
       ],
-      note: "Harness adapter already binds default sandbox and injects sandbox-compute/SKILL.md when sandboxCapability is set; needs active network policy, requestable bounds, snapshot status, and propose_catalog_change guidance."
-    ),
-    Rule.new(
-      id: "HARNESS-MCP-GATEWAY-TOOLS",
-      spec: "spec/4_harness.md#tools",
-      sentences: [
-        "**The MCP gateway,** for upstream tools under the session's grants (including web search and scheduling tools when granted by the template)."
-      ],
-      status: :implemented,
-      files: ["harnesses/adapter/config_layout.mjs", "harnesses/adapter/test/adapter.integration.test.mjs"],
-      note: "materializeHarnessConfig wires template-granted MCP toolkit URLs and Bearer tokens into pi, claude, codex, and agy configs."
+      note: "All harness tools (sandbox compute and external MCP toolkits) route through the MCP gateway; adapters may optionally alias default-sandbox MCP calls to native tool names."
     ),
     Rule.new(
       id: "HARNESS-IDENTITY-ISOLATED-FROM-SANDBOX",
