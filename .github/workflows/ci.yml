@@ -70,6 +70,7 @@ jobs:
       - run: (cd gateways/model && go test ./...)
       - run: (cd gateways/preview && go test ./...)
       - run: (cd gateways/egress && go test ./...)
+      - run: (cd gateways/mcp && go test ./...)
 
   pi:
     name: Pi Harness Sandbox Tests

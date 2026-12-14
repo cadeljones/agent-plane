@@ -530,3 +530,108 @@ test('materializeHarnessConfig: rejects path traversal in skill names and files'
     );
   });
 });
+
+test('materializeHarnessConfig: wires mcpToolkits URLs + Bearer tokens across all 4 harnesses even without sandbox', () => {
+  const toolkits = [
+    { name: 'sentry', url: 'http://127.0.0.1:8082/mcp/sentry', token: 'ap_mcp_sentry_tok_123' },
+    { name: 'linear', url: 'http://127.0.0.1:8082/mcp/linear', token: 'ap_mcp_linear_tok_456' },
+  ];
+
+  for (const harness of SUPPORTED_HARNESSES) {
+    withTempDir(dir => {
+      const manifest = materializeHarnessConfig({
+        harness,
+        targetDir: dir,
+        sandboxEndpoint: null,
+        mcpToolkits: toolkits,
+        template: {
+          instructions: 'MCP-only triage assistant.\n',
+          skills: [],
+          endpoints: {
+            model: { url: 'http://127.0.0.1:4100/v1', modelId: 'claude-sonnet-4-5' },
+            sandbox: { url: 'http://127.0.0.1:4200/mcp' }, // overridden by explicit sandboxEndpoint: null
+          },
+        },
+      });
+
+      assert.equal(manifest.hasSandbox, false, `${harness}: sandbox must be omitted`);
+      assert.deepEqual(manifest.enabledTools, [], `${harness}: no sandbox tools when sandboxEndpoint is null`);
+      assert.equal(manifest.hasMcp, true, `${harness}: MCP must be configured`);
+      assert.deepEqual(manifest.mcpServers, ['sentry', 'linear']);
+
+      if (harness === 'pi') {
+        const cfg = JSON.parse(readFileSync(join(dir, 'pi', 'config.json'), 'utf8'));
+        assert.equal(cfg.sandbox, undefined);
+        assert.deepEqual(cfg.tools, []);
+        assert.equal(cfg.mcp.servers.sentry.url, 'http://127.0.0.1:8082/mcp/sentry');
+        assert.equal(cfg.mcp.servers.sentry.headers.Authorization, 'Bearer ap_mcp_sentry_tok_123');
+        assert.equal(cfg.mcp.servers.linear.headers.Authorization, 'Bearer ap_mcp_linear_tok_456');
+      } else if (harness === 'claude') {
+        const mcp = JSON.parse(readFileSync(join(dir, '.claude', 'mcp.json'), 'utf8'));
+        const settings = JSON.parse(readFileSync(join(dir, '.claude', 'settings.json'), 'utf8'));
+        assert.equal(mcp.mcpServers.sandbox, undefined);
+        assert.deepEqual(settings.allowedTools, []);
+        assert.equal(mcp.mcpServers.sentry.url, 'http://127.0.0.1:8082/mcp/sentry');
+        assert.equal(mcp.mcpServers.sentry.headers.Authorization, 'Bearer ap_mcp_sentry_tok_123');
+        assert.equal(mcp.mcpServers.linear.headers.Authorization, 'Bearer ap_mcp_linear_tok_456');
+      } else if (harness === 'codex') {
+        const toml = readFileSync(join(dir, '.codex', 'config.toml'), 'utf8');
+        assert.doesNotMatch(toml, /\[mcp_servers\.sandbox\]/);
+        assert.match(toml, /\[mcp_servers\.sentry\]/);
+        assert.match(toml, /url = "http:\/\/127\.0\.0\.1:8082\/mcp\/sentry"/);
+        assert.match(toml, /"Authorization" = "Bearer ap_mcp_sentry_tok_123"/);
+        assert.match(toml, /\[mcp_servers\.linear\]/);
+        assert.match(toml, /"Authorization" = "Bearer ap_mcp_linear_tok_456"/);
+      } else if (harness === 'agy') {
+        const cfg = JSON.parse(readFileSync(join(dir, '.agy', 'config.json'), 'utf8'));
+        assert.equal(cfg.sandbox, undefined);
+        assert.deepEqual(cfg.tools, []);
+        assert.equal(cfg.mcpServers.sentry.url, 'http://127.0.0.1:8082/mcp/sentry');
+        assert.equal(cfg.mcpServers.sentry.headers.Authorization, 'Bearer ap_mcp_sentry_tok_123');
+        assert.equal(cfg.mcpServers.linear.headers.Authorization, 'Bearer ap_mcp_linear_tok_456');
+      }
+    });
+  }
+});
+
+test('materializeHarnessConfig: omits MCP cleanly when mcpToolkits is empty while keeping sandboxEndpoint', () => {
+  for (const harness of SUPPORTED_HARNESSES) {
+    withTempDir(dir => {
+      const manifest = materializeHarnessConfig({
+        harness,
+        targetDir: dir,
+        sandboxEndpoint: { url: 'http://127.0.0.1:4200/mcp' },
+        mcpToolkits: [],
+        template: {
+          instructions: 'Sandbox-only coder.\n',
+          skills: [],
+          endpoints: {
+            model: 'http://127.0.0.1:4100/v1',
+          },
+        },
+      });
+
+      assert.equal(manifest.hasSandbox, true);
+      assert.deepEqual(manifest.enabledTools, ['bash', 'read', 'write', 'edit']);
+      assert.equal(manifest.hasMcp, false);
+      assert.deepEqual(manifest.mcpServers, []);
+
+      if (harness === 'pi') {
+        const cfg = JSON.parse(readFileSync(join(dir, 'pi', 'config.json'), 'utf8'));
+        assert.equal(cfg.sandbox.url, 'http://127.0.0.1:4200/mcp');
+        assert.equal(cfg.mcp, undefined);
+      } else if (harness === 'claude') {
+        const mcp = JSON.parse(readFileSync(join(dir, '.claude', 'mcp.json'), 'utf8'));
+        assert.deepEqual(Object.keys(mcp.mcpServers), ['sandbox']);
+      } else if (harness === 'codex') {
+        const toml = readFileSync(join(dir, '.codex', 'config.toml'), 'utf8');
+        assert.match(toml, /\[mcp_servers\.sandbox\]/);
+        assert.doesNotMatch(toml, /\[mcp_servers\.(?!sandbox\])/);
+      } else if (harness === 'agy') {
+        const cfg = JSON.parse(readFileSync(join(dir, '.agy', 'config.json'), 'utf8'));
+        assert.equal(cfg.sandbox.url, 'http://127.0.0.1:4200/mcp');
+        assert.equal(cfg.mcpServers, undefined);
+      }
+    });
+  }
+});

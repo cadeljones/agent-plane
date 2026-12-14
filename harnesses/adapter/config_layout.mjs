@@ -66,6 +66,21 @@ function normalizeSandboxEndpoint(sandbox) {
   return null;
 }
 
+function normalizeMcpHeaders(entry) {
+  const headers = {};
+  if (entry && typeof entry === 'object' && entry.headers && typeof entry.headers === 'object') {
+    for (const [k, v] of Object.entries(entry.headers)) {
+      if (typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()) {
+        headers[k.trim()] = v.trim();
+      }
+    }
+  }
+  if (entry && typeof entry === 'object' && typeof entry.token === 'string' && entry.token.trim().length > 0) {
+    headers.Authorization = `Bearer ${entry.token.trim()}`;
+  }
+  return Object.keys(headers).length > 0 ? headers : null;
+}
+
 function normalizeMcpEndpoint(mcp) {
   if (!mcp) return null;
   if (typeof mcp === 'string' && mcp.trim().length > 0) {
@@ -78,29 +93,53 @@ function normalizeMcpEndpoint(mcp) {
   }
   if (typeof mcp !== 'object') return null;
 
+  // Shape 0: Array of toolkit entries [{ name, url, token? }]
+  if (Array.isArray(mcp)) {
+    const servers = {};
+    const toolkits = [];
+    for (const entry of mcp) {
+      if (!entry || typeof entry !== 'object') continue;
+      const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+      if (!name || !SAFE_SEGMENT.test(name)) {
+        throw new Error(`Invalid MCP toolkit name: ${entry.name}`);
+      }
+      const url = typeof entry.url === 'string' ? entry.url.trim() : '';
+      if (!url) continue;
+      const headers = normalizeMcpHeaders(entry);
+      servers[name] = {
+        url,
+        ...(headers ? { headers } : {}),
+      };
+      toolkits.push(name);
+    }
+    if (toolkits.length === 0) return null;
+    return { servers, toolkits };
+  }
+
   // Shape 1: { url, toolkits: [...] }
   if (typeof mcp.url === 'string') {
     const url = mcp.url.trim();
     if (!url) return null;
+    const headers = normalizeMcpHeaders(mcp);
     if (Array.isArray(mcp.toolkits)) {
       const toolkits = mcp.toolkits.filter(t => typeof t === 'string' && t.trim().length > 0).map(t => t.trim());
       if (toolkits.length === 0) return null;
       return {
         servers: {
-          mcp_gateway: { url, toolkits },
+          mcp_gateway: { url, toolkits, ...(headers ? { headers } : {}) },
         },
         toolkits,
       };
     }
     return {
       servers: {
-        mcp_gateway: { url, toolkits: [] },
+        mcp_gateway: { url, toolkits: [], ...(headers ? { headers } : {}) },
       },
       toolkits: [],
     };
   }
 
-  // Shape 2: Record<toolkitName, { url, ... } | string>
+  // Shape 2: Record<toolkitName, { url, token?, headers?, ... } | string>
   const servers = {};
   const toolkits = [];
   for (const [name, entry] of Object.entries(mcp)) {
@@ -111,7 +150,11 @@ function normalizeMcpEndpoint(mcp) {
       ? entry.trim()
       : (entry && typeof entry === 'object' && typeof entry.url === 'string' ? entry.url.trim() : '');
     if (!url) continue;
-    servers[name] = { url };
+    const headers = normalizeMcpHeaders(entry);
+    servers[name] = {
+      url,
+      ...(headers ? { headers } : {}),
+    };
     toolkits.push(name);
   }
   if (toolkits.length === 0) return null;
@@ -249,6 +292,12 @@ function buildCodexToml({ model, sandbox, mcp, agentsRelPath, skillsRelDir }) {
         'transport = "http"',
         `url = ${tomlString(server.url)}`,
       );
+      if (server.headers && Object.keys(server.headers).length > 0) {
+        const pairs = Object.entries(server.headers)
+          .map(([k, v]) => `${tomlString(k)} = ${tomlString(v)}`)
+          .join(', ');
+        lines.push(`http_headers = { ${pairs} }`);
+      }
       if (Array.isArray(server.toolkits) && server.toolkits.length > 0) {
         lines.push(`toolkits = [${server.toolkits.map(tomlString).join(', ')}]`);
       }
@@ -262,7 +311,7 @@ function buildCodexToml({ model, sandbox, mcp, agentsRelPath, skillsRelDir }) {
  * Materializes a template's instructions (AGENTS.md), read-only skills, and gateway endpoints
  * into the target harness's config layout inside a confined directory.
  */
-export function materializeHarnessConfig({ harness, targetDir, template }) {
+export function materializeHarnessConfig({ harness, targetDir, template, mcpToolkits, sandboxEndpoint }) {
   if (!SUPPORTED_HARNESSES.includes(harness)) {
     throw new Error(`Unsupported harness "${harness}". Expected one of: ${SUPPORTED_HARNESSES.join(', ')}`);
   }
@@ -278,8 +327,14 @@ export function materializeHarnessConfig({ harness, targetDir, template }) {
 
   const endpoints = template.endpoints ?? {};
   const model = normalizeModelEndpoint(endpoints.model);
-  const sandbox = normalizeSandboxEndpoint(endpoints.sandbox);
-  const mcp = normalizeMcpEndpoint(endpoints.mcp);
+  const rawSandbox = sandboxEndpoint !== undefined
+    ? sandboxEndpoint
+    : (template.sandboxEndpoint !== undefined ? template.sandboxEndpoint : endpoints.sandbox);
+  const sandbox = normalizeSandboxEndpoint(rawSandbox);
+  const rawMcp = mcpToolkits !== undefined
+    ? mcpToolkits
+    : (template.mcpToolkits !== undefined ? template.mcpToolkits : endpoints.mcp);
+  const mcp = normalizeMcpEndpoint(rawMcp);
   const skills = normalizeSkills(template.skills);
   const instructions = typeof template.instructions === 'string'
     ? template.instructions
@@ -335,6 +390,7 @@ export function materializeHarnessConfig({ harness, targetDir, template }) {
         mcpServers[serverName] = {
           type: 'http',
           url: server.url,
+          ...(server.headers ? { headers: server.headers } : {}),
           ...(Array.isArray(server.toolkits) && server.toolkits.length > 0 ? { toolkits: server.toolkits } : {}),
         };
       }
