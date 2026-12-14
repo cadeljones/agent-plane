@@ -110,15 +110,22 @@ func brokerInferenceBaseURL() string {
 }
 
 func client(unix bool) *http.Client {
-	t := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384, DisableKeepAlives: true, ResponseHeaderTimeout: 245 * time.Second}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	t := &http.Transport{
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16384,
+		DisableKeepAlives:      true,
+		DialContext:            dialer.DialContext,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  245 * time.Second,
+	}
 	if unix && strings.TrimSpace(os.Getenv("GATEWAY_BROKER_URL")) == "" {
 		sockPath := brokerSocketPath()
 		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sockPath)
+			return dialer.DialContext(ctx, "unix", sockPath)
 		}
 	}
-	return &http.Client{Transport: t, Timeout: 245 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func post(ctx context.Context, c *http.Client, url string, data []byte, bearer string, headers map[string]string) (*http.Response, error) {
@@ -364,7 +371,7 @@ func (g *gateway) egress(p protocol) http.HandlerFunc {
 }
 
 func serve(listener net.Listener, mux *http.ServeMux) error {
-	server := http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 250 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16384}
+	server := http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 16384}
 	return server.Serve(listener)
 }
 

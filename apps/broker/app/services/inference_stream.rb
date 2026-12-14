@@ -40,6 +40,9 @@ class InferenceStream
   end
 
   CONNECT_TIMEOUT = 5
+  KEEPALIVE_INTERVAL = 15
+  IDLE_TIMEOUT = 300
+  KEEPALIVE = ": keepalive\n\n"
   MAX_RESPONSE = 16 * 1024 * 1024
   THREADS = [ENV.fetch("RAILS_MAX_THREADS", "5"), ENV["PUMA_MAX_THREADS"] || ENV["MAX_THREADS"] || "5"].map { |n| Integer(n, 10) }.min
   SLOTS = SizedQueue.new([1, (THREADS - 1) / 2].max)
@@ -81,9 +84,14 @@ class InferenceStream
         ensure_claude_oauth_system!(data)
       end
     end
+    @last_activity = monotonic_now
     @worker = Thread.new { receive(data) }
-    @first = @events.pop
+    @first = @events.pop(timeout: KEEPALIVE_INTERVAL)
     return true if @first
+    unless @events.closed?
+      @first = KEEPALIVE
+      return true
+    end
     close
     false
   end
@@ -91,15 +99,27 @@ class InferenceStream
   def each
     event = @first
     checked_at = nil
-    while event
+    loop do
+      if event.nil?
+        if @events.closed?
+          event = begin
+            @events.pop(true)
+          rescue ThreadError
+            nil
+          end
+          break if event.nil?
+        else
+          event = KEEPALIVE
+        end
+      end
       now = Time.now.to_i
       if checked_at != now
-        active_lease!
+        @expires_at = active_lease!.expires_at
         checked_at = now
       end
       raise Revoked if @outcome == "revoked" || now >= @expires_at
       yield event
-      event = @events.pop
+      event = @events.pop(timeout: KEEPALIVE_INTERVAL)
     end
     @worker.value
     raise Interrupted unless @parser.complete? && @outcome == "interrupted"
@@ -140,10 +160,15 @@ class InferenceStream
 
   def guard
     raise Interrupted if @events.closed?
+    raise Interrupted if monotonic_now - @last_activity >= IDLE_TIMEOUT
     @expires_at = active_lease!.expires_at
     remaining = @expires_at - Time.now.to_f
     raise Revoked unless remaining.positive?
     [remaining, 2].min
+  end
+
+  def monotonic_now
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
   end
 
   def translate_codex_responses_request(data)
@@ -320,12 +345,14 @@ class InferenceStream
     headers = {"Accept" => "text/event-stream", "Accept-Encoding" => "identity", "Connection" => "close"}
     headers.merge!(@provider.headers)
     session = Transport.new(headers: headers, connection_class: Connection, http1_class: BoundedHttp1, debug: Logger.new(nil),
-      ssl: {alpn_protocols: ["http/1.1"]}, timeout: {connect_timeout: CONNECT_TIMEOUT, total_request_timeout: 240},
+      ssl: {alpn_protocols: ["http/1.1"]},
+      timeout: {connect_timeout: CONNECT_TIMEOUT, write_timeout: 30, read_timeout: Float::INFINITY, total_request_timeout: Float::INFINITY},
       max_response_body_size: MAX_RESPONSE, decompress_response_body: false)
     session.guard = method(:guard)
     stream = session.post(@provider.url, json: data, stream: true)
     stream.request.on(:response_started) do |response|
       next if response.is_a?(HTTPX::ErrorResponse)
+      @last_activity = monotonic_now
       ct = response.headers["content-type"].to_s.split(";").first.to_s.strip
       valid_ct = ct == "text/event-stream" ||
         ((@provider.codex_responses_upstream? || @provider.wire_protocol == :codex_responses) && ct.empty?)
@@ -335,6 +362,7 @@ class InferenceStream
       end
     end
     stream.each do |chunk|
+      @last_activity = monotonic_now
       @parser.feed(chunk) do |event|
         raise Revoked if Time.now.to_i >= @expires_at
         raise Interrupted if @provider.disclosed_in?(event)

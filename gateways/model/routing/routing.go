@@ -172,7 +172,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 
 	upstreamClient := cfg.UpstreamClient
 	if upstreamClient == nil {
-		upstreamClient = newHTTPClient("", 245*time.Second)
+		upstreamClient = newStreamingHTTPClient(245 * time.Second)
 	}
 
 	maxBody := cfg.MaxBodyBytes
@@ -329,10 +329,16 @@ func relayResponse(w http.ResponseWriter, resp *http.Response, routeName string)
 	mediaType := strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0])
 	if mediaType == "text/event-stream" {
 		controller := http.NewResponseController(w)
+		idleTimer := time.AfterFunc(300*time.Second, func() {
+			_ = resp.Body.Close()
+		})
+		defer idleTimer.Stop()
 		reader := bufio.NewReader(resp.Body)
 		for {
 			line, err := reader.ReadBytes('\n')
 			if len(line) > 0 {
+				idleTimer.Reset(300 * time.Second)
+				_ = controller.SetWriteDeadline(time.Now().Add(60 * time.Second))
 				if _, writeErr := w.Write(line); writeErr != nil {
 					return
 				}
@@ -364,21 +370,41 @@ func writeError(w http.ResponseWriter, status int, code string) {
 }
 
 func newHTTPClient(unixSocket string, timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 16384,
 		DisableKeepAlives:      true,
+		DialContext:            dialer.DialContext,
+		TLSHandshakeTimeout:    10 * time.Second,
 		ResponseHeaderTimeout:  timeout,
 	}
 	if unixSocket != "" {
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", unixSocket)
+			return dialer.DialContext(ctx, "unix", unixSocket)
 		}
 	}
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func newStreamingHTTPClient(headerTimeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16384,
+		DisableKeepAlives:      true,
+		DialContext:            dialer.DialContext,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  headerTimeout,
+	}
+	return &http.Client{
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

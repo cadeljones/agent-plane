@@ -8,9 +8,14 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 )
 
-const maxEvent = 1 << 20
+const (
+	maxEvent           = 1 << 20
+	streamIdleTimeout  = 300 * time.Second
+	streamWriteTimeout = 60 * time.Second
+)
 
 type streamEvent struct {
 	name  string
@@ -111,9 +116,14 @@ func stream(w http.ResponseWriter, response *http.Response, err error, p protoco
 			w.Header().Set("Cache-Control", "no-store")
 			started = true
 		}
+		_ = controller.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
 		_, err := w.Write(frame)
 		return err == nil && controller.Flush() == nil
 	}
+	idleTimer := time.AfterFunc(streamIdleTimeout, func() {
+		_ = response.Body.Close()
+	})
+	defer idleTimer.Stop()
 	reader := bufio.NewReaderSize(response.Body, maxEvent+1)
 	var event streamEvent
 	var terminalFrame []byte
@@ -127,6 +137,7 @@ func stream(w http.ResponseWriter, response *http.Response, err error, p protoco
 			}
 			break
 		}
+		idleTimer.Reset(streamIdleTimeout)
 		total += len(line)
 		if total > maxStream {
 			break
