@@ -213,7 +213,8 @@ module CapabilitiesSteps
         "The sandbox's upstream traffic for that capability passes through the broker, which verifies the active sandbox identity, swaps the stand-in for the real credential on egress, and records the request.",
         "A stand-in grant does not invent a custom HTTP action vocabulary or path parser in the broker: the upstream credential's own scope is its limit."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["apps/broker/app/models/stand_in.rb", "apps/broker/app/controllers/stand_ins_controller.rb"],
       note: "Needs brokered sandbox stand-in proxy for git/gh and upstream APIs."
     ),
     Rule.new(
@@ -272,7 +273,8 @@ module CapabilitiesSteps
         "**Forbidden:** refuse both the use and any access request for it.",
         "A direct filing gets the same check; no operator prompt is sent."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["apps/broker/app/services/grant_policy.rb", "apps/broker/app/controllers/policies_controller.rb"],
       note: "Needs template grant policy parser and granted/requestable/forbidden evaluator in apps/broker."
     ),
     Rule.new(
@@ -295,7 +297,8 @@ module CapabilitiesSteps
         "It refuses unknown or superseded revisions for new launches.",
         "The dispatcher supplies a reference, never a list of grants."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["apps/broker/app/services/template_catalog.rb", "apps/broker/app/services/launch_authorization.rb", "apps/broker/app/services/harness_launch.rb"],
       note: "Needs independent Git template catalog fetch and revision enforcement in apps/broker."
     ),
     Rule.new(
