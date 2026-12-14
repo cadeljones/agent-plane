@@ -320,33 +320,11 @@ impl Guest {
         } else {
             (config.sandbox_image()?, None)
         };
-        let mut args = vec![
-            "--image".to_owned(),
-            image,
-            "--block-private".to_owned(),
-            "--allow-host".to_owned(),
-            "github.com".to_owned(),
-        ];
-        if let Some(host) = config
-            .egress_gateway_url
-            .as_deref()
-            .and_then(egress_gateway_host)
-        {
-            match host.parse::<std::net::IpAddr>() {
-                Ok(ip) => {
-                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
-                    args.push("--allow-private".to_owned());
-                    args.push(cidr.clone());
-                    args.push("--allow-cidr".to_owned());
-                    args.push(cidr);
-                }
-                Err(_) if !host.eq_ignore_ascii_case("github.com") => {
-                    args.push("--allow-host".to_owned());
-                    args.push(host.to_owned());
-                }
-                Err(_) => {}
-            }
-        }
+        let mut args = vec!["--image".to_owned(), image];
+        args.extend(crate::lease::network_args(
+            lease.network.as_ref(),
+            config.egress_gateway_url.as_deref(),
+        ));
         args.extend([
             "--storage".to_owned(),
             "2".to_owned(),
@@ -888,20 +866,6 @@ pub fn cleanup(job: &Path) -> Result<bool> {
         remove_disk(&dir, &lock, &placement.disk, &job.join("discarding"))?;
     }
     Ok(true)
-}
-
-fn egress_gateway_host(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split('/').next()?;
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let host = if let Some(rest) = hostport.strip_prefix('[') {
-        rest.split(']').next()?
-    } else {
-        hostport.split(':').next()?
-    };
-    (!host.is_empty()).then_some(host)
 }
 
 fn egress_auth_base(gateway_url: &str, token: &str) -> Result<String> {

@@ -110,7 +110,19 @@ class SandboxLaunch
         project: launch.project, compartment: launch.compartment, policy_revision: launch.policy_revision,
         repository: launch.repository, runtime_id: @settings.runtime_id, provisioner_url: @settings.provisioner_uri.to_s,
         cpus: launch.cpus, memory_mib: launch.memory_mib, status: "reserved", expires_at: now + launch.lease_seconds
-      ).sign!(@settings, now, launch.command)
+      ).sign!(@settings, now, launch.command, network: resolve_network_policy(launch))
     end
+  end
+
+  def resolve_network_policy(launch)
+    resolved = launch.resolved
+    return nil unless resolved
+
+    template = if launch.snapshot_build? && launch.template.nil? && resolved.snapshot_template
+      @settings.catalog&.templates&.[](resolved.snapshot_template) || resolved.template
+    else
+      resolved.template
+    end
+    template&.sandbox_network_policy
   end
 end

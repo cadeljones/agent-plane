@@ -71,8 +71,8 @@ A template declares a grant policy classifying each tool or capability as `grant
 ```yaml
 grants:
   sandbox:
-    granted: {cpu: 2, memory: 4GiB, features: [linux], surfaces: [owned], max_concurrent: 2}
-    requestable: {cpu: 16, memory: 32GiB, features: [linux, xcode, cuda], surfaces: [owned, elastic], max_concurrent: 8}
+    granted: {cpu: 2, memory: 4GiB, features: [linux], surfaces: [owned], max_concurrent: 2, network: none}
+    requestable: {cpu: 16, memory: 32GiB, features: [linux, xcode, cuda], surfaces: [owned, elastic], max_concurrent: 8, network: public}
   env:
     GH_TOKEN:
       connection: acme-github
