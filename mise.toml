@@ -72,6 +72,10 @@ set -euo pipefail
 description = "Run Pi harness sandbox client tests"
 run = "(cd harnesses/pi && node --test sandbox.test.mjs)"
 
+[tasks."test:adapter"]
+description = "Run harness adapter integration tests"
+run = "node --test harnesses/adapter/test/adapter.integration.test.mjs"
+
 [tasks."test:e2e"]
 description = "Run localhost control-plane E2E suite (ap -> dispatcher -> broker -> provisioner)"
 run = "bundle exec ruby test/e2e/control_plane_e2e_test.rb"
@@ -81,5 +85,5 @@ description = "Run Varar spec checks and every lint"
 depends = ["spec:test", "lint"]
 
 [tasks."test:all"]
-description = "Run spec checks, linters, Rust, Rails, Go, Pi, and E2E tests"
-depends = ["test", "test:rust", "test:rails", "test:go", "test:pi", "test:e2e"]
+description = "Run spec checks, linters, Rust, Rails, Go, Pi, adapter, and E2E tests"
+depends = ["test", "test:rust", "test:rails", "test:go", "test:pi", "test:adapter", "test:e2e"]

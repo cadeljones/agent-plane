@@ -1,0 +1,532 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { materializeHarnessConfig, SUPPORTED_HARNESSES } from '../config_layout.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const BIN_PATH = resolve(__dirname, '../bin/ap-adapter.mjs');
+
+function runAdapterCli(harness, lines) {
+  const input = `${lines.map(item => (typeof item === 'string' ? item : JSON.stringify(item))).join('\n')}\n`;
+  const result = spawnSync(process.execPath, [BIN_PATH, '--harness', harness], {
+    input,
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, `ap-adapter (${harness}) exited with ${result.status}: ${result.stderr}`);
+  const parsed = result.stdout
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line));
+  return parsed;
+}
+
+function makeWritableRecursive(dir) {
+  chmodSync(dir, 0o755);
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      makeWritableRecursive(full);
+    } else {
+      chmodSync(full, 0o644);
+    }
+  }
+}
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'ap-adapter-test-'));
+  try {
+    return fn(dir);
+  } finally {
+    makeWritableRecursive(dir);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('CLI: Pi RPC stream normalizes events, unwraps meta-tools, preserves tool identity and emits diffs', () => {
+  const events = runAdapterCli('pi', [
+    { type: 'agent_start' },
+    { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hello from Pi' } },
+    {
+      type: 'tool_execution_start',
+      toolCallId: 'pi-1',
+      toolName: 'call_mcp_tool',
+      args: { ServerName: 'sandbox', ToolName: 'edit', Arguments: { path: 'src/app.js', oldText: 'v1', newText: 'v2' } },
+    },
+    {
+      type: 'tool_execution_end',
+      toolCallId: 'pi-1',
+      toolName: 'call_mcp_tool',
+      result: { content: [{ type: 'text', text: 'edited src/app.js' }] },
+      isError: false,
+    },
+    {
+      type: 'tool_execution_start',
+      toolCallId: 'pi-2',
+      toolName: 'call_mcp_tool',
+      args: { ServerName: 'sentry', ToolName: 'list_issues', Arguments: { project: 'web' } },
+    },
+    {
+      type: 'tool_execution_end',
+      toolCallId: 'pi-2',
+      toolName: 'tool_result',
+      result: { content: [{ type: 'text', text: '[]' }] },
+      isError: false,
+    },
+    {
+      type: 'tool_execution_start',
+      toolCallId: 'pi-3',
+      toolName: 'call_mcp_tool',
+      args: { ServerName: 'agent_plane', ToolName: 'html_render', Arguments: { html: '<h1>Report</h1>' } },
+    },
+    {
+      type: 'tool_execution_end',
+      toolCallId: 'pi-3',
+      toolName: 'tool_result',
+      result: { content: [{ type: 'text', text: 'rendered' }] },
+      isError: false,
+    },
+    { type: 'extension_ui_request', method: 'confirm', message: 'Approve deploy?' },
+    { type: 'agent_end', usage: { inputTokens: 120, outputTokens: 45 } },
+  ]);
+
+  assert.deepEqual(events[0], { type: 'state_change', state: 'running' });
+  assert.deepEqual(events[1], { type: 'text_delta', text: 'Hello from Pi' });
+
+  // Unwrapped sandbox edit tool call (bare name, no toolkit)
+  assert.deepEqual(events[2], {
+    type: 'tool_call',
+    call_id: 'pi-1',
+    tool: 'edit',
+    args: { path: 'src/app.js', oldText: 'v1', newText: 'v2' },
+  });
+  assert.equal('toolkit' in events[2], false);
+
+  // tool_result retains normalized 'edit' name (not 'call_mcp_tool') and emits uniform diff
+  assert.equal(events[3].type, 'tool_result');
+  assert.equal(events[3].call_id, 'pi-1');
+  assert.equal(events[3].tool, 'edit');
+  assert.equal(events[3].output, 'edited src/app.js');
+  assert.equal(events[3].is_error, false);
+  assert.equal(events[3].diff.path, 'src/app.js');
+  assert.equal(events[3].diff.before, 'v1');
+  assert.equal(events[3].diff.after, 'v2');
+  assert.match(events[3].diff.unified, /-v1\n\+v2/);
+
+  // External MCP tool preserves toolkit grouping on both tool_call and tool_result
+  assert.deepEqual(events[4], {
+    type: 'tool_call',
+    call_id: 'pi-2',
+    tool: 'list_issues',
+    toolkit: 'sentry',
+    args: { project: 'web' },
+  });
+  assert.deepEqual(events[5], {
+    type: 'tool_result',
+    call_id: 'pi-2',
+    tool: 'list_issues',
+    toolkit: 'sentry',
+    output: '[]',
+    is_error: false,
+  });
+
+  // GUI tool unwrapped to bare name
+  assert.deepEqual(events[6], {
+    type: 'tool_call',
+    call_id: 'pi-3',
+    tool: 'html_render',
+    args: { html: '<h1>Report</h1>' },
+  });
+  assert.deepEqual(events[7], {
+    type: 'tool_result',
+    call_id: 'pi-3',
+    tool: 'html_render',
+    output: 'rendered',
+    is_error: false,
+  });
+
+  assert.deepEqual(events[8], { type: 'state_change', state: 'needs_approval' });
+  assert.deepEqual(events[9], {
+    type: 'invocation_complete',
+    usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+  });
+  assert.deepEqual(events[10], { type: 'state_change', state: 'finished' });
+});
+
+test('CLI: Claude Code stream-json normalizes MCP-prefixed tools, deduplicates deltas, retains identity, emits diffs', () => {
+  const events = runAdapterCli('claude', [
+    { type: 'system', subtype: 'init', session_id: 'sess-1' },
+    { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Checking files...' } } },
+    {
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'Checking files...' },
+          { type: 'tool_use', id: 'tu-1', name: 'mcp__agent_plane__write', input: { path: 'notes.txt', content: 'hello\nworld\n' } },
+          { type: 'tool_use', id: 'tu-2', name: 'mcp__agent_plane__html_preview', input: { url: 'http://127.0.0.1:3000' } },
+          { type: 'tool_use', id: 'tu-3', name: 'mcp__sentry__list_issues', input: { status: 'unresolved' } },
+        ],
+      },
+    },
+    {
+      type: 'user',
+      message: {
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu-1', content: 'wrote notes.txt', is_error: false },
+          { type: 'tool_result', tool_use_id: 'tu-2', content: 'preview ready', is_error: false },
+          { type: 'tool_result', tool_use_id: 'tu-3', content: '[{"id":"1"}]', is_error: false },
+        ],
+      },
+    },
+    { type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 200, output_tokens: 80 } },
+  ]);
+
+  assert.deepEqual(events[0], { type: 'state_change', state: 'running' });
+  // Only one text_delta (not duplicated from assistant message after stream_event)
+  assert.deepEqual(events[1], { type: 'text_delta', text: 'Checking files...' });
+
+  assert.deepEqual(events[2], {
+    type: 'tool_call',
+    call_id: 'tu-1',
+    tool: 'write',
+    args: { path: 'notes.txt', content: 'hello\nworld\n' },
+  });
+  assert.deepEqual(events[3], {
+    type: 'tool_call',
+    call_id: 'tu-2',
+    tool: 'html_preview',
+    args: { url: 'http://127.0.0.1:3000' },
+  });
+  assert.deepEqual(events[4], {
+    type: 'tool_call',
+    call_id: 'tu-3',
+    tool: 'list_issues',
+    toolkit: 'sentry',
+    args: { status: 'unresolved' },
+  });
+
+  // tool_result blocks had no tool name in raw Claude JSONL; adapter restores normalized tool names + diff
+  assert.equal(events[5].type, 'tool_result');
+  assert.equal(events[5].call_id, 'tu-1');
+  assert.equal(events[5].tool, 'write');
+  assert.equal(events[5].diff.path, 'notes.txt');
+  assert.equal(events[5].diff.after, 'hello\nworld\n');
+  assert.match(events[5].diff.unified, /\+hello\n\+world/);
+
+  assert.deepEqual(events[6], {
+    type: 'tool_result',
+    call_id: 'tu-2',
+    tool: 'html_preview',
+    output: 'preview ready',
+    is_error: false,
+  });
+  assert.deepEqual(events[7], {
+    type: 'tool_result',
+    call_id: 'tu-3',
+    tool: 'list_issues',
+    toolkit: 'sentry',
+    output: '[{"id":"1"}]',
+    is_error: false,
+  });
+  assert.deepEqual(events[8], {
+    type: 'invocation_complete',
+    usage: { input_tokens: 200, output_tokens: 80, total_tokens: 280 },
+  });
+  assert.deepEqual(events[9], { type: 'state_change', state: 'finished' });
+});
+
+test('CLI: Codex JSONL stream normalizes commands, MCP calls, function_call_output fallback, and file_change diffs', () => {
+  const events = runAdapterCli('codex', [
+    { type: 'thread.started', thread_id: 't1' },
+    { type: 'item.delta', item_id: 'msg-1', delta: 'Running tests...' },
+    { type: 'item.completed', item: { id: 'msg-1', type: 'agent_message', text: 'Running tests...' } },
+    { type: 'item.started', item: { id: 'cmd-1', type: 'command_execution', command: 'npm test' } },
+    { type: 'item.completed', item: { id: 'cmd-1', type: 'command_execution', aggregated_output: 'ok', exit_code: 0 } },
+    {
+      type: 'item.started',
+      item: { id: 'fc-1', type: 'function_call', name: 'mcp__agent_plane__edit', arguments: JSON.stringify({ path: 'a.txt', oldText: 'old', newText: 'new' }) },
+    },
+    {
+      type: 'item.completed',
+      item: { id: 'fc-1', call_id: 'fc-1', type: 'function_call_output', output: 'updated a.txt' },
+    },
+    {
+      type: 'item.started',
+      item: { id: 'mcp-1', type: 'mcp_tool_call', server: 'github', tool: 'create_issue', arguments: { title: 'Bug' } },
+    },
+    {
+      type: 'item.completed',
+      item: { id: 'mcp-1', type: 'mcp_tool_call', server: 'github', tool: 'mcp_tool_call', result: '{"number":42}' },
+    },
+    { type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 20 } },
+  ]);
+
+  assert.deepEqual(events[0], { type: 'state_change', state: 'running' });
+  assert.deepEqual(events[1], { type: 'text_delta', text: 'Running tests...' });
+  assert.deepEqual(events[2], { type: 'tool_call', call_id: 'cmd-1', tool: 'bash', args: { command: 'npm test' } });
+  assert.deepEqual(events[3], { type: 'tool_result', call_id: 'cmd-1', tool: 'bash', output: 'ok', is_error: false });
+
+  assert.deepEqual(events[4], {
+    type: 'tool_call',
+    call_id: 'fc-1',
+    tool: 'edit',
+    args: { path: 'a.txt', oldText: 'old', newText: 'new' },
+  });
+  assert.equal(events[5].type, 'tool_result');
+  assert.equal(events[5].call_id, 'fc-1');
+  assert.equal(events[5].tool, 'edit');
+  assert.equal(events[5].diff.path, 'a.txt');
+  assert.equal(events[5].diff.before, 'old');
+  assert.equal(events[5].diff.after, 'new');
+
+  assert.deepEqual(events[6], {
+    type: 'tool_call',
+    call_id: 'mcp-1',
+    tool: 'create_issue',
+    toolkit: 'github',
+    args: { title: 'Bug' },
+  });
+  assert.deepEqual(events[7], {
+    type: 'tool_result',
+    call_id: 'mcp-1',
+    tool: 'create_issue',
+    toolkit: 'github',
+    output: '{"number":42}',
+    is_error: false,
+  });
+  assert.deepEqual(events[8], {
+    type: 'invocation_complete',
+    usage: { input_tokens: 50, output_tokens: 20, total_tokens: 70 },
+  });
+  assert.deepEqual(events[9], { type: 'state_change', state: 'finished' });
+});
+
+test('CLI: agy JSONL stream unwraps call_mcp_tool, handles malformed JSON lines, and retains tool identity', () => {
+  const events = runAdapterCli('agy', [
+    { type: 'session_start' },
+    { type: 'text_delta', text: 'Analyzing...' },
+    {
+      type: 'tool_call',
+      call_id: 'agy-1',
+      tool: 'call_mcp_tool',
+      args: { ServerName: 'sandbox', ToolName: 'bash', Arguments: { command: 'pwd' } },
+    },
+    {
+      type: 'tool_result',
+      call_id: 'agy-1',
+      tool: 'call_mcp_tool',
+      output: '/work',
+      is_error: false,
+    },
+    {
+      type: 'tool_call',
+      call_id: 'agy-2',
+      tool: 'call_mcp_tool',
+      args: { ServerName: 'agent_plane', ToolName: 'send_to_user', Arguments: { message: 'Done!' } },
+    },
+    {
+      type: 'tool_result',
+      call_id: 'agy-2',
+      tool: 'tool_result',
+      output: 'sent',
+      is_error: false,
+    },
+    'not-valid-json',
+    { type: 'needs_input' },
+    { type: 'invocation_complete', usage: { input_tokens: 10, output_tokens: 5 } },
+  ]);
+
+  assert.deepEqual(events[0], { type: 'state_change', state: 'running' });
+  assert.deepEqual(events[1], { type: 'text_delta', text: 'Analyzing...' });
+  assert.deepEqual(events[2], { type: 'tool_call', call_id: 'agy-1', tool: 'bash', args: { command: 'pwd' } });
+  assert.deepEqual(events[3], { type: 'tool_result', call_id: 'agy-1', tool: 'bash', output: '/work', is_error: false });
+  assert.deepEqual(events[4], { type: 'tool_call', call_id: 'agy-2', tool: 'send_to_user', args: { message: 'Done!' } });
+  assert.deepEqual(events[5], { type: 'tool_result', call_id: 'agy-2', tool: 'send_to_user', output: 'sent', is_error: false });
+  assert.equal(events[6].type, 'error');
+  assert.match(events[6].message, /Invalid JSON line/);
+  assert.deepEqual(events[7], { type: 'state_change', state: 'needs_input' });
+  assert.deepEqual(events[8], {
+    type: 'invocation_complete',
+    usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+  });
+  assert.deepEqual(events[9], { type: 'state_change', state: 'finished' });
+});
+
+test('CLI: uniform diff schema is identical across pi, claude, codex, and agy for edit tool_result', () => {
+  const streams = {
+    pi: [
+      { type: 'tool_execution_start', toolCallId: 'e1', toolName: 'edit', args: { path: 'README.txt', oldText: 'alpha', newText: 'beta' } },
+      { type: 'tool_execution_end', toolCallId: 'e1', toolName: 'tool_result', result: 'ok', isError: false },
+    ],
+    claude: [
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'e1', name: 'mcp__sandbox__edit', input: { path: 'README.txt', oldText: 'alpha', newText: 'beta' } }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'e1', content: 'ok', is_error: false }] } },
+    ],
+    codex: [
+      { type: 'item.started', item: { id: 'e1', type: 'function_call', name: 'mcp__sandbox__edit', arguments: JSON.stringify({ path: 'README.txt', oldText: 'alpha', newText: 'beta' }) } },
+      { type: 'item.completed', item: { id: 'e1', call_id: 'e1', type: 'function_call_output', output: 'ok' } },
+    ],
+    agy: [
+      { type: 'tool_call', call_id: 'e1', tool: 'call_mcp_tool', args: { ServerName: 'sandbox', ToolName: 'edit', Arguments: { path: 'README.txt', oldText: 'alpha', newText: 'beta' } } },
+      { type: 'tool_result', call_id: 'e1', tool: 'call_mcp_tool', output: 'ok', is_error: false },
+    ],
+  };
+
+  const results = Object.entries(streams).map(([harness, lines]) => {
+    const events = runAdapterCli(harness, lines);
+    return events.find(ev => ev.type === 'tool_result');
+  });
+
+  for (const res of results) {
+    assert.deepEqual(res, results[0]);
+  }
+  assert.deepEqual(results[0].diff, {
+    path: 'README.txt',
+    before: 'alpha',
+    after: 'beta',
+    unified: '--- a/README.txt\n+++ b/README.txt\n@@ -1,1 +1,1 @@\n-alpha\n+beta',
+  });
+});
+
+test('CLI: rejects missing or unsupported --harness with exit code 2', () => {
+  const res = spawnSync(process.execPath, [BIN_PATH, '--harness', 'unknown-harness'], {
+    input: '',
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /Missing or unsupported --harness/);
+});
+
+test('materializeHarnessConfig: sets 0444 files / 0555 skill dirs and configures endpoints for all 4 harnesses', () => {
+  for (const harness of SUPPORTED_HARNESSES) {
+    withTempDir(dir => {
+      const manifest = materializeHarnessConfig({
+        harness,
+        targetDir: dir,
+        template: {
+          instructions: '# Agent Instructions\nFollow sandbox rules.\n',
+          skills: [
+            {
+              name: 'deploy-check',
+              content: '# Deploy Check Skill\n',
+              files: { 'notes/checklist.txt': 'step 1\n' },
+            },
+          ],
+          endpoints: {
+            model: { url: 'http://127.0.0.1:4100/v1', modelId: 'claude-sonnet-4-5' },
+            sandbox: { url: 'http://127.0.0.1:4200/mcp' },
+            mcp: { url: 'http://127.0.0.1:4300/mcp', toolkits: ['sentry', 'linear'] },
+          },
+        },
+      });
+
+      // AGENTS.md exists and is 0444 read-only
+      const agentsStat = statSync(manifest.agentsPath);
+      assert.equal(agentsStat.mode & 0o777, 0o444, `${harness}: AGENTS.md should be 0444`);
+      assert.equal(readFileSync(manifest.agentsPath, 'utf8'), '# Agent Instructions\nFollow sandbox rules.\n');
+
+      // Skills dir is 0555, skill subdir is 0555, skill files are 0444
+      assert.equal(statSync(manifest.skillsDir).mode & 0o777, 0o555, `${harness}: skillsDir should be 0555`);
+      const skillDir = join(manifest.skillsDir, 'deploy-check');
+      assert.equal(statSync(skillDir).mode & 0o777, 0o555, `${harness}: skill dir should be 0555`);
+      assert.equal(statSync(join(skillDir, 'SKILL.md')).mode & 0o777, 0o444, `${harness}: SKILL.md should be 0444`);
+      assert.equal(statSync(join(skillDir, 'notes')).mode & 0o777, 0o555, `${harness}: nested skill dir should be 0555`);
+      assert.equal(statSync(join(skillDir, 'notes', 'checklist.txt')).mode & 0o777, 0o444);
+
+      assert.deepEqual(manifest.enabledTools, ['bash', 'read', 'write', 'edit']);
+      assert.equal(manifest.hasSandbox, true);
+      assert.equal(manifest.hasMcp, true);
+
+      // Verify endpoints appear in materialized config
+      const combinedConfig = manifest.configFiles.map(file => readFileSync(file, 'utf8')).join('\n');
+      assert.match(combinedConfig, /127\.0\.0\.1:4100\/v1/);
+      assert.match(combinedConfig, /127\.0\.0\.1:4200\/mcp/);
+      assert.match(combinedConfig, /127\.0\.0\.1:4300\/mcp/);
+    });
+  }
+});
+
+test('materializeHarnessConfig: omits shell/workspace tools when sandbox is absent and omits MCP when no toolkit is configured', () => {
+  for (const harness of SUPPORTED_HARNESSES) {
+    withTempDir(dir => {
+      const manifest = materializeHarnessConfig({
+        harness,
+        targetDir: dir,
+        template: {
+          instructions: 'Chat-only assistant.\n',
+          skills: [],
+          endpoints: {
+            model: 'http://127.0.0.1:4100/v1',
+            // sandbox omitted
+            mcp: { url: 'http://127.0.0.1:4300/mcp', toolkits: [] },
+          },
+        },
+      });
+
+      assert.deepEqual(manifest.enabledTools, []);
+      assert.equal(manifest.hasSandbox, false);
+      assert.equal(manifest.hasMcp, false);
+      assert.deepEqual(manifest.mcpServers, []);
+
+      if (harness === 'pi') {
+        const cfg = JSON.parse(readFileSync(join(dir, 'pi', 'config.json'), 'utf8'));
+        assert.equal(cfg.builtinTools, false);
+        assert.equal(cfg.localExecution, false);
+        assert.deepEqual(cfg.tools, []);
+        assert.equal(cfg.sandbox, undefined);
+        assert.equal(cfg.mcp, undefined);
+      } else if (harness === 'claude') {
+        const mcp = JSON.parse(readFileSync(join(dir, '.claude', 'mcp.json'), 'utf8'));
+        const settings = JSON.parse(readFileSync(join(dir, '.claude', 'settings.json'), 'utf8'));
+        assert.deepEqual(mcp.mcpServers, {});
+        assert.deepEqual(settings.allowedTools, []);
+        assert.equal(settings.disableBuiltinTools, true);
+      } else if (harness === 'codex') {
+        const toml = readFileSync(join(dir, '.codex', 'config.toml'), 'utf8');
+        assert.match(toml, /local_shell = false/);
+        assert.doesNotMatch(toml, /\[mcp_servers\./);
+      } else if (harness === 'agy') {
+        const cfg = JSON.parse(readFileSync(join(dir, '.agy', 'config.json'), 'utf8'));
+        assert.equal(cfg.localToolsEnabled, false);
+        assert.deepEqual(cfg.tools, []);
+        assert.equal(cfg.sandbox, undefined);
+        assert.equal(cfg.mcpServers, undefined);
+      }
+    });
+  }
+});
+
+test('materializeHarnessConfig: rejects path traversal in skill names and files', () => {
+  withTempDir(dir => {
+    assert.throws(
+      () => materializeHarnessConfig({
+        harness: 'pi',
+        targetDir: dir,
+        template: {
+          instructions: 'hi',
+          skills: [{ name: '../escape', content: 'bad' }],
+          endpoints: { model: 'http://127.0.0.1:4100/v1' },
+        },
+      }),
+      /Invalid skill name/,
+    );
+
+    assert.throws(
+      () => materializeHarnessConfig({
+        harness: 'agy',
+        targetDir: dir,
+        template: {
+          instructions: 'hi',
+          skills: [{ name: 'good', files: { '../../escape.txt': 'bad' } }],
+          endpoints: { model: 'http://127.0.0.1:4100/v1' },
+        },
+      }),
+      /path traversal/i,
+    );
+  });
+});

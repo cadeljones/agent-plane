@@ -80,6 +80,16 @@ jobs:
           node-version: "22"
       - run: (cd harnesses/pi && node --test sandbox.test.mjs)
 
+  adapter:
+    name: Harness Adapter Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test harnesses/adapter/test/adapter.integration.test.mjs
+
   e2e:
     name: Control Plane E2E
     runs-on: ubuntu-latest
