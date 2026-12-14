@@ -14,6 +14,8 @@ Rails.application.routes.draw do
     end
     resources :connections, param: :name, only: %i[index create] do
       post :revoke, on: :member
+      post "oauth/start", action: :oauth_start, on: :member
+      post "oauth/callback", action: :oauth_callback, on: :member
     end
     resources :routes, controller: :model_routes, param: :name, only: %i[index create] do
       post :revoke, on: :member
@@ -22,6 +24,9 @@ Rails.application.routes.draw do
     post "stand_ins", to: "stand_ins#create"
     post "stand_ins/egress", to: "stand_ins#egress"
     post "stand_ins/:sandbox_id/revoke", to: "stand_ins#revoke", constraints: {sandbox_id: /[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/}
+    post "mcp/tokens", to: "mcp#create_token"
+    post "mcp/tokens/:session_id/revoke", to: "mcp#revoke_session", constraints: {session_id: /[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/}
+    post "mcp/authorize", to: "mcp#authorize"
   end
   post "/v1/sandboxes", to: "sandboxes#create"
   post "/v1/sandboxes/:id/:operation", to: "sandboxes#lifecycle",

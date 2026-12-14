@@ -1,6 +1,8 @@
 class ConnectionsController < ActionController::API
   MAX_BODY_BYTES = 32_768
   CREATE_KEYS = %w[name compartment kind service metadata secret].freeze
+  OAUTH_START_KEYS = %w[redirect_uri scope].freeze
+  OAUTH_CALLBACK_KEYS = %w[code state redirect_uri].freeze
 
   before_action :authenticate_dispatcher
 
@@ -66,6 +68,75 @@ class ConnectionsController < ActionController::API
     render json: connection.to_api_hash
   end
 
+  def oauth_start
+    payload = read_json(allow_empty: true)
+    return unless payload
+
+    return refuse("invalid_request", 400) unless (payload.keys - OAUTH_START_KEYS).empty?
+    if payload.key?("redirect_uri") && !payload["redirect_uri"].nil? && !payload["redirect_uri"].is_a?(String)
+      return refuse("invalid_request", 400)
+    end
+    if payload.key?("scope") && !payload["scope"].nil? && !payload["scope"].is_a?(String) && !payload["scope"].is_a?(Array)
+      return refuse("invalid_request", 400)
+    end
+
+    name = request.path_parameters.fetch(:name)
+    connection = Connection.resolve!(name: name, compartment: @settings.compartment)
+    result = OauthConnectionManager.start!(
+      connection,
+      redirect_uri: payload["redirect_uri"],
+      scope: payload["scope"]
+    )
+    Rails.logger.info("connection oauth started name=#{connection.name} compartment=#{connection.compartment}")
+    render json: {
+      authorization_url: result.fetch(:authorization_url),
+      state: result.fetch(:state)
+    }
+  rescue Connection::NotFound
+    refuse("unknown_connection", 404)
+  rescue OauthConnectionManager::ConfigurationError
+    refuse("invalid_oauth_configuration", 422)
+  rescue Connection::DecryptionError
+    refuse("secret_decryption_failed", 500)
+  end
+
+  def oauth_callback
+    payload = read_json
+    return unless payload
+
+    return refuse("invalid_request", 400) unless (payload.keys - OAUTH_CALLBACK_KEYS).empty?
+    %w[code state].each do |field|
+      return refuse("invalid_request", 400) unless payload[field].is_a?(String) && !payload[field].strip.empty?
+    end
+    if payload.key?("redirect_uri") && !payload["redirect_uri"].nil? && !payload["redirect_uri"].is_a?(String)
+      return refuse("invalid_request", 400)
+    end
+
+    name = request.path_parameters.fetch(:name)
+    connection = Connection.resolve!(name: name, compartment: @settings.compartment)
+    result = OauthConnectionManager.callback!(
+      connection,
+      code: payload["code"],
+      state: payload["state"],
+      redirect_uri: payload["redirect_uri"]
+    )
+    Rails.logger.info("connection oauth connected name=#{connection.name} compartment=#{connection.compartment}")
+    render json: connection.to_api_hash.merge(
+      "oauth_status" => result.fetch(:status),
+      "expires_at" => result[:expires_at]
+    )
+  rescue Connection::NotFound
+    refuse("unknown_connection", 404)
+  rescue OauthConnectionManager::InvalidState
+    refuse("invalid_oauth_state", 400)
+  rescue OauthConnectionManager::ConfigurationError
+    refuse("invalid_oauth_configuration", 422)
+  rescue OauthConnectionManager::OauthError
+    refuse("oauth_exchange_failed", 502)
+  rescue Connection::DecryptionError
+    refuse("secret_decryption_failed", 500)
+  end
+
   private
 
   def authenticate_dispatcher
@@ -78,13 +149,22 @@ class ConnectionsController < ActionController::API
     refuse("unauthorized", 401)
   end
 
-  def read_json
-    unless request.media_type == "application/json" && request.query_string.empty?
+  def read_json(allow_empty: false)
+    unless request.query_string.empty?
       refuse("invalid_request", 400)
       return nil
     end
 
     body = request.body.read(MAX_BODY_BYTES + 1)
+    if allow_empty && (body.nil? || body.empty?)
+      return {}
+    end
+
+    unless request.media_type == "application/json"
+      refuse("invalid_request", 400)
+      return nil
+    end
+
     if body.nil? || body.bytesize > MAX_BODY_BYTES
       refuse("invalid_request", 400)
       return nil
