@@ -59,15 +59,19 @@ class InferenceStream
     @settings = settings
     @provider = InferenceCall.provider_for!(settings, call.harness_id, call.route, call.model_id)
     @events = SizedQueue.new(4)
-    @parser = InferenceEvents.new(call.route)
+    @parser = InferenceEvents.new(call.route, wire_protocol: @provider.wire_protocol, model: @provider.model)
     @outcome = "interrupted"
   end
 
   def harness_id = @call.harness_id
 
   def open(data)
-    data["model"] = @provider.model
-    data["stream_options"] = {"include_usage" => true} if @call.route == "chat/completions"
+    if @provider.wire_protocol == :codex_responses
+      data = translate_codex_responses_request(data)
+    else
+      data["model"] = @provider.model
+      data["stream_options"] = {"include_usage" => true} if @call.route == "chat/completions"
+    end
     @worker = Thread.new { receive(data) }
     @first = @events.pop
     return true if @first
@@ -131,6 +135,139 @@ class InferenceStream
     remaining = @expires_at - Time.now.to_f
     raise Revoked unless remaining.positive?
     [remaining, 2].min
+  end
+
+  def translate_codex_responses_request(data)
+    instructions_parts = []
+    input = []
+
+    Array(data["messages"]).each do |msg|
+      next unless msg.is_a?(Hash)
+      role = msg["role"].to_s
+      content = msg["content"]
+
+      case role
+      when "system", "developer"
+        text = extract_message_text(content)
+        instructions_parts << text unless text.empty?
+      when "user"
+        parts = convert_user_content_parts(content)
+        input << {"role" => "user", "content" => parts}
+      when "assistant"
+        text_parts = convert_assistant_content_parts(content)
+        input << {"type" => "message", "role" => "assistant", "content" => text_parts} unless text_parts.empty?
+        Array(msg["tool_calls"]).each do |tc|
+          next unless tc.is_a?(Hash)
+          fn = tc["function"].is_a?(Hash) ? tc["function"] : {}
+          args = fn["arguments"]
+          input << {
+            "type" => "function_call",
+            "call_id" => tc["id"].to_s,
+            "name" => fn["name"].to_s,
+            "arguments" => args.is_a?(String) ? args : JSON.generate(args || {})
+          }
+        end
+      when "tool"
+        input << {
+          "type" => "function_call_output",
+          "call_id" => msg["tool_call_id"].to_s,
+          "output" => extract_message_text(content)
+        }
+      end
+    end
+
+    instructions = instructions_parts.empty? ? "You are a helpful assistant." : instructions_parts.join("\n\n")
+    payload = {
+      "model" => @provider.model,
+      "instructions" => instructions,
+      "input" => input,
+      "store" => false,
+      "stream" => true
+    }
+
+    if data["tools"].is_a?(Array) && !data["tools"].empty?
+      payload["tools"] = data["tools"].map do |tool|
+        if tool.is_a?(Hash) && tool["type"] == "function" && tool["function"].is_a?(Hash)
+          fn = tool["function"]
+          converted = {"type" => "function", "name" => fn["name"]}
+          converted["description"] = fn["description"] if fn.key?("description")
+          converted["parameters"] = fn["parameters"] if fn.key?("parameters")
+          converted["strict"] = fn["strict"] if fn.key?("strict")
+          converted
+        else
+          tool
+        end
+      end
+    end
+
+    unless data["tool_choice"].nil?
+      tc = data["tool_choice"]
+      payload["tool_choice"] = if tc.is_a?(Hash) && tc["type"] == "function" && tc["function"].is_a?(Hash)
+        {"type" => "function", "name" => tc["function"]["name"]}
+      else
+        tc
+      end
+    end
+
+    payload
+  end
+
+  def extract_message_text(content)
+    case content
+    when String
+      content
+    when Array
+      content.filter_map do |part|
+        if part.is_a?(String)
+          part
+        elsif part.is_a?(Hash) && part["text"].is_a?(String)
+          part["text"]
+        end
+      end.join("\n")
+    else
+      ""
+    end
+  end
+
+  def convert_user_content_parts(content)
+    case content
+    when String
+      [{"type" => "input_text", "text" => content}]
+    when Array
+      parts = content.filter_map do |part|
+        if part.is_a?(String)
+          {"type" => "input_text", "text" => part}
+        elsif part.is_a?(Hash)
+          case part["type"]
+          when "text", "input_text"
+            {"type" => "input_text", "text" => part["text"].to_s}
+          when "image_url"
+            url = part["image_url"].is_a?(Hash) ? part["image_url"]["url"] : part["image_url"]
+            {"type" => "input_image", "image_url" => url} if url.is_a?(String)
+          end
+        end
+      end
+      parts.empty? ? [{"type" => "input_text", "text" => ""}] : parts
+    else
+      [{"type" => "input_text", "text" => ""}]
+    end
+  end
+
+  def convert_assistant_content_parts(content)
+    case content
+    when String
+      content.empty? ? [] : [{"type" => "output_text", "text" => content}]
+    when Array
+      content.filter_map do |part|
+        if part.is_a?(String) && !part.empty?
+          {"type" => "output_text", "text" => part}
+        elsif part.is_a?(Hash) && part["text"].is_a?(String) && !part["text"].empty?
+          {"type" => "output_text", "text" => part["text"]}
+        end
+      end
+    else
+      []
+    end
   end
 
   def receive(data)
