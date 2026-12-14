@@ -1,0 +1,954 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde_yaml_ng::{Mapping, Value as YamlValue};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+
+const MCP_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct DoctorOptions<'a> {
+    pub catalog: Option<&'a Path>,
+    pub mcp_url: Option<&'a str>,
+    pub mcp_token: Option<&'a str>,
+}
+
+impl<'a> DoctorOptions<'a> {
+    pub fn parse(args: &'a [String]) -> Result<Self> {
+        let mut catalog: Option<&'a Path> = None;
+        let mut mcp_url: Option<&'a str> = None;
+        let mut mcp_token: Option<&'a str> = None;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--catalog" => {
+                    ensure!(catalog.is_none(), "duplicate --catalog flag");
+                    let value = args
+                        .get(i + 1)
+                        .context("--catalog requires a directory path")?;
+                    catalog = Some(Path::new(value));
+                    i += 2;
+                }
+                "--mcp-url" => {
+                    ensure!(mcp_url.is_none(), "duplicate --mcp-url flag");
+                    let value = args.get(i + 1).context("--mcp-url requires a URL")?;
+                    ensure!(
+                        value.starts_with("http://") || value.starts_with("https://"),
+                        "--mcp-url must start with http:// or https://"
+                    );
+                    mcp_url = Some(value.as_str());
+                    i += 2;
+                }
+                "--mcp-token" => {
+                    ensure!(mcp_token.is_none(), "duplicate --mcp-token flag");
+                    let value = args.get(i + 1).context("--mcp-token requires a token")?;
+                    ensure!(!value.trim().is_empty(), "--mcp-token cannot be empty");
+                    mcp_token = Some(value.as_str());
+                    i += 2;
+                }
+                other => bail!("unknown doctor option: {other}"),
+            }
+        }
+
+        Ok(Self {
+            catalog,
+            mcp_url,
+            mcp_token,
+        })
+    }
+}
+
+pub enum PlanFormat {
+    Json,
+    Yaml,
+}
+
+pub struct CredentialPlanOptions<'a> {
+    pub template: &'a str,
+    pub catalog: Option<&'a Path>,
+    pub format: PlanFormat,
+}
+
+impl<'a> CredentialPlanOptions<'a> {
+    pub fn parse(template: &'a str, rest: &'a [String]) -> Result<Self> {
+        ensure!(
+            !template.trim().is_empty(),
+            "template name or path is required"
+        );
+        let mut catalog: Option<&'a Path> = None;
+        let mut format = PlanFormat::Json;
+        let mut format_seen = false;
+
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--catalog" => {
+                    ensure!(catalog.is_none(), "duplicate --catalog flag");
+                    let value = rest
+                        .get(i + 1)
+                        .context("--catalog requires a directory path")?;
+                    catalog = Some(Path::new(value));
+                    i += 2;
+                }
+                "--format" => {
+                    ensure!(!format_seen, "duplicate --format flag");
+                    let value = rest
+                        .get(i + 1)
+                        .context("--format requires json or yaml")?;
+                    format = match value.as_str() {
+                        "json" => PlanFormat::Json,
+                        "yaml" | "yml" => PlanFormat::Yaml,
+                        other => bail!("unsupported --format: {other} (expected json or yaml)"),
+                    };
+                    format_seen = true;
+                    i += 2;
+                }
+                other => bail!("unknown credential plan option: {other}"),
+            }
+        }
+
+        Ok(Self {
+            template,
+            catalog,
+            format,
+        })
+    }
+}
+
+#[derive(Default)]
+struct DoctorReport {
+    templates_checked: usize,
+    projects_checked: usize,
+    routes_checked: usize,
+    live_mcp_tools: Option<usize>,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+}
+
+struct DeclaredMcpTools {
+    template_name: String,
+    toolkit: String,
+    tools: Vec<String>,
+}
+
+pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
+    let catalog_dir = opts.catalog.unwrap_or_else(|| Path::new("."));
+    ensure!(
+        catalog_dir.is_dir(),
+        "catalog directory does not exist: {}",
+        catalog_dir.display()
+    );
+
+    let mut report = DoctorReport::default();
+    let mut template_names = BTreeSet::new();
+    let mut declared_mcp_tools: Vec<DeclaredMcpTools> = Vec::new();
+
+    // 1. Validate templates/*.yml and templates/*.yaml
+    let templates_dir = catalog_dir.join("templates");
+    if templates_dir.is_dir() {
+        let mut files = collect_yaml_files(&templates_dir)?;
+        files.sort();
+        for path in files {
+            report.templates_checked += 1;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_owned();
+            match load_yaml_file(&path) {
+                Ok(doc) => {
+                    validate_template(
+                        &path,
+                        &stem,
+                        &doc,
+                        &mut template_names,
+                        &mut declared_mcp_tools,
+                        &mut report.errors,
+                    );
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("{}: invalid YAML ({err})", path.display()));
+                }
+            }
+        }
+    }
+
+    // 2. Validate routes.yml if present
+    let routes_path = catalog_dir.join("routes.yml");
+    if routes_path.exists() {
+        match load_yaml_file(&routes_path) {
+            Ok(doc) => validate_routes(&routes_path, &doc, &mut report),
+            Err(err) => report
+                .errors
+                .push(format!("{}: invalid YAML ({err})", routes_path.display())),
+        }
+    }
+
+    // 3. Validate projects.yml if present
+    let projects_path = catalog_dir.join("projects.yml");
+    if projects_path.exists() {
+        match load_yaml_file(&projects_path) {
+            Ok(doc) => validate_projects(&projects_path, &doc, &template_names, &mut report),
+            Err(err) => report
+                .errors
+                .push(format!("{}: invalid YAML ({err})", projects_path.display())),
+        }
+    }
+
+    // 4. Validate optional connections.yml / credentials.yml for unscoped static tokens
+    for name in ["connections.yml", "credentials.yml"] {
+        let path = catalog_dir.join(name);
+        if path.exists() {
+            match load_yaml_file(&path) {
+                Ok(doc) => check_unscoped_connections(&path, &doc, &mut report.errors),
+                Err(err) => report
+                    .errors
+                    .push(format!("{}: invalid YAML ({err})", path.display())),
+            }
+        }
+    }
+
+    // 5. Optional live MCP tools/list verification
+    if let Some(mcp_url) = opts.mcp_url {
+        match fetch_live_mcp_tools(mcp_url, opts.mcp_token) {
+            Ok(live_tools) => {
+                report.live_mcp_tools = Some(live_tools.len());
+                for decl in &declared_mcp_tools {
+                    for tool_pattern in &decl.tools {
+                        if !tool_exists_on_server(tool_pattern, &live_tools) {
+                            report.errors.push(format!(
+                                "template '{}' toolkit '{}': MCP tool '{}' not found on live server",
+                                decl.template_name, decl.toolkit, tool_pattern
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("MCP tools/list check failed for {mcp_url}: {err}"));
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Checked {} templates, {} projects, {} routes",
+        report.templates_checked, report.projects_checked, report.routes_checked
+    ));
+    if let Some(count) = report.live_mcp_tools {
+        out.push_str(&format!(", {count} live MCP tools"));
+    }
+    out.push('\n');
+
+    for warning in &report.warnings {
+        out.push_str(&format!("WARN: {warning}\n"));
+    }
+    for error in &report.errors {
+        out.push_str(&format!("ERROR: {error}\n"));
+    }
+
+    if report.errors.is_empty() {
+        out.push_str("Doctor OK\n");
+        write_stdout(&out)?;
+        Ok(ExitCode::SUCCESS)
+    } else {
+        out.push_str(&format!(
+            "Doctor failed with {} error(s)\n",
+            report.errors.len()
+        ));
+        write_stdout(&out)?;
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+#[derive(Serialize)]
+struct CredentialPlan {
+    template: String,
+    providers: BTreeMap<String, ProviderPermissionBlock>,
+    mcp: BTreeMap<String, McpToolkitScaffold>,
+}
+
+#[derive(Default, Serialize)]
+struct ProviderPermissionBlock {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    connections: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repositories: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    permissions: BTreeMap<String, String>,
+}
+
+#[derive(Default, Serialize)]
+struct McpToolkitScaffold {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<String>,
+    granted: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    requestable: Vec<String>,
+}
+
+pub fn run_credential_plan(opts: CredentialPlanOptions<'_>) -> Result<ExitCode> {
+    let template_path = resolve_template_path(opts.template, opts.catalog)?;
+    let doc = load_yaml_file(&template_path)
+        .with_context(|| format!("reading template {}", template_path.display()))?;
+    let mapping = doc
+        .as_mapping()
+        .context("template YAML root must be a mapping")?;
+
+    let template_name = yaml_str(mapping, "name")
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            template_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(opts.template)
+                .to_owned()
+        });
+
+    let mut gh_connections = BTreeSet::new();
+    let mut gh_repos = BTreeSet::new();
+    let mut gh_perms: BTreeMap<String, String> = BTreeMap::new();
+    let mut mcp_map: BTreeMap<String, McpToolkitScaffold> = BTreeMap::new();
+
+    // Collect template-level repository slugs as fallback for repo-scoped grants.
+    let mut template_repos = BTreeSet::new();
+    if let Some(repos) = yaml_seq(mapping, "repositories") {
+        for item in repos {
+            if let Some(s) = item.as_str() {
+                if let Some(slug) = extract_github_slug(s) {
+                    template_repos.insert(slug);
+                }
+            } else if let Some(m) = item.as_mapping()
+                && let Some(url) = yaml_str(m, "url")
+                && let Some(slug) = extract_github_slug(url)
+            {
+                template_repos.insert(slug);
+            }
+        }
+    }
+
+    // 1. Parse structured `grants:` mapping (spec/6_capabilities.md shape)
+    if let Some(grants_map) = yaml_mapping(mapping, "grants") {
+        if let Some(env_map) = yaml_mapping(grants_map, "env") {
+            for (var_key, var_val) in env_map {
+                let Some(entry) = var_val.as_mapping() else {
+                    continue;
+                };
+                let var_name = var_key.as_str().unwrap_or("");
+                let is_github = var_name == "GH_TOKEN"
+                    || var_name == "GITHUB_TOKEN"
+                    || yaml_str(entry, "provider") == Some("github")
+                    || yaml_str(entry, "capability") == Some("github")
+                    || yaml_str(entry, "connection")
+                        .is_some_and(|c| c.to_ascii_lowercase().contains("github"))
+                    || yaml_seq(entry, "repositories").is_some();
+
+                if is_github {
+                    if let Some(conn) = yaml_str(entry, "connection") {
+                        gh_connections.insert(conn.to_owned());
+                    }
+                    if let Some(repos) = yaml_seq(entry, "repositories") {
+                        for r in repos.iter().filter_map(YamlValue::as_str) {
+                            gh_repos.insert(r.to_owned());
+                        }
+                    }
+                    if let Some(perms) = yaml_mapping(entry, "permissions") {
+                        for (k, v) in perms {
+                            if let (Some(pk), Some(pv)) = (k.as_str(), v.as_str()) {
+                                merge_github_permission(&mut gh_perms, pk, pv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(mcp_grants) = yaml_mapping(grants_map, "mcp") {
+            for (tk_key, tk_val) in mcp_grants {
+                let Some(toolkit) = tk_key.as_str() else {
+                    continue;
+                };
+                let Some(entry) = tk_val.as_mapping() else {
+                    continue;
+                };
+                let connection = yaml_str(entry, "connection").map(str::to_owned);
+                let granted = yaml_string_list(entry, "granted");
+                let requestable = yaml_string_list(entry, "requestable");
+                mcp_map.insert(
+                    toolkit.to_owned(),
+                    McpToolkitScaffold {
+                        connection,
+                        granted,
+                        requestable,
+                    },
+                );
+            }
+        }
+    }
+
+    // 2. Parse list-form `grants:` and `sandbox_grants:` (agent-plane-catalog shape)
+    for key in ["grants", "sandbox_grants"] {
+        if let Some(list) = yaml_seq(mapping, key) {
+            for item in list {
+                let Some(entry) = item.as_mapping() else {
+                    continue;
+                };
+                let Some(cap) = yaml_str(entry, "capability") else {
+                    continue;
+                };
+                let actions = yaml_string_list(entry, "actions");
+                let resources = yaml_string_list(entry, "resources");
+
+                if cap == "github" || cap == "git" {
+                    if let Some(conn) = yaml_str(entry, "connection") {
+                        gh_connections.insert(conn.to_owned());
+                    }
+                    let mut added_repo = false;
+                    for res in &resources {
+                        if res != "*" {
+                            gh_repos.insert(res.clone());
+                            added_repo = true;
+                        }
+                    }
+                    if !added_repo {
+                        for slug in &template_repos {
+                            gh_repos.insert(slug.clone());
+                        }
+                    }
+                    if actions.is_empty() && yaml_str(entry, "delivery") == Some("stand_in") {
+                        merge_github_permission(&mut gh_perms, "contents", "write");
+                        if cap == "github" {
+                            merge_github_permission(&mut gh_perms, "pull_requests", "write");
+                        }
+                    } else {
+                        for action in &actions {
+                            match action.as_str() {
+                                "read" | "fetch" => {
+                                    merge_github_permission(&mut gh_perms, "contents", "read");
+                                }
+                                "write" | "push" | "push_branch" => {
+                                    merge_github_permission(&mut gh_perms, "contents", "write");
+                                }
+                                "open_pr" | "pr" | "pull_requests" => {
+                                    merge_github_permission(
+                                        &mut gh_perms,
+                                        "pull_requests",
+                                        "write",
+                                    );
+                                }
+                                "comment" | "issues" => {
+                                    merge_github_permission(&mut gh_perms, "issues", "write");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if key == "grants" {
+                    let scaffold = mcp_map.entry(cap.to_owned()).or_default();
+                    if scaffold.connection.is_none() {
+                        scaffold.connection = yaml_str(entry, "connection").map(str::to_owned);
+                    }
+                    for action in actions {
+                        let tool_hint = format!("{action}_*");
+                        if !scaffold.granted.contains(&tool_hint) {
+                            scaffold.granted.push(tool_hint);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut providers = BTreeMap::new();
+    if !gh_connections.is_empty() || !gh_repos.is_empty() || !gh_perms.is_empty() {
+        providers.insert(
+            "github".to_owned(),
+            ProviderPermissionBlock {
+                connections: gh_connections.into_iter().collect(),
+                repositories: gh_repos.into_iter().collect(),
+                permissions: gh_perms,
+            },
+        );
+    }
+
+    let plan = CredentialPlan {
+        template: template_name,
+        providers,
+        mcp: mcp_map,
+    };
+
+    let rendered = match opts.format {
+        PlanFormat::Json => format!("{}\n", serde_json::to_string_pretty(&plan)?),
+        PlanFormat::Yaml => serde_yaml_ng::to_string(&plan)?,
+    };
+    write_stdout(&rendered)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_template_path(template: &str, catalog: Option<&Path>) -> Result<PathBuf> {
+    let direct = PathBuf::from(template);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let root = catalog.unwrap_or_else(|| Path::new("."));
+    for ext in ["yml", "yaml"] {
+        let candidate = root.join("templates").join(format!("{template}.{ext}"));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "template '{}' not found under {}",
+        template,
+        root.join("templates").display()
+    );
+}
+
+fn validate_template(
+    path: &Path,
+    stem: &str,
+    doc: &YamlValue,
+    template_names: &mut BTreeSet<String>,
+    declared_mcp_tools: &mut Vec<DeclaredMcpTools>,
+    errors: &mut Vec<String>,
+) {
+    let Some(mapping) = doc.as_mapping() else {
+        errors.push(format!(
+            "{}: template root must be a YAML mapping",
+            path.display()
+        ));
+        return;
+    };
+
+    let template_name = match yaml_str(mapping, "name") {
+        Some(name) if !name.trim().is_empty() => {
+            template_names.insert(name.to_owned());
+            name.to_owned()
+        }
+        _ => {
+            errors.push(format!(
+                "{}: template missing non-empty 'name' field",
+                path.display()
+            ));
+            stem.to_owned()
+        }
+    };
+
+    // Check structured `grants:` mapping
+    if let Some(grants_map) = yaml_mapping(mapping, "grants") {
+        if let Some(env_map) = yaml_mapping(grants_map, "env") {
+            for (var_key, var_val) in env_map {
+                let var_name = var_key.as_str().unwrap_or("<non-string>");
+                let Some(entry) = var_val.as_mapping() else {
+                    errors.push(format!(
+                        "{}: grants.env.{} must be a mapping",
+                        path.display(),
+                        var_name
+                    ));
+                    continue;
+                };
+                if entry.contains_key(YamlValue::String("requestable".to_owned())) {
+                    errors.push(format!(
+                        "{}: grants.env.{} cannot declare 'requestable' (sandbox identities cannot file access requests)",
+                        path.display(),
+                        var_name
+                    ));
+                }
+                if is_unscoped_static_token(entry) {
+                    errors.push(format!(
+                        "{}: grants.env.{} uses an unscoped static token (must specify repositories/scopes/permissions or move to MCP gateway)",
+                        path.display(),
+                        var_name
+                    ));
+                }
+            }
+        }
+
+        if let Some(mcp_map) = yaml_mapping(grants_map, "mcp") {
+            for (tk_key, tk_val) in mcp_map {
+                let Some(toolkit) = tk_key.as_str() else {
+                    continue;
+                };
+                let Some(entry) = tk_val.as_mapping() else {
+                    errors.push(format!(
+                        "{}: grants.mcp.{} must be a mapping",
+                        path.display(),
+                        toolkit
+                    ));
+                    continue;
+                };
+                let mut tools = yaml_string_list(entry, "granted");
+                tools.extend(yaml_string_list(entry, "requestable"));
+                if !tools.is_empty() {
+                    declared_mcp_tools.push(DeclaredMcpTools {
+                        template_name: template_name.clone(),
+                        toolkit: toolkit.to_owned(),
+                        tools,
+                    });
+                }
+            }
+        }
+    }
+
+    // Check list-form `sandbox_grants:` for unscoped static tokens
+    if let Some(sandbox_grants) = yaml_seq(mapping, "sandbox_grants") {
+        for (idx, item) in sandbox_grants.iter().enumerate() {
+            if let Some(entry) = item.as_mapping()
+                && is_unscoped_static_token(entry)
+            {
+                let cap = yaml_str(entry, "capability").unwrap_or("unknown");
+                errors.push(format!(
+                    "{}: sandbox_grants[{}] ({}) uses an unscoped static token",
+                    path.display(),
+                    idx,
+                    cap
+                ));
+            }
+        }
+    }
+}
+
+fn validate_routes(path: &Path, doc: &YamlValue, report: &mut DoctorReport) {
+    let Some(mapping) = doc.as_mapping() else {
+        report
+            .errors
+            .push(format!("{}: routes.yml must be a YAML mapping", path.display()));
+        return;
+    };
+
+    for (key, val) in mapping {
+        report.routes_checked += 1;
+        let name = key.as_str().unwrap_or("<non-string>");
+        let Some(route) = val.as_mapping() else {
+            report
+                .errors
+                .push(format!("{}: route '{}' must be a mapping", path.display(), name));
+            continue;
+        };
+        if yaml_str(route, "provider").is_none() && yaml_str(route, "inference_provider").is_none() {
+            report.errors.push(format!(
+                "{}: route '{}' missing 'provider' or 'inference_provider'",
+                path.display(),
+                name
+            ));
+        }
+    }
+}
+
+fn validate_projects(
+    path: &Path,
+    doc: &YamlValue,
+    template_names: &BTreeSet<String>,
+    report: &mut DoctorReport,
+) {
+    let Some(mapping) = doc.as_mapping() else {
+        report.errors.push(format!(
+            "{}: projects.yml must be a YAML mapping",
+            path.display()
+        ));
+        return;
+    };
+
+    if let Some(default_tpl) = yaml_str(mapping, "default_template")
+        && !template_names.is_empty()
+        && !template_names.contains(default_tpl)
+    {
+        report.errors.push(format!(
+            "{}: default_template '{}' not found in templates/",
+            path.display(),
+            default_tpl
+        ));
+    }
+
+    if let Some(projects) = yaml_seq(mapping, "projects") {
+        for (idx, item) in projects.iter().enumerate() {
+            report.projects_checked += 1;
+            let Some(proj) = item.as_mapping() else {
+                report.errors.push(format!(
+                    "{}: projects[{}] must be a mapping",
+                    path.display(),
+                    idx
+                ));
+                continue;
+            };
+            let proj_name = yaml_str(proj, "name").unwrap_or("<unnamed>");
+            if yaml_str(proj, "name").is_none() {
+                report.errors.push(format!(
+                    "{}: projects[{}] missing 'name'",
+                    path.display(),
+                    idx
+                ));
+            }
+            if let Some(tpl) = yaml_str(proj, "default_template")
+                && !template_names.is_empty()
+                && !template_names.contains(tpl)
+            {
+                report.errors.push(format!(
+                    "{}: project '{}' references unknown default_template '{}'",
+                    path.display(),
+                    proj_name,
+                    tpl
+                ));
+            }
+        }
+    }
+}
+
+fn check_unscoped_connections(path: &Path, doc: &YamlValue, errors: &mut Vec<String>) {
+    if let Some(mapping) = doc.as_mapping() {
+        for (key, val) in mapping {
+            let name = key.as_str().unwrap_or("<unknown>");
+            if let Some(entry) = val.as_mapping()
+                && is_unscoped_static_token(entry)
+            {
+                errors.push(format!(
+                    "{}: connection '{}' is an unscoped static token",
+                    path.display(),
+                    name
+                ));
+            }
+        }
+    } else if let Some(seq) = doc.as_sequence() {
+        for (idx, item) in seq.iter().enumerate() {
+            if let Some(entry) = item.as_mapping()
+                && is_unscoped_static_token(entry)
+            {
+                let name = yaml_str(entry, "name").unwrap_or("unknown");
+                errors.push(format!(
+                    "{}: entry[{}] '{}' is an unscoped static token",
+                    path.display(),
+                    idx,
+                    name
+                ));
+            }
+        }
+    }
+}
+
+fn is_unscoped_static_token(entry: &Mapping) -> bool {
+    let is_static = yaml_str(entry, "kind") == Some("static_token")
+        || yaml_str(entry, "delivery") == Some("static_token")
+        || entry
+            .get(YamlValue::String("unscoped".to_owned()))
+            .and_then(YamlValue::as_bool)
+            == Some(true);
+
+    if !is_static {
+        return false;
+    }
+
+    let has_repos = yaml_seq(entry, "repositories").is_some_and(|s| !s.is_empty())
+        || yaml_str(entry, "repository").is_some_and(|s| !s.trim().is_empty());
+    let has_scopes = yaml_seq(entry, "scopes").is_some_and(|s| !s.is_empty())
+        || yaml_str(entry, "scope").is_some_and(|s| !s.trim().is_empty());
+    let has_permissions = yaml_mapping(entry, "permissions").is_some_and(|m| !m.is_empty());
+    let has_narrow_resources = yaml_seq(entry, "resources")
+        .is_some_and(|s| !s.is_empty() && !s.iter().any(|v| v.as_str() == Some("*")));
+
+    !(has_repos || has_scopes || has_permissions || has_narrow_resources)
+}
+
+fn fetch_live_mcp_tools(mcp_url: &str, mcp_token: Option<&str>) -> Result<BTreeSet<String>> {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(MCP_HTTP_TIMEOUT)
+        .build()
+        .context("building HTTP client")?;
+
+    let mut req = client
+        .post(mcp_url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
+
+    if let Some(token) = mcp_token {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+
+    let resp = req.send().context("sending MCP tools/list request")?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let body = resp.text().context("reading MCP tools/list response")?;
+    ensure!(status.is_success(), "server returned HTTP {status}");
+
+    let json_payload = if content_type.contains("text/event-stream") {
+        extract_sse_json_payload(&body)
+            .context("no JSON-RPC data frame found in SSE tools/list response")?
+    } else {
+        body
+    };
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_payload).context("parsing MCP tools/list JSON")?;
+    let tools = parsed
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .context("MCP tools/list response missing result.tools array")?;
+
+    let mut names = BTreeSet::new();
+    for tool in tools {
+        if let Some(name) = tool.get("name").and_then(|n| n.as_str())
+            && !name.trim().is_empty()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+fn extract_sse_json_payload(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            let trimmed = rest.trim();
+            if trimmed.starts_with('{') {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn tool_exists_on_server(pattern: &str, live_tools: &BTreeSet<String>) -> bool {
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return live_tools.contains(pattern);
+    }
+    live_tools.iter().any(|name| glob_match(pattern, name))
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = text.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = si;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            si = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn merge_github_permission(perms: &mut BTreeMap<String, String>, key: &str, level: &str) {
+    let rank = |lvl: &str| match lvl {
+        "admin" => 3,
+        "write" => 2,
+        "read" => 1,
+        _ => 0,
+    };
+    match perms.get(key) {
+        Some(existing) if rank(existing) >= rank(level) => {}
+        _ => {
+            perms.insert(key.to_owned(), level.to_owned());
+        }
+    }
+}
+
+fn extract_github_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        let mut parts = rest.split('/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        if !owner.is_empty() && !repo.is_empty() {
+            return Some(format!("{owner}/{repo}"));
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        let mut parts = rest.split('/');
+        let owner = parts.next()?;
+        let repo = parts.next()?;
+        if !owner.is_empty() && !repo.is_empty() {
+            return Some(format!("{owner}/{repo}"));
+        }
+    }
+    None
+}
+
+fn collect_yaml_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file()
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("yml" | "yaml")
+            )
+        {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn load_yaml_file(path: &Path) -> Result<YamlValue> {
+    let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed: YamlValue =
+        serde_yaml_ng::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(parsed)
+}
+
+fn yaml_str<'a>(map: &'a Mapping, key: &str) -> Option<&'a str> {
+    map.get(YamlValue::String(key.to_owned()))
+        .and_then(YamlValue::as_str)
+}
+
+fn yaml_seq<'a>(map: &'a Mapping, key: &str) -> Option<&'a Vec<YamlValue>> {
+    map.get(YamlValue::String(key.to_owned()))
+        .and_then(YamlValue::as_sequence)
+}
+
+fn yaml_mapping<'a>(map: &'a Mapping, key: &str) -> Option<&'a Mapping> {
+    map.get(YamlValue::String(key.to_owned()))
+        .and_then(YamlValue::as_mapping)
+}
+
+fn yaml_string_list(map: &Mapping, key: &str) -> Vec<String> {
+    yaml_seq(map, key)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(YamlValue::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_stdout(output: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(output.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
+}

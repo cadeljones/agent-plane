@@ -10,6 +10,7 @@ use std::{
 use crate::client::{
     ClientHome, Dispatcher, REQUEST_LIMIT, read_response, valid_repository, write_output,
 };
+use crate::doctor;
 
 const ROUTES_PATH: &str = "/v1/routes";
 const CONNECTIONS_PATH: &str = "/v1/connections";
@@ -35,6 +36,7 @@ pub struct AddRoute<'a> {
 
 pub enum CredentialCommand<'a> {
     Add(AddCredential<'a>),
+    Plan(doctor::CredentialPlanOptions<'a>),
 }
 
 pub struct AddCredential<'a> {
@@ -159,9 +161,12 @@ impl<'a> CredentialCommand<'a> {
     pub fn parse(args: &'a [String]) -> Result<Self> {
         let [sub, name, rest @ ..] = args else {
             bail!(
-                "expected: ap credential add <name> --capability <cap> [--repo owner/repo] --stdin"
+                "expected: ap credential add <name> --capability <cap> [--repo owner/repo] --stdin | ap credential plan <template> [--catalog <dir>]"
             );
         };
+        if sub == "plan" {
+            return Ok(Self::Plan(doctor::CredentialPlanOptions::parse(name, rest)?));
+        }
         ensure!(sub == "add", "unknown credential subcommand: {sub}");
         ensure!(
             valid_slug(name),
@@ -365,6 +370,10 @@ pub fn list_routes(home: &Path, uid: u32) -> Result<ExitCode> {
 }
 
 pub fn run_credential(home: &Path, uid: u32, command: CredentialCommand<'_>) -> Result<ExitCode> {
+    if let CredentialCommand::Plan(plan) = command {
+        return doctor::run_credential_plan(plan);
+    }
+
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
     let api_url = config
@@ -374,6 +383,7 @@ pub fn run_credential(home: &Path, uid: u32, command: CredentialCommand<'_>) -> 
     let api = Dispatcher::open_url(&home, api_url)?;
 
     match command {
+        CredentialCommand::Plan(_) => unreachable!(),
         CredentialCommand::Add(cred) => {
             let secret = read_secret_from_stdin("credential")?;
             let metadata = match cred.repo {
