@@ -57,6 +57,8 @@ struct Config {
     nomad: bool,
     #[serde(default)]
     mcp_gateway_url: Option<String>,
+    #[serde(default)]
+    broker_url: Option<String>,
 }
 
 impl Config {
@@ -370,7 +372,15 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             && config
                 .mcp_gateway_url
                 .as_deref()
-                .is_none_or(|url| url.starts_with("http://") || url.starts_with("unix:///")),
+                .is_none_or(|url| url.starts_with("http://") || url.starts_with("unix:///"))
+            && config
+                .broker_url
+                .as_deref()
+                .is_none_or(|url| {
+                    url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("unix:///")
+                }),
         "invalid runtime configuration"
     );
     let mode = args.next();
