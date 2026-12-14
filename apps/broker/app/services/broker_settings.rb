@@ -150,6 +150,17 @@ class BrokerSettings
     raise LaunchAuthorization::Invalid
   end
 
+  def authorized_compartment?(candidate)
+    return false unless candidate.is_a?(String) && !candidate.strip.empty?
+    return true if candidate == @compartment
+    current_catalog = catalog
+    return false unless current_catalog
+
+    current_catalog.projects.values.any? { |p| p.compartment == candidate } ||
+      current_catalog.project_rules.any? { |r| r.compartment == candidate } ||
+      current_catalog.templates.values.any? { |t| t.allowed_compartments.include?(candidate) }
+  end
+
   def db_routes_for_compartment(compartment)
     return nil unless ActiveRecord::Base.connection.data_source_exists?("model_routes")
 
