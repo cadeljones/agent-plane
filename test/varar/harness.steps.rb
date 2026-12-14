@@ -80,9 +80,10 @@ module HarnessSteps
         "Without a sandbox endpoint the adapter omits shell and workspace tools; it never falls back to local execution.",
         "Without a toolkit it exposes no MCP tools."
       ],
-      status: :someday,
+      status: :implemented,
+      files: ["harnesses/adapter/config_layout.mjs", "harnesses/adapter/test/adapter.integration.test.mjs"],
       tags: [:every_harness],
-      note: "Needs adapter-level tool gating for sandbox-less sessions and toolkit-less MCP omission."
+      note: "Harness adapter omits MCP config when no toolkits are granted and omits sandbox tools for sandbox-less sessions."
     ),
     Rule.new(
       id: "HARNESS-SANDBOX-ENDPOINT-TOOLS",
@@ -101,8 +102,9 @@ module HarnessSteps
       sentences: [
         "**The MCP gateway,** for upstream tools under the session's grants (including web search and scheduling tools when granted by the template)."
       ],
-      status: :someday,
-      note: "Needs MCP gateway and template-granted toolkit wiring."
+      status: :implemented,
+      files: ["harnesses/adapter/config_layout.mjs", "harnesses/adapter/test/adapter.integration.test.mjs"],
+      note: "materializeHarnessConfig wires template-granted MCP toolkit URLs and Bearer tokens into pi, claude, codex, and agy configs."
     ),
     Rule.new(
       id: "HARNESS-IDENTITY-ISOLATED-FROM-SANDBOX",

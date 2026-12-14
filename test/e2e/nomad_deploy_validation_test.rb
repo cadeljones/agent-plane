@@ -47,7 +47,7 @@ class NomadDeployValidationTest < Minitest::Test
       assert_match(/datacenters\s*=\s*\["dc1"\]/, content, "#{filename} must target dc1 datacenter")
       assert_match(/driver\s*=\s*"docker"/, content, "#{filename} must use docker driver")
       assert_match(/attribute\s*=\s*"\$\{meta\.ap_role\}"/, content, "#{filename} must constrain to control-plane")
-      assert_match(/value\s*=\s*"work"/, content, "#{filename} must constrain vm_role = work")
+      assert_match(/value\s*=\s*"control-plane"/, content, "#{filename} must constrain ap_role = control-plane")
 
       update_block = extract_block(content, "update")
       refute_nil update_block, "#{filename} must declare an update stanza"

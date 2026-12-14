@@ -75,8 +75,9 @@ module SecuritySteps
       sentences: [
         "A session's grants, and each sandbox's grants, reach only their own compartment."
       ],
-      status: :someday,
-      note: "Needs multi-compartment template catalog and broker enforcement."
+      status: :implemented,
+      files: ["apps/broker/app/services/harness_launch.rb", "apps/broker/app/services/sandbox_launch.rb", "apps/broker/test/integration/compartment_isolation_test.rb", "apps/dispatcher/test/integration/compartment_isolation_test.rb"],
+      note: "Strict per-compartment isolation enforced across templates, connections, stand-ins, MCP tokens, sessions, and resumes."
     ),
     Rule.new(
       id: "SEC-P08-SANDBOX-ISOLATED-IDENTITY",
