@@ -156,7 +156,8 @@ class OauthConnectionManager
   def authorization_header!(now: Time.current)
     token = access_token!(now: now)
     token_type = parse_secret_payload["token_type"].presence || "Bearer"
-    "#{token_type} #{token}"
+    scheme = token_type.casecmp("bearer").zero? ? "Bearer" : token_type
+    "#{scheme} #{token}"
   end
 
   private
