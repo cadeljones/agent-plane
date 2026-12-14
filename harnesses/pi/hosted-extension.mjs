@@ -12,7 +12,7 @@ const toolDescriptions = {
   bash: 'Run a shell command in the remote sandbox.',
 };
 
-export function hostedExtension(config, token, CustomEditor) {
+export function hostedExtension(config, token, CustomEditor, { mcpClient, mcpTools = [] } = {}) {
   const callSandbox = config.sandbox ? createSandboxClient(token) : undefined;
   return pi => {
     const fetch = globalThis.fetch;
@@ -84,30 +84,67 @@ export function hostedExtension(config, token, CustomEditor) {
       } };
     });
 
-    if (!callSandbox) return;
-    for (const [tool, fields] of Object.entries(sandboxToolFields)) {
-      pi.registerTool({
-        name: tool,
-        label: `Sandbox ${tool}`,
-        description: toolDescriptions[tool],
-        parameters: {
-          type: 'object',
-          properties: Object.fromEntries(fields.map(field => [field, { type: 'string' }])),
-          required: fields,
-          additionalProperties: false,
-        },
-        executionMode: 'sequential',
-        async execute(_id, args, signal) {
-          const result = await callSandbox(tool, args, signal);
-          if (result.exit_code !== 0) {
-            throw new Error(`Sandbox ${tool} exited with code ${result.exit_code}\n${shellOutput(result)}`);
-          }
-          return {
-            content: [{ type: 'text', text: tool === 'read' ? result.stdout : shellOutput(result) }],
-            details: {},
-          };
-        },
-      });
+    if (callSandbox) {
+      for (const [tool, fields] of Object.entries(sandboxToolFields)) {
+        pi.registerTool({
+          name: tool,
+          label: `Sandbox ${tool}`,
+          description: toolDescriptions[tool],
+          parameters: {
+            type: 'object',
+            properties: Object.fromEntries(fields.map(field => [field, { type: 'string' }])),
+            required: fields,
+            additionalProperties: false,
+          },
+          executionMode: 'sequential',
+          async execute(_id, args, signal) {
+            const result = await callSandbox(tool, args, signal);
+            if (result.exit_code !== 0) {
+              throw new Error(`Sandbox ${tool} exited with code ${result.exit_code}\n${shellOutput(result)}`);
+            }
+            return {
+              content: [{ type: 'text', text: tool === 'read' ? result.stdout : shellOutput(result) }],
+              details: {},
+            };
+          },
+        });
+      }
+    }
+
+    if (mcpClient) {
+      for (const tool of mcpTools) {
+        pi.registerTool({
+          name: tool.registeredName,
+          label: `MCP ${tool.server}:${tool.toolName}`,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          executionMode: 'sequential',
+          async execute(_id, args, signal) {
+            return mcpClient.callTool(tool.server, tool.toolName, args, signal);
+          },
+        });
+      }
+      if (mcpTools.length === 0) {
+        pi.registerTool({
+          name: 'call_mcp_tool',
+          label: 'MCP call_mcp_tool',
+          description: `Call an MCP tool on one of the configured MCP servers (${mcpClient.endpoints.join(', ')}).`,
+          parameters: {
+            type: 'object',
+            properties: {
+              server: { type: 'string', description: 'MCP server name' },
+              name: { type: 'string', description: 'MCP tool name' },
+              arguments: { type: 'object', description: 'Tool arguments' },
+            },
+            required: ['name'],
+            additionalProperties: false,
+          },
+          executionMode: 'sequential',
+          async execute(_id, args, signal) {
+            return mcpClient.callTool(args.server, args.name, args.arguments, signal);
+          },
+        });
+      }
     }
   };
 }
