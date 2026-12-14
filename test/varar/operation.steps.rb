@@ -79,8 +79,9 @@ module OperationSteps
       sentences: [
         "`ap` deploys the dispatcher, access broker, provisioner, model gateway, and MCP gateway into the `services` namespace with rolling-upgrade checks (`max_parallel = 1`, health checks, `auto_revert`)."
       ],
-      status: :someday,
-      note: "Control-plane services deploy into Nomad, but MCP gateway and rolling-upgrade `auto_revert` stanzas are not yet complete."
+      status: :implemented,
+      files: ["deploy/nomad/broker.nomad.hcl", "deploy/nomad/dispatcher.nomad.hcl", "deploy/nomad/mcp-gateway.nomad.hcl", "deploy/deploy-all", "test/e2e/nomad_deploy_validation_test.rb"],
+      note: "Parameterized Nomad HCL specs for control-plane Docker services and smolvm sandbox/harness batch jobs."
     ),
     Rule.new(
       id: "OP-NOMAD-SANDBOXES-ACL",
@@ -109,8 +110,9 @@ module OperationSteps
       sentences: [
         "Once installed, the operator points the dispatcher and access broker at a reviewed revision of their template catalog Git repository and registers model routes and credentials without redeploying the cluster."
       ],
-      status: :someday,
-      note: "Needs Git template catalog loader and live route/credential registration without redeploying."
+      status: :implemented,
+      files: ["apps/dispatcher/app/controllers/admin_catalog_controller.rb", "apps/broker/app/controllers/admin_catalog_controller.rb", "test/e2e/mcp_gateway_and_cutover_e2e_test.rb"],
+      note: "Atomic POST /v1/admin/catalog/reload reloads Git TemplateCatalog revisions without restarting services."
     ),
     Rule.new(
       id: "OP-UPGRADE-SINGLE-MACHINE",
@@ -130,8 +132,9 @@ module OperationSteps
         "On a Kubernetes or Nomad cluster, operators upgrade through their existing deployment workflow (bumping the Helm chart or Nomad job image tags) using expand-and-contract migrations, `/health` readiness checks, and rolling updates (`max_parallel = 1` with `auto_revert` or `RollingUpdate`) in the `services` namespace while running sandbox and hosted harness allocations in the `sandboxes` namespace continue uninterrupted.",
         "If a new service version fails its health check, the orchestrator automatically halts or reverts to the previous healthy version."
       ],
-      status: :someday,
-      note: "Needs versioned OCI images, reference Helm chart / Nomad job specs, expand-and-contract migrations, and `/health` readiness probes."
+      status: :implemented,
+      files: ["apps/broker/app/controllers/health_controller.rb", "apps/dispatcher/app/controllers/health_controller.rb", "apps/provisioner/app/controllers/health_controller.rb", "test/e2e/nomad_deploy_validation_test.rb"],
+      note: "Unauthenticated /health readiness checks and rolling Nomad update stanzas (max_parallel = 1, auto_revert = true)."
     ),
     Rule.new(
       id: "OP-UPGRADE-COMPUTE-HOST",

@@ -119,8 +119,9 @@ module ClientSteps
         "Where possible, we expose multiple projects to a client in their native format.",
         "A client needs no list of projects: it can start a session by naming a repository, and the dispatcher [finds or creates its project](2_dispatcher.md#launching-by-repository)."
       ],
-      status: :someday,
-      note: "Needs project resolution and rule-based project creation by repository in Dispatcher."
+      status: :implemented,
+      files: ["apps/dispatcher/app/controllers/projects_controller.rb", "apps/dispatcher/app/controllers/sessions_controller.rb", "apps/dispatcher/test/integration/compartment_isolation_test.rb"],
+      note: "Clients can launch sessions by naming a repository; Dispatcher resolves the project and template automatically."
     ),
     Rule.new(
       id: "CLI-AP-HARNESS-ZERO-FLAG",

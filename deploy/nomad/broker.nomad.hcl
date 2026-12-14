@@ -13,7 +13,7 @@ variable "image" {
 
 variable "nomad_addr" {
   type        = string
-  default     = "https://100.117.23.108:4646"
+  default     = "https://nomad.internal:4646"
   description = "Nomad server HTTPS API endpoint over Tailscale IPv4"
 }
 

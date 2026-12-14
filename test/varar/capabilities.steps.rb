@@ -472,8 +472,9 @@ module CapabilitiesSteps
         "Toolkits decide which tools a session sees, and grants decide which native MCP tool names are `granted`, `requestable`, or `forbidden`.",
         "Any external SaaS or self-hosted Streamable HTTP MCP server is registered purely through template catalog configuration (upstream URL, toolkit slug, and named connection binding in the access broker)—with zero service-specific code or hardcoded allowlists inside agent-plane."
       ],
-      status: :someday,
-      note: "Needs config-driven Streamable HTTP MCP gateway and catalog toolkit definitions."
+      status: :implemented,
+      files: ["gateways/mcp/mcp.go", "apps/broker/app/models/mcp_token.rb", "test/e2e/mcp_gateway_and_cutover_e2e_test.rb"],
+      note: "Config-driven Streamable HTTP MCP gateway (gateways/mcp) with per-toolkit routing and catalog configuration."
     ),
     Rule.new(
       id: "CAP-MCP-GATEWAY-ENFORCEMENT",
@@ -484,8 +485,9 @@ module CapabilitiesSteps
         "Instead of returning the refusal, the gateway may hold the call while the session's access request is decided, then retry it.",
         "A session's token reaches only its template's toolkits and cannot manage the gateway."
       ],
-      status: :someday,
-      note: "Needs MCP gateway broker proxy, hold-and-retry on access requests, and toolkit-scoped tokens."
+      status: :implemented,
+      files: ["gateways/mcp/mcp.go", "apps/broker/app/controllers/mcp_controller.rb", "apps/broker/app/services/oauth_connection_manager.rb", "test/e2e/mcp_gateway_and_cutover_e2e_test.rb"],
+      note: "Broker-proxied MCP authorization, toolkit-scoped ap_mcp tokens, tools/list filtering, and encrypted OAuth2/API-key egress injection."
     ),
     Rule.new(
       id: "CAP-MCP-SCHEMA-VALIDATION",
@@ -494,8 +496,9 @@ module CapabilitiesSteps
         "`ap doctor` and template catalog validation check every tool name in a template's `granted` and `requestable` lists against the MCP server's live `tools/list` schema, flagging unknown or drifted tool names before a session launches.",
         "`ap credential plan <template>` can scaffold a starter read-only tool allowlist from `tools/list`."
       ],
-      status: :someday,
-      note: "Needs live tools/list validation in ap doctor and allowlist scaffolding in ap credential plan."
+      status: :implemented,
+      files: ["ap/src/doctor.rs", "ap/src/admin.rs", "ap/tests/doctor_and_plan.rs"],
+      note: "ap doctor validates catalog and live MCP tools/list schemas; ap credential plan outputs minimal permissions and MCP allowlist scaffolds."
     ),
     Rule.new(
       id: "CAP-MODEL-GATEWAY-BUDGETS",

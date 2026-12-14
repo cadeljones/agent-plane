@@ -156,8 +156,9 @@ module DispatcherSteps
         "The dispatcher creates a project from that rule, in the rule's compartment, with the rule's inference policy and default template, and keeps it in the project list.",
         "A repository that matches no rule is refused, so a repository never reaches a compartment that an operator did not choose for it."
       ],
-      status: :someday,
-      note: "Needs repository-to-project matching, rule-based project creation, and unmatched-repo refusal."
+      status: :implemented,
+      files: ["apps/dispatcher/app/controllers/projects_controller.rb", "apps/dispatcher/app/services/template_catalog.rb", "apps/dispatcher/test/integration/compartment_isolation_test.rb"],
+      note: "Dispatcher resolves repositories against declared projects and project_rules and refuses unmatched repositories fail-closed."
     ),
     Rule.new(
       id: "DISP-LAUNCH-RESOLVE-TEMPLATE",
@@ -166,8 +167,9 @@ module DispatcherSteps
         "**Template.** The launch's template if it names one, otherwise the project's default template.",
         "The usual rules still apply: the template must be allowed in the project's compartment."
       ],
-      status: :someday,
-      note: "Needs template resolution and compartment allowlist enforcement."
+      status: :implemented,
+      files: ["apps/dispatcher/app/services/template_catalog.rb", "apps/dispatcher/app/services/hosted_launch.rb", "apps/dispatcher/test/integration/compartment_isolation_test.rb"],
+      note: "Template resolution enforces allowed_compartments and allowed_projects allowlists across dispatcher and broker."
     ),
     Rule.new(
       id: "DISP-LAUNCH-RESOLVE-MODEL-ROUTE",
