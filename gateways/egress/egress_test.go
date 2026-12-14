@@ -399,3 +399,42 @@ func TestDoesNotFollowUpstreamRedirects(t *testing.T) {
 		t.Fatalf("proxy must not follow redirects with credentials")
 	}
 }
+
+func TestHealthEndpoint(t *testing.T) {
+	h, err := egress.NewHandler(egress.Config{
+		BrokerURL:   "http://127.0.0.1:4060",
+		BrokerToken: "broker-egress-service-token-0123456789abcdef",
+		Logger:      log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	proxy := httptest.NewServer(h)
+	defer proxy.Close()
+
+	resp, err := http.Get(proxy.URL + "/health")
+	if err != nil {
+		t.Fatalf("GET /health: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+	var payload map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode health JSON: %v", err)
+	}
+	if payload["status"] != "ok" {
+		t.Fatalf("expected status=ok, got %v", payload)
+	}
+
+	postResp, err := http.Post(proxy.URL+"/health", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /health: %v", err)
+	}
+	defer postResp.Body.Close()
+	if postResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected POST /health without auth to be 403, got %d", postResp.StatusCode)
+	}
+}

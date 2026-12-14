@@ -11,7 +11,7 @@ class BrokerSettings
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
   attr_reader :preview_token, :host_key, :models, :gateway_token, :inference, :request_limit, :egress_token, :route_env
-  attr_reader :broker_id, :project, :compartment, :policy_revision, :repository, :catalog,
+  attr_reader :broker_id, :project, :compartment, :repository, :catalog_path,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key, :nomad_dispatch
 
@@ -80,8 +80,14 @@ class BrokerSettings
     @lease_key = read_key(env, "BROKER_LEASE_PRIVATE_KEY_FILE", private_key: true)
     raise ArgumentError, "Operator and lease keys must differ" if @operator_key.public_to_der == @lease_key.public_to_der
     if env.key?("BROKER_CATALOG_PATH")
-      @catalog = TemplateCatalog.load(required(env, "BROKER_CATALOG_PATH"), revision: @policy_revision)
+      @catalog_path = required(env, "BROKER_CATALOG_PATH")
+      loaded_catalog = TemplateCatalog.load(@catalog_path, revision: @policy_revision)
     end
+    @catalog_lock = Mutex.new
+    @catalog_state = {
+      catalog: loaded_catalog,
+      policy_revision: loaded_catalog ? loaded_catalog.resolved_revision : @policy_revision
+    }
     @route_env = env.each_with_object({}) do |(key, value), acc|
       next unless key.is_a?(String) && value.is_a?(String)
       if key.start_with?("BROKER_ROUTE_") || key.end_with?("_API_KEY", "_API_KEY_FILE", "_OAUTH_TOKEN", "_OAUTH_TOKEN_FILE", "_UPSTREAM_URL")
@@ -90,20 +96,47 @@ class BrokerSettings
     end.freeze
   end
 
+  def catalog
+    @catalog_state[:catalog]
+  end
+
+  def policy_revision
+    @catalog_state[:policy_revision]
+  end
+
+  def reload_catalog!(revision: nil)
+    raise TemplateCatalog::InvalidCatalog, "Catalog path is not configured" unless @catalog_path
+
+    current = catalog
+    target = if revision.nil? || revision.to_s.strip.empty?
+      current&.git? ? "HEAD" : policy_revision
+    else
+      revision.to_s.strip
+    end
+
+    loaded = TemplateCatalog.load(@catalog_path, revision: target)
+    @catalog_lock.synchronize do
+      @catalog_state[:catalog] = loaded
+      @catalog_state[:policy_revision] = loaded.resolved_revision
+    end
+    loaded
+  end
+
   def authorize_catalog_binding!(project:, compartment:, policy_revision:, repository:, template: nil, harness: nil, model_id: nil, thinking_level: nil)
-    unless @catalog
-      unless [project, compartment, policy_revision, repository] == [@project, @compartment, @policy_revision, @repository] && template.nil?
+    current_catalog = catalog
+    unless current_catalog
+      unless [project, compartment, policy_revision, repository] == [@project, @compartment, self.policy_revision, @repository] && template.nil?
         raise LaunchAuthorization::Invalid
       end
       return nil
     end
 
-    unless @catalog.current_revision?(policy_revision)
-      raise TemplateCatalog::SupersededRevision if @catalog.superseded_revision?(policy_revision)
+    unless current_catalog.current_revision?(policy_revision)
+      raise TemplateCatalog::SupersededRevision if current_catalog.superseded_revision?(policy_revision)
       raise LaunchAuthorization::Invalid
     end
 
-    @catalog.verify_binding!(
+    current_catalog.verify_binding!(
       project: project,
       compartment: compartment,
       repository: repository,

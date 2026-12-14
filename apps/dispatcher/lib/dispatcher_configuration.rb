@@ -8,7 +8,7 @@ class DispatcherConfiguration
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
   REPOSITORY = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9_.-]{1,100}\z/
 
-  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :launch_bindings, :operator_public_key, :catalog,
+  attr_reader :pane_socket, :broker_token, :broker_uri, :broker_socket, :operator_public_key, :catalog_path,
     :harness_bridge_cmd, :adapter_bin
 
   def initialize(env)
@@ -35,13 +35,49 @@ class DispatcherConfiguration
     end
     @operator_public_key = read_operator_key(required(env, "DISPATCHER_OPERATOR_PUBLIC_KEY_FILE"))
     if env.key?("DISPATCHER_CATALOG_PATH")
-      @catalog = TemplateCatalog.load(required(env, "DISPATCHER_CATALOG_PATH"),
+      @catalog_path = required(env, "DISPATCHER_CATALOG_PATH")
+      loaded_catalog = TemplateCatalog.load(@catalog_path,
         revision: @launch_bindings.fetch("policy_revision"))
     end
+    @catalog_lock = Mutex.new
+    @catalog_state = {
+      catalog: loaded_catalog,
+      launch_bindings: if loaded_catalog
+        @launch_bindings.merge("policy_revision" => loaded_catalog.resolved_revision).freeze
+      else
+        @launch_bindings
+      end
+    }
     @harness_bridge_cmd = optional(env, "DISPATCHER_HARNESS_BRIDGE_CMD")
     @adapter_bin = optional(env, "DISPATCHER_ADAPTER_BIN") ||
       File.expand_path("../../../harnesses/adapter/bin/ap-adapter.mjs", __dir__).freeze
     freeze
+  end
+
+  def catalog
+    @catalog_state[:catalog]
+  end
+
+  def launch_bindings
+    @catalog_state[:launch_bindings]
+  end
+
+  def reload_catalog!(revision: nil)
+    raise TemplateCatalog::InvalidCatalog, "Catalog path is not configured" unless @catalog_path
+
+    current = catalog
+    target = if revision.nil? || revision.to_s.strip.empty?
+      current&.git? ? "HEAD" : launch_bindings.fetch("policy_revision")
+    else
+      revision.to_s.strip
+    end
+
+    loaded = TemplateCatalog.load(@catalog_path, revision: target)
+    @catalog_lock.synchronize do
+      @catalog_state[:catalog] = loaded
+      @catalog_state[:launch_bindings] = @launch_bindings.merge("policy_revision" => loaded.resolved_revision).freeze
+    end
+    loaded
   end
 
   def broker_id = launch_bindings.fetch("aud")

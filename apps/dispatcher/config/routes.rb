@@ -1,5 +1,8 @@
 Rails.application.routes.draw do
+  get "/health", to: "health#show", format: false
+
   scope "/v1", format: false do
+    post "admin/catalog/reload", to: "admin_catalog#reload"
     post "harnesses/:id/workspace", to: "workspace_demands#create", constraints: {id: /[0-9a-f]{32}/}
 
     get "workspaces", to: "sandboxes#workspaces"
