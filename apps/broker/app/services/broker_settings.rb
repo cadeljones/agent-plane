@@ -10,7 +10,7 @@ class BrokerSettings
   LEASE_RANGE = 1..3600
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 
-  attr_reader :preview_token, :host_key, :models, :gateway_token, :inference, :request_limit, :egress_token
+  attr_reader :preview_token, :host_key, :models, :gateway_token, :inference, :request_limit, :egress_token, :route_env
   attr_reader :broker_id, :project, :compartment, :policy_revision, :repository, :catalog,
     :max_cpus, :max_memory_mib, :max_lease_seconds, :dispatcher_token,
     :provisioner_token, :provisioner_uri, :runtime_id, :operator_key, :lease_key, :nomad_dispatch
@@ -82,6 +82,12 @@ class BrokerSettings
     if env.key?("BROKER_CATALOG_PATH")
       @catalog = TemplateCatalog.load(required(env, "BROKER_CATALOG_PATH"), revision: @policy_revision)
     end
+    @route_env = env.each_with_object({}) do |(key, value), acc|
+      next unless key.is_a?(String) && value.is_a?(String)
+      if key.start_with?("BROKER_ROUTE_") || key.end_with?("_API_KEY", "_API_KEY_FILE", "_OAUTH_TOKEN", "_OAUTH_TOKEN_FILE", "_UPSTREAM_URL")
+        acc[key.dup.freeze] = value.dup.freeze
+      end
+    end.freeze
   end
 
   def authorize_catalog_binding!(project:, compartment:, policy_revision:, repository:, template: nil, harness: nil, model_id: nil, thinking_level: nil)

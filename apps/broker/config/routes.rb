@@ -5,6 +5,7 @@ Rails.application.routes.draw do
       post :pulse, on: :collection, controller: :preview_pulses
     end
     post "inference/exchange", to: "inference#exchange"
+    post "inference/resolve", to: "inference#resolve"
     post "inference/chat/completions", to: "inference#chat"
     post "inference/messages", to: "inference#messages"
     resources :harnesses, only: %i[create show], constraints: {id: /[a-f0-9]{32}/} do

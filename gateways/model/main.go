@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/speedshop/agent-plane/gateways/model/routing"
 )
 
 const (
@@ -64,12 +66,27 @@ type exchange struct {
 	Limit   int64  `json:"request_limit"`
 }
 
+func brokerSocketPath() string {
+	if sock := strings.TrimSpace(os.Getenv("GATEWAY_BROKER_SOCKET")); sock != "" {
+		return sock
+	}
+	return "/tmp/broker.sock"
+}
+
+func brokerInferenceBaseURL() string {
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("GATEWAY_BROKER_URL")), "/"); base != "" {
+		return base + "/v1/inference/"
+	}
+	return broker
+}
+
 func client(unix bool) *http.Client {
 	t := &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 16384, DisableKeepAlives: true, ResponseHeaderTimeout: 120 * time.Second}
-	if unix {
+	if unix && strings.TrimSpace(os.Getenv("GATEWAY_BROKER_URL")) == "" {
+		sockPath := brokerSocketPath()
 		t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", "/tmp/broker.sock")
+			return d.DialContext(ctx, "unix", sockPath)
 		}
 	}
 	return &http.Client{Transport: t, Timeout: 245 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -189,7 +206,7 @@ func (g *gateway) authorize(ctx context.Context, id, route, model, signed string
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	reply, err := post(ctx, g.upstream, broker+"exchange", data, g.token, nil)
+	reply, err := post(ctx, g.upstream, brokerInferenceBaseURL()+"exchange", data, g.token, nil)
 	if err != nil {
 		return grant, 502
 	}
@@ -284,7 +301,7 @@ func (g *gateway) egress(p protocol) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		response, err := post(r.Context(), g.upstream, broker+p.route, data, g.token, map[string]string{"X-Agent-Plane-Ticket": ticket})
+		response, err := post(r.Context(), g.upstream, brokerInferenceBaseURL()+p.route, data, g.token, map[string]string{"X-Agent-Plane-Ticket": ticket})
 		stream(w, response, err, p, func() bool {
 			call.completed.Store(true)
 			return true
@@ -307,8 +324,18 @@ func run() error {
 		return errors.New("invalid gateway token")
 	}
 	ingress, egress := http.NewServeMux(), http.NewServeMux()
+	routeCfg := routing.ConfigFromEnv(g.token)
+	if routeCfg.BrokerURL == "" && routeCfg.BrokerSocket == "" {
+		routeCfg.BrokerSocket = brokerSocketPath()
+		routeCfg.BrokerURL = "http://localhost"
+	}
+	dynamicRouter, err := routing.NewHandler(routeCfg)
+	if err != nil {
+		return err
+	}
 	for _, p := range []protocol{{"chat/completions", "openai"}, {"messages", "anthropic"}} {
 		ingress.HandleFunc("POST /v1/harnesses/{id}/"+p.route, g.ingress(p))
+		ingress.Handle("POST /v1/route/"+p.route, dynamicRouter)
 		egress.HandleFunc("POST /v1/"+p.route, g.egress(p))
 	}
 	ingress.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
