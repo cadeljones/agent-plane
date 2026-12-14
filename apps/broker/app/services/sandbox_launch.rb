@@ -94,7 +94,6 @@ class SandboxLaunch
       end
 
       launch.authorize!(@settings, now)
-      ComputeCapacity.check!(@settings, now, launch.cpus, launch.memory_mib)
 
       sandbox_id = SecureRandom.hex(16)
       workspace_id = workspace_for(launch, sandbox_id)
