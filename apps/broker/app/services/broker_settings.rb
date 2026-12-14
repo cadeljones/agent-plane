@@ -61,7 +61,7 @@ class BrokerSettings
         @inference[route] = InferenceRoute.new(route, required(env, "#{prefix}_URL"), required(env, "#{prefix}_MODEL"),
           key_file: env["#{prefix}_API_KEY_FILE"])
       end
-      raise ArgumentError, "Missing inference route" if @inference.empty?
+      raise ArgumentError, "Missing inference route" if @inference.empty? && !env.key?("BROKER_CATALOG_PATH")
     end
     @inference.freeze
     if env.key?("BROKER_PREVIEW_TOKEN")
