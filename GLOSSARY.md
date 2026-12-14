@@ -122,7 +122,7 @@ A person who starts sessions through clients and decides access requests. One te
 
 **Project**
 
-A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, inference policy, default template, setup and resume scripts, and the template its snapshots are built with; projects are managed by the dispatcher. A project is declared in the template catalog or created from a project rule.
+A unit of work—usually one repository—that sessions belong to. Every project belongs to one compartment and carries its own repositories, inference policy, default template, setup, services, and resume configuration, and the template its snapshots are built with; projects are managed by the dispatcher. A project is declared in the template catalog or created from a project rule.
 
 **Project rule**
 

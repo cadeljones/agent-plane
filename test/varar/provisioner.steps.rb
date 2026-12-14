@@ -24,7 +24,7 @@ module ProvisionerSteps
       spec: "spec/3_provisioner.md#provisioner",
       sentences: [
         "**Sandbox compute.** Choose a qualifying compute surface, start the requested runtime with the sandbox's own identity and prepare its workspace.",
-        "Start from the project's newest snapshot for that runtime, check out the requested refs through the sandbox's git grant, rerun setup if any commit differs and run resume.",
+        "Start from the project's newest snapshot for that runtime, check out the requested refs through the sandbox's git grant, rerun setup if any commit differs, start any declared services, and run resume.",
         "Run any requested command and report its state and output.",
         "Return an endpoint if a harness needs access.",
         "Release the sandbox according to the requested lifetime, not on every command exit."
@@ -60,7 +60,7 @@ module ProvisionerSteps
       spec: "spec/3_provisioner.md#provisioner",
       sentences: [
         "It stops, suspends, wakes, and deletes sandboxes and hosted harnesses independently and releases their resources.",
-        "Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface with no live identity on disk (without stopping an attached hosted harness); waking opens a fresh sandbox identity, starts the sandbox from its saved disk, runs the project's resume script, and reopens the sandbox endpoint.",
+        "Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface with no live identity on disk (without stopping an attached hosted harness); waking opens a fresh sandbox identity, starts the sandbox from its saved disk, starts any declared services, runs the project's resume script, and reopens the sandbox endpoint.",
         "A hosted harness stops on its own idle threshold once no client is attached, closing its session identity and keeping its conversation state until woken or archived."
       ],
       status: :someday,
@@ -81,13 +81,16 @@ module ProvisionerSteps
       id: "PROV-SNAPSHOT-SCRIPTS",
       spec: "spec/3_provisioner.md#snapshots",
       sentences: [
-        "A project names two optional scripts, by default `.agents/setup` and `.agents/resume` in its primary repository, or overrides them in its project configuration:",
+        "A project names up to three optional workspace files, by default `.agents/setup`, `.agents/services.yaml`, and `.agents/resume` in its primary repository, or overrides them in its project configuration:",
         "**Setup** does finite, repeatable work for a fresh workspace: installing dependencies, building, migrating, seeding.",
         "It must be safe to run again on a workspace it already prepared.",
-        "**Resume** does what a disk cannot keep, every time a sandbox starts from a snapshot or wakes: starting databases and dev servers, and anything that needs the sandbox's own identity."
+        "**Services** declaratively defines long-running background processes—such as databases, dev servers, and workers—that stay alive and inspectable across sandbox start and wake.",
+        "On Linux sandboxes, the runtime backs these declarations with a standard Linux process supervisor inside the sandbox so agents and operators inspect and restart them with standard tools rather than a custom CLI.",
+        "Services carry no per-service secret injection and open no automatic previews; sandboxes use their existing brokered grants and previews remain explicitly requested on demand.",
+        "**Resume** does imperative work a disk cannot keep, every time a sandbox starts from a snapshot or wakes, such as anything that needs the sandbox's own identity."
       ],
       status: :someday,
-      note: "Needs `.agents/setup` and `.agents/resume` (plus project config overrides) execution on snapshot build and sandbox start/wake."
+      note: "Needs `.agents/setup`, `.agents/services.yaml` (backed by a standard Linux supervisor), and `.agents/resume` (plus project config overrides) execution on snapshot build and sandbox start/wake."
     ),
     Rule.new(
       id: "PROV-SNAPSHOT-BUILD",

@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/3_provisioner.md",
-  "sourceHash": "fnv1a:80bae5f4",
+  "sourceHash": "fnv1a:67a8dc0f",
   "examples": [
     {
       "name": "Provisioner",
@@ -21,35 +21,36 @@
         14,
         16,
         17,
-        19,
-        21
+        18,
+        20,
+        22
       ]
     },
     {
       "name": "Compute surfaces and placement",
       "status": "passed",
       "lines": [
-        25
+        26
       ]
     },
     {
       "name": "Nomad compute surface",
       "status": "passed",
       "lines": [
-        31,
         32,
-        33
+        33,
+        34
       ]
     },
     {
       "name": "Per-request placement and overflow",
       "status": "passed",
       "lines": [
-        37,
-        39,
+        38,
         40,
         41,
-        43
+        42,
+        44
       ]
     }
   ]
