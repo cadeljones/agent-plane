@@ -28,8 +28,8 @@ class CatalogRevisionTest < PlacementsTest
 
   test "broker independently authorizes declared projects, rule-derived repos, and scratch at current reviewed revision" do
     # Declared project
-    submit(launch({"project" => "peopleforce/web", "compartment" => "peopleforce",
-      "repository" => "peopleforce/web", "policy_revision" => @rev2}))
+    submit(launch({"project" => "acme/web", "compartment" => "acme",
+      "repository" => "acme/web", "policy_revision" => @rev2}))
     assert_response :success
     sandbox_id = response.parsed_body.fetch("sandbox_id")
     get "/v1/sandboxes/#{sandbox_id}", headers: headers
@@ -48,13 +48,13 @@ class CatalogRevisionTest < PlacementsTest
 
   test "broker refuses superseded catalog revision with 409 and unknown revision with 403" do
     # Superseded revision (rev1 is a valid older commit in the git repo, but broker is pinned to rev2)
-    submit(launch({"project" => "peopleforce/web", "compartment" => "peopleforce",
-      "repository" => "peopleforce/web", "policy_revision" => @rev1}))
+    submit(launch({"project" => "acme/web", "compartment" => "acme",
+      "repository" => "acme/web", "policy_revision" => @rev1}))
     assert_error 409, "catalog_revision_superseded"
 
     # Unknown revision (never existed in git repo)
-    submit(launch({"project" => "peopleforce/web", "compartment" => "peopleforce",
-      "repository" => "peopleforce/web", "policy_revision" => "a" * 40}))
+    submit(launch({"project" => "acme/web", "compartment" => "acme",
+      "repository" => "acme/web", "policy_revision" => "a" * 40}))
     assert_error 403, "launch_not_authorized"
   end
 
@@ -65,7 +65,7 @@ class CatalogRevisionTest < PlacementsTest
     assert_error 403, "launch_not_authorized"
 
     # Wrong repository for declared project
-    submit(launch({"project" => "peopleforce/web", "compartment" => "peopleforce",
+    submit(launch({"project" => "acme/web", "compartment" => "acme",
       "repository" => "speedshop/new-tool", "policy_revision" => @rev2}))
     assert_error 403, "launch_not_authorized"
 
@@ -183,11 +183,11 @@ class CatalogRevisionTest < PlacementsTest
           inference_policy: unrestricted
           default_template: github
       projects:
-        - name: peopleforce/web
-          compartment: peopleforce
+        - name: acme/web
+          compartment: acme
           inference_policy: usa-no-train
           repositories:
-            - url: https://github.com/peopleforce/web.git
+            - url: https://github.com/acme/web.git
           default_template: github
         - name: scratch
           compartment: personal

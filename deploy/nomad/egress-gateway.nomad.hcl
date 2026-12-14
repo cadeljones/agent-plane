@@ -2,12 +2,12 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
 #   - Fail-closed HTTP stand-in credential-swap proxy; exchanges stand-in tokens with Broker.
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane/egress-gateway:latest"
+  default     = "ghcr.io/example/agent-plane/egress-gateway:latest"
   description = "Egress Gateway container image (pin to @sha256 digest in production)"
 }
 
@@ -19,14 +19,14 @@ variable "allowed_hosts" {
 
 job "egress-gateway" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {

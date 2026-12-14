@@ -2,12 +2,12 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
-#   - Binds to work-vm's Nomad client network_interface (`tailscale0`)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
+#   - Binds to the control-plane host's private Nomad client network_interface
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane/dispatcher:latest"
+  default     = "ghcr.io/example/agent-plane/dispatcher:latest"
   description = "Dispatcher container image (pin to @sha256 digest in production)"
 }
 
@@ -19,14 +19,14 @@ variable "policy_revision" {
 
 job "dispatcher" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {
@@ -143,10 +143,10 @@ EOF
         PORT                                = "4040"
         DISPATCHER_DATA_DIR                 = "/var/lib/dispatcher"
         DISPATCHER_CATALOG_PATH             = "/etc/agent-plane-catalog"
-        DISPATCHER_BROKER_ID                = "homelab-broker"
+        DISPATCHER_BROKER_ID                = "agent-plane-broker"
         DISPATCHER_PROJECT                  = "scratch"
         DISPATCHER_COMPARTMENT              = "personal"
-        DISPATCHER_REPOSITORY               = "speedshop/agent-plane"
+        DISPATCHER_REPOSITORY               = "example/app"
         DISPATCHER_POLICY_REVISION          = var.policy_revision
         DISPATCHER_OPERATOR_PUBLIC_KEY_FILE = "/secrets/operator-public.pem"
       }

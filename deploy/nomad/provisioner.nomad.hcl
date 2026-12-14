@@ -2,22 +2,22 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
 #
 # Upgrade Invariant:
 #   Running `smolvm` sandboxes and hosted harnesses live in independent Nomad
-#   allocations inside the `sandboxes` namespace on `sfactory`. Rolling deploys
+#   allocations inside the `sandboxes` namespace on the compute host. Rolling deploys
 #   or restarts of `provisioner` never disrupt live sandboxes.
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane/provisioner:latest"
+  default     = "ghcr.io/example/agent-plane/provisioner:latest"
   description = "Provisioner container image (pin to @sha256 digest in production)"
 }
 
 variable "runtime_id" {
   type        = string
-  default     = "sfactory-nomad"
+  default     = "agent-plane-runtime"
   description = "Runtime identifier matching Broker BROKER_RUNTIME_ID"
 }
 
@@ -29,14 +29,14 @@ variable "runtime_socket" {
 
 job "provisioner" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {

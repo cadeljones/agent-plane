@@ -39,8 +39,8 @@ class ProjectsApiTest < ActionDispatch::IntegrationTest
     assert_equal @rev1, body["policy_revision"]
     names = body["projects"].map { |p| p["name"] }
     assert_includes names, "scratch"
-    assert_includes names, "cookpad/global-web"
-    assert_includes names, "peopleforce/web"
+    assert_includes names, "globex/global-web"
+    assert_includes names, "acme/web"
 
     scratch = body["projects"].find { |p| p["name"] == "scratch" }
     assert_equal "personal", scratch["compartment"]
@@ -49,16 +49,16 @@ class ProjectsApiTest < ActionDispatch::IntegrationTest
 
     # Resolve secondary repository belonging to declared multi-repo project
     post "/v1/projects/resolve",
-      params: JSON.generate(repository: "https://github.com/cookpad/engineering.git"),
+      params: JSON.generate(repository: "https://github.com/globex/engineering.git"),
       headers: auth_headers
     assert_response :success
     resolved = response.parsed_body
-    assert_equal "cookpad/global-web", resolved["project"]["name"]
-    assert_equal "cookpad", resolved["project"]["compartment"]
+    assert_equal "globex/global-web", resolved["project"]["name"]
+    assert_equal "globex", resolved["project"]["compartment"]
     assert_equal "usa-no-train", resolved["project"]["inference_policy"]
     assert_equal "github", resolved["template"]
     assert_equal "declared", resolved["project"]["source"]
-    assert_equal ["cookpad/global-web", "cookpad/engineering"], resolved["project"]["repositories"]
+    assert_equal ["globex/global-web", "globex/engineering"], resolved["project"]["repositories"]
     assert_equal "bundle install", resolved["project"]["setup_script"]
     assert_equal @rev1, resolved["policy_revision"]
   end
@@ -277,22 +277,22 @@ class ProjectsApiTest < ActionDispatch::IntegrationTest
           inference_policy: unrestricted
           default_template: github
       projects:
-        - name: peopleforce/web
-          title: PeopleForce
-          compartment: peopleforce
+        - name: acme/web
+          title: Acme
+          compartment: acme
           inference_policy: usa-no-train
           repositories:
-            - url: https://github.com/peopleforce/web.git
+            - url: https://github.com/acme/web.git
               path: /work/web
           default_template: github
-        - name: cookpad/global-web
-          title: Cookpad
-          compartment: cookpad
+        - name: globex/global-web
+          title: Globex
+          compartment: globex
           inference_policy: usa-no-train
           repositories:
-            - url: https://github.com/cookpad/global-web.git
+            - url: https://github.com/globex/global-web.git
               path: /work/global-web
-            - url: https://github.com/cookpad/engineering.git
+            - url: https://github.com/globex/engineering.git
               path: /work/engineering
           default_template: github
           setup: bundle install

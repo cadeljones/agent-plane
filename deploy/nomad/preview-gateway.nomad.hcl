@@ -2,37 +2,37 @@
 #
 # Placement:
 #   - namespace = "services"
-#   - work-vm (`meta.vm_role == "work"`, unprivileged Docker only)
+#   - control-plane host (`meta.ap_role == "control-plane"`, unprivileged Docker only)
 #   - Terminates operator browser preview ingress and runtime mTLS preview tunnels.
 
 variable "image" {
   type        = string
-  default     = "packages.buildkite.com/the-speedshop/agent-plane/preview-gateway:latest"
+  default     = "ghcr.io/example/agent-plane/preview-gateway:latest"
   description = "Preview Gateway container image (pin to @sha256 digest in production)"
 }
 
 variable "preview_origin" {
   type        = string
-  default     = "https://preview.tail6cc978.ts.net"
+  default     = "https://preview.example.com"
   description = "Public Tailscale origin for authenticated preview browser sessions"
 }
 
 variable "host_id" {
   type        = string
-  default     = "work-vm-preview"
+  default     = "agent-plane-preview"
   description = "Preview gateway host identifier"
 }
 
 job "preview-gateway" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "services"
   node_pool   = "default"
   type        = "service"
 
   constraint {
-    attribute = "${meta.vm_role}"
-    value     = "work"
+    attribute = "${meta.ap_role}"
+    value     = "control-plane"
   }
 
   update {

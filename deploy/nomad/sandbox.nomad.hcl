@@ -2,7 +2,7 @@
 #
 # Placement:
 #   - namespace = "sandboxes"
-#   - sfactory compute host (`meta.smolvm == "true"`)
+#   - compute host (`meta.smolvm == "true"`)
 #   - Dispatched by Broker via `/v1/job/sandbox/dispatch?namespace=sandboxes`
 #
 # Upgrade Invariant:
@@ -12,12 +12,12 @@
 variable "runtime_bin" {
   type        = string
   default     = "/usr/local/bin/ap-runtime"
-  description = "Path to the ap-runtime binary installed on sfactory"
+  description = "Path to the ap-runtime binary installed on the compute host"
 }
 
 job "sandbox" {
   region      = "global"
-  datacenters = ["homelab"]
+  datacenters = ["dc1"]
   namespace   = "sandboxes"
   node_pool   = "default"
   type        = "batch"
