@@ -1,5 +1,8 @@
 class InferenceController < ActionController::API
-  before_action :authenticate_gateway
+  RESOLVE_KEYS = %w[harness model_id inference_policy compartment exclude_routes harness_id session_id].freeze
+
+  before_action :authenticate_gateway, except: :resolve
+  before_action :authenticate_gateway_or_dispatcher, only: :resolve
 
   rescue_from InferenceCall::Forbidden do
     refuse("inference_not_authorized", 403)
@@ -7,6 +10,18 @@ class InferenceController < ActionController::API
 
   rescue_from InferenceCall::Exhausted do
     refuse("session_budget_exhausted", 429)
+  end
+
+  rescue_from ModelRouteResolver::InvalidRequest do
+    refuse("invalid_request", 400)
+  end
+
+  rescue_from ModelRouteResolver::RouteNotAllowed do
+    refuse("route_not_allowed", 403)
+  end
+
+  rescue_from ModelRouteResolver::RoutesExhausted do
+    refuse("routes_exhausted", 429)
   end
 
   rescue_from JSON::ParserError do
@@ -17,6 +32,23 @@ class InferenceController < ActionController::API
     data = read_json(4096)
     @harness = data["harness_id"] if data["harness_id"].is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(data["harness_id"])
     render json: InferenceCall.exchange!(@settings, data)
+  end
+
+  def resolve
+    data = read_json(16_384)
+    return refuse("invalid_request", 400) unless (data.keys - RESOLVE_KEYS).empty?
+
+    @harness = data["harness_id"] if data["harness_id"].is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(data["harness_id"])
+    resolved = ModelRouteResolver.new(@settings).resolve!(
+      harness: data["harness"],
+      model_id: data["model_id"],
+      inference_policy: data["inference_policy"],
+      compartment: data["compartment"],
+      exclude_routes: data["exclude_routes"],
+      harness_id: data["harness_id"],
+      session_id: data["session_id"]
+    )
+    render json: resolved
   end
 
   def chat
@@ -35,6 +67,19 @@ class InferenceController < ActionController::API
     candidate = /\ABearer (\S+)\z/i.match(request.authorization.to_s)&.[](1)
     return if candidate && @settings.gateway_token && ActiveSupport::SecurityUtils.secure_compare(candidate, @settings.gateway_token)
 
+    refuse("unauthorized", 401)
+  end
+
+  def authenticate_gateway_or_dispatcher
+    response.headers["Cache-Control"] = "no-store"
+    @settings = BrokerSettings.current
+    candidate = /\ABearer (\S+)\z/i.match(request.authorization.to_s)&.[](1)
+    if candidate
+      return if @settings.gateway_token && ActiveSupport::SecurityUtils.secure_compare(candidate, @settings.gateway_token)
+      return if @settings.dispatcher_token && ActiveSupport::SecurityUtils.secure_compare(candidate, @settings.dispatcher_token)
+    end
+
+    response.headers["WWW-Authenticate"] = "Bearer"
     refuse("unauthorized", 401)
   end
 

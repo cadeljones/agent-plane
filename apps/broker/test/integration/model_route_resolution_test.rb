@@ -1,0 +1,374 @@
+require_relative "../support/placements_test_case"
+require "open3"
+
+class ModelRouteResolutionTest < PlacementsTest
+  setup do
+    ModelRoute.delete_all
+    @host_key_file = Tempfile.create("broker-resolve-host-key")
+    @host_key_file.write(SecureRandom.hex(32))
+    @host_key_file.flush
+    @gateway_token = SecureRandom.hex(32)
+    @anthropic_key = "test-anthropic-key-#{SecureRandom.hex(12)}"
+    @openrouter_key = "test-openrouter-key-#{SecureRandom.hex(12)}"
+    @claude_oauth = "test-claude-oauth-#{SecureRandom.hex(12)}"
+
+    @env.merge!(
+      "BROKER_HOST_KEY_FILE" => @host_key_file.path,
+      "BROKER_PI_MODEL" => "claude-opus-4-6",
+      "BROKER_GATEWAY_TOKEN" => @gateway_token,
+      "BROKER_SESSION_REQUEST_LIMIT" => "10",
+      "BROKER_PI_UPSTREAM_URL" => "https://127.0.0.1:4443/v1/chat/completions",
+      "BROKER_PI_UPSTREAM_MODEL" => "claude-opus-4-6",
+      "BROKER_ROUTE_ANTHROPIC_API_API_KEY" => @anthropic_key,
+      "BROKER_ROUTE_ANTHROPIC_API_UPSTREAM_URL" => "https://anthropic.example.test/v1/messages",
+      "BROKER_ROUTE_OPENROUTER_API_API_KEY" => @openrouter_key,
+      "BROKER_ROUTE_OPENROUTER_API_UPSTREAM_URL" => "https://openrouter.example.test/api/v1/chat/completions",
+      "BROKER_ROUTE_CLAUDE_SUB_OAUTH_TOKEN" => @claude_oauth
+    )
+    configure
+  end
+
+  teardown do
+    ModelRoute.delete_all
+    FileUtils.rm_rf(@catalog_dir) if @catalog_dir
+    if @host_key_file
+      @host_key_file.close
+      File.unlink(@host_key_file.path) if File.exist?(@host_key_file.path)
+    end
+  end
+
+  test "authenticates POST /v1/inference/resolve with gateway or dispatcher token" do
+    ModelRoute.create!(
+      name: "openrouter-api",
+      compartment: "lab",
+      provider: "openrouter",
+      billing: "api_key",
+      priority: 10,
+      secret: "route-secret-digest-only"
+    )
+
+    body = JSON.generate(harness: "pi", model_id: "claude-opus-4-6")
+
+    post "/v1/inference/resolve", params: body, headers: {"Content-Type" => "application/json"}
+    assert_error 401, "unauthorized"
+    assert_equal "Bearer", response.headers["WWW-Authenticate"]
+    assert_equal "no-store", response.headers["Cache-Control"]
+
+    post "/v1/inference/resolve", params: body, headers: headers("wrong-token")
+    assert_error 401, "unauthorized"
+
+    post "/v1/inference/resolve", params: body, headers: headers(@env.fetch("BROKER_DISPATCHER_TOKEN"))
+    assert_response :ok
+    assert_equal "openrouter-api", response.parsed_body["route_name"]
+
+    post "/v1/inference/resolve", params: body, headers: headers(@gateway_token)
+    assert_response :ok
+    assert_equal "openrouter-api", response.parsed_body["route_name"]
+    assert_equal "Authorization: Bearer #{@openrouter_key}", response.parsed_body["auth_header"]
+  end
+
+  test "resolves by priority with failover via exclude_routes and returns 429 routes_exhausted when depleted" do
+    ModelRoute.create!(
+      name: "claude-sub",
+      compartment: "lab",
+      provider: "claude",
+      billing: "subscription",
+      priority: 10,
+      inference_policies: %w[unrestricted],
+      allowed_harnesses: %w[claude]
+    )
+    ModelRoute.create!(
+      name: "anthropic-api",
+      compartment: "lab",
+      provider: "anthropic",
+      billing: "api_key",
+      priority: 20,
+      inference_policies: %w[zero_data_retention unrestricted],
+      allowed_harnesses: %w[claude pi],
+      secret: "anthropic-digest-seed"
+    )
+    ModelRoute.create!(
+      name: "openrouter-api",
+      compartment: "lab",
+      provider: "openrouter",
+      billing: "api_key",
+      priority: 30,
+      inference_policies: %w[unrestricted],
+      allowed_harnesses: %w[claude pi codex],
+      secret: "openrouter-digest-seed"
+    )
+
+    # Highest priority for claude + unrestricted -> claude-sub (first_party_passthrough)
+    post_resolve(harness: "claude", model_id: "claude-opus-4-6", inference_policy: "unrestricted")
+    assert_response :ok
+    first = response.parsed_body
+    assert_equal "claude-sub", first["route_name"]
+    assert_equal "claude", first["provider"]
+    assert_equal "subscription", first["billing"]
+    assert_equal "first_party_passthrough", first["auth_mode"]
+    assert_equal ["claude"], first["allowed_harnesses"]
+    assert_equal 10, first["priority"]
+    assert_equal "https://api.anthropic.com/v1/messages", first["upstream_url"]
+    assert_equal "Authorization: Bearer #{@claude_oauth}", first["auth_header"]
+
+    # Failover past claude-sub -> anthropic-api (x-api-key)
+    post_resolve(harness: "claude", model_id: "claude-opus-4-6", inference_policy: "unrestricted", exclude_routes: ["claude-sub"])
+    assert_response :ok
+    second = response.parsed_body
+    assert_equal "anthropic-api", second["route_name"]
+    assert_equal "anthropic", second["provider"]
+    assert_equal "api_key", second["billing"]
+    assert_equal "api_key", second["auth_mode"]
+    assert_equal "https://anthropic.example.test/v1/messages", second["upstream_url"]
+    assert_equal "x-api-key: #{@anthropic_key}", second["auth_header"]
+    assert_equal 20, second["priority"]
+
+    # Failover past both -> openrouter-api (Authorization: Bearer)
+    post_resolve(harness: "claude", model_id: "claude-opus-4-6", inference_policy: "unrestricted", exclude_routes: %w[claude-sub anthropic-api])
+    assert_response :ok
+    third = response.parsed_body
+    assert_equal "openrouter-api", third["route_name"]
+    assert_equal "Authorization: Bearer #{@openrouter_key}", third["auth_header"]
+    assert_equal 30, third["priority"]
+
+    # All eligible routes excluded -> 429 routes_exhausted
+    post_resolve(harness: "claude", model_id: "claude-opus-4-6", inference_policy: "unrestricted", exclude_routes: %w[claude-sub anthropic-api openrouter-api])
+    assert_error 429, "routes_exhausted"
+  end
+
+  test "enforces first_party_passthrough claude-only and host_auth agy-only constraints" do
+    ModelRoute.create!(
+      name: "claude-sub",
+      compartment: "lab",
+      provider: "claude",
+      billing: "subscription",
+      priority: 10,
+      allowed_harnesses: %w[claude pi]
+    )
+    ModelRoute.create!(
+      name: "agy-sub",
+      compartment: "lab",
+      provider: "agy",
+      billing: "subscription",
+      priority: 15,
+      allowed_harnesses: %w[agy pi]
+    )
+
+    # claude allowed on first-party pass-through
+    post_resolve(harness: "claude", model_id: "claude-opus-4-6")
+    assert_response :ok
+    assert_equal "claude-sub", response.parsed_body["route_name"]
+    assert_equal "first_party_passthrough", response.parsed_body["auth_mode"]
+    assert_equal ["claude"], response.parsed_body["allowed_harnesses"]
+
+    # agy allowed on host_auth
+    post_resolve(harness: "agy", model_id: "gemini-2-5-pro")
+    assert_response :ok
+    agy = response.parsed_body
+    assert_equal "agy-sub", agy["route_name"]
+    assert_equal "host_auth", agy["auth_mode"]
+    assert_equal ["agy"], agy["allowed_harnesses"]
+    assert_nil agy["upstream_url"]
+    assert_nil agy["auth_header"]
+
+    # pi rejected on both first_party_passthrough and host_auth even when listed in DB allowed_harnesses
+    post_resolve(harness: "pi", model_id: "claude-opus-4-6")
+    assert_error 403, "route_not_allowed"
+
+    # codex rejected on both
+    post_resolve(harness: "codex", model_id: "claude-opus-4-6")
+    assert_error 403, "route_not_allowed"
+  end
+
+  test "enforces inference_policies so zero_data_retention never routes to unrestricted-only routes" do
+    ModelRoute.create!(
+      name: "openrouter-unrestricted",
+      compartment: "lab",
+      provider: "openrouter",
+      billing: "api_key",
+      priority: 5,
+      inference_policies: %w[unrestricted],
+      allowed_harnesses: %w[pi claude],
+      secret: "openrouter-secret"
+    )
+    zdr_route = ModelRoute.create!(
+      name: "anthropic-api",
+      compartment: "lab",
+      provider: "anthropic",
+      billing: "api_key",
+      priority: 20,
+      inference_policies: %w[zero_data_retention unrestricted],
+      allowed_harnesses: %w[pi claude],
+      secret: "anthropic-secret"
+    )
+
+    # zero_data_retention skips priority-5 unrestricted route and picks priority-20 ZDR route
+    post_resolve(harness: "pi", model_id: "claude-opus-4-6", inference_policy: "zero_data_retention")
+    assert_response :ok
+    assert_equal "anthropic-api", response.parsed_body["route_name"]
+
+    # Revoking the ZDR route causes zero_data_retention to fail closed with 403
+    zdr_route.revoke!
+    post_resolve(harness: "pi", model_id: "claude-opus-4-6", inference_policy: "zero_data_retention")
+    assert_error 403, "route_not_allowed"
+
+    # unrestricted still resolves to openrouter-unrestricted
+    post_resolve(harness: "pi", model_id: "claude-opus-4-6", inference_policy: "unrestricted")
+    assert_response :ok
+    assert_equal "openrouter-unrestricted", response.parsed_body["route_name"]
+  end
+
+  test "resolves from active harness_id and session_id using catalog policy and rejects mismatches" do
+    @catalog_dir = Dir.mktmpdir("ap-broker-resolve-catalog-")
+    rev = init_resolve_catalog(@catalog_dir)
+
+    @provider.stop
+    @provider = LoopbackProvisioner.new do |request|
+      claims = payload(request.body.fetch("lease"))
+      ["200 OK", JSON.generate(harness_id: claims.fetch("sub"), status: "running")]
+    end
+
+    @env.merge!(
+      "BROKER_PROVISIONER_URL" => @provider.origin,
+      "BROKER_CATALOG_PATH" => @catalog_dir,
+      "BROKER_POLICY_REVISION" => rev,
+      "BROKER_MAX_CPUS" => "4",
+      "BROKER_MAX_MEMORY_MIB" => "2048"
+    )
+    configure
+
+    now = Time.now.to_i
+    session_id = SecureRandom.hex(16)
+    claims = {
+      "aud" => "lab-broker",
+      "jti" => SecureRandom.hex(16),
+      "session_id" => session_id,
+      "project" => "speedshop/app",
+      "compartment" => "speedshop",
+      "repository" => "speedshop/app",
+      "policy_revision" => rev,
+      "harness" => "pi",
+      "interface" => "rpc",
+      "model_id" => "claude-opus-4-6",
+      "lease_seconds" => 300,
+      "sandbox_id" => nil,
+      "resume_from" => nil,
+      "iat" => now,
+      "exp" => now + 120
+    }
+    token = CompactJws.sign(claims, @operator, type: "ap-host+jwt")
+    post "/v1/harnesses", params: JSON.generate(launch: token), headers: headers
+    assert_response :ok
+    lease = HarnessLease.order(:id).last
+
+    # Resolve by harness_id -> enforces speedshop's zero_data_retention policy (skips unrestricted openrouter-api)
+    post_resolve(harness_id: lease.harness_id)
+    assert_response :ok
+    assert_equal "anthropic-api", response.parsed_body["route_name"]
+    assert_equal "x-api-key: #{@anthropic_key}", response.parsed_body["auth_header"]
+
+    # Resolve by session_id also works
+    post_resolve(session_id: session_id)
+    assert_response :ok
+    assert_equal "anthropic-api", response.parsed_body["route_name"]
+
+    # Attempting to weaken policy on lease is refused
+    post_resolve(harness_id: lease.harness_id, inference_policy: "unrestricted")
+    assert_error 403, "route_not_allowed"
+
+    # Mismatched harness is refused
+    post_resolve(harness_id: lease.harness_id, harness: "claude")
+    assert_error 403, "route_not_allowed"
+
+    # Revoking route in DB overrides catalog and fails closed
+    ModelRoute.create!(
+      name: "anthropic-api",
+      compartment: "speedshop",
+      provider: "anthropic",
+      billing: "api_key",
+      priority: 20,
+      inference_policies: %w[zero_data_retention],
+      allowed_harnesses: %w[pi claude],
+      secret: "anthropic-secret",
+      revoked_at: Time.current
+    )
+    post_resolve(harness_id: lease.harness_id)
+    assert_error 403, "route_not_allowed"
+  end
+
+  test "rejects malformed resolve payloads with 400 invalid_request" do
+    post_resolve(harness: "unknown-harness", model_id: "claude-opus-4-6")
+    assert_error 400, "invalid_request"
+
+    post_resolve(harness: "pi", model_id: "claude-opus-4-6", exclude_routes: "not-an-array")
+    assert_error 400, "invalid_request"
+
+    post_resolve(harness: "pi", model_id: "claude-opus-4-6", extra_field: true)
+    assert_error 400, "invalid_request"
+  end
+
+  private
+
+  def post_resolve(payload_hash)
+    post "/v1/inference/resolve",
+      params: JSON.generate(payload_hash),
+      headers: headers(@gateway_token)
+  end
+
+  def init_resolve_catalog(dir)
+    FileUtils.mkdir_p(File.join(dir, "templates"))
+    File.write(File.join(dir, "routes.yml"), <<~YAML)
+      openrouter-api:
+        provider: openrouter
+        billing: api_key
+        priority: 10
+        inference_policies: [unrestricted]
+        allowed_harnesses: [pi, claude]
+      anthropic-api:
+        provider: anthropic
+        billing: api_key
+        priority: 20
+        inference_policies: [zero_data_retention, unrestricted]
+        allowed_harnesses: [pi, claude]
+    YAML
+    File.write(File.join(dir, "models.yml"), <<~YAML)
+      models:
+        - id: claude-opus-4-6
+          route: openrouter-api
+          harnesses: [pi, claude]
+        - id: claude-opus-4-6
+          route: anthropic-api
+          harnesses: [pi, claude]
+    YAML
+    File.write(File.join(dir, "templates/github.yml"), <<~YAML)
+      name: github
+      scope: reusable
+      inference_policy: unrestricted
+      harness: pi
+      model: claude-opus-4-6
+      model_set: ["claude-*"]
+    YAML
+    File.write(File.join(dir, "projects.yml"), <<~YAML)
+      default_template: github
+      project_rules:
+        - owner: speedshop
+          compartment: speedshop
+          inference_policy: zero_data_retention
+          default_template: github
+      projects: []
+    YAML
+
+    git(dir, "init", "-b", "main")
+    git(dir, "config", "user.name", "Test")
+    git(dir, "config", "user.email", "test@example.com")
+    git(dir, "add", ".")
+    git(dir, "commit", "-m", "initial resolve catalog")
+    git(dir, "rev-parse", "HEAD").strip
+  end
+
+  def git(dir, *args)
+    out, err, status = Open3.capture3("git", "-C", dir, *args)
+    raise "git #{args.join(" ")} failed: #{err}" unless status.success?
+    out
+  end
+end

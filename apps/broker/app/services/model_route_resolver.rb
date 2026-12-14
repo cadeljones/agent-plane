@@ -1,0 +1,332 @@
+class ModelRouteResolver
+  class InvalidRequest < StandardError; end
+  class RouteNotAllowed < StandardError; end
+  class RoutesExhausted < StandardError; end
+
+  SUPPORTED_HARNESSES = TemplateCatalog::SUPPORTED_HARNESSES
+  MODEL_ID_PATTERN = /\A[a-zA-Z0-9][a-zA-Z0-9_.:\/-]{0,199}\z/
+  FIRST_PARTY_PASSTHROUGH_PROVIDERS = %w[claude claude-code anthropic].freeze
+  HOST_AUTH_PROVIDERS = %w[agy].freeze
+  ANTHROPIC_API_KEY_PROVIDERS = %w[anthropic claude claude-code].freeze
+
+  DEFAULT_UPSTREAM_URLS = {
+    "anthropic" => "https://api.anthropic.com/v1/messages",
+    "claude" => "https://api.anthropic.com/v1/messages",
+    "claude-code" => "https://api.anthropic.com/v1/messages",
+    "openai" => "https://api.openai.com/v1/chat/completions",
+    "chatgpt" => "https://api.openai.com/v1/chat/completions",
+    "openrouter" => "https://openrouter.ai/api/v1/chat/completions",
+    "vercel-ai-gateway" => "https://ai-gateway.vercel.sh/v1/chat/completions"
+  }.freeze
+
+  def initialize(settings, env: nil)
+    @settings = settings
+    @env = env || settings.route_env || {}
+  end
+
+  def resolve!(harness: nil, model_id: nil, inference_policy: nil, compartment: nil, exclude_routes: nil, harness_id: nil, session_id: nil)
+    excluded = normalize_exclude_routes(exclude_routes)
+
+    if !harness_id.nil? || !session_id.nil?
+      harness, model_id, inference_policy, compartment = resolve_from_lease!(
+        harness_id: harness_id,
+        session_id: session_id,
+        harness: harness,
+        model_id: model_id,
+        inference_policy: inference_policy,
+        compartment: compartment
+      )
+    else
+      compartment = normalize_compartment(compartment)
+    end
+
+    validate_inputs!(harness: harness, model_id: model_id, inference_policy: inference_policy)
+    policy = inference_policy.nil? || inference_policy.empty? ? "unrestricted" : inference_policy
+
+    merged_routes = build_routes_map(compartment)
+    candidates = gather_candidates(merged_routes, harness: harness, model_id: model_id)
+
+    eligible = candidates.filter_map do |candidate|
+      evaluate_candidate(candidate, harness: harness, policy: policy)
+    end
+
+    if eligible.empty?
+      raise RouteNotAllowed, "no eligible route for harness=#{harness} model=#{model_id} policy=#{policy}"
+    end
+
+    ordered = eligible.sort_by { |item| [item[:priority], item[:name]] }
+    remaining = ordered.reject { |item| excluded.include?(item[:name]) }
+
+    if remaining.empty?
+      raise RoutesExhausted, "all eligible routes exhausted for harness=#{harness} model=#{model_id}"
+    end
+
+    winner = remaining.first
+    route = winner[:route]
+    provider = route["provider"] || route["inference_provider"]
+    billing = route["billing"]
+    auth_mode = winner[:auth_mode]
+
+    {
+      "route_name" => winner[:name],
+      "provider" => provider,
+      "billing" => billing,
+      "upstream_url" => resolve_upstream_url(winner[:name], provider, route, auth_mode),
+      "auth_header" => resolve_auth_header(winner[:name], provider, auth_mode),
+      "auth_mode" => auth_mode,
+      "allowed_harnesses" => winner[:allowed_harnesses],
+      "priority" => winner[:priority]
+    }
+  end
+
+  private
+
+  def normalize_exclude_routes(raw)
+    return [] if raw.nil?
+    unless raw.is_a?(Array) && raw.all? { |item| item.is_a?(String) && !item.empty? && item.length <= ModelRoute::MAX_NAME_LENGTH }
+      raise InvalidRequest, "exclude_routes must be an array of route names"
+    end
+
+    raw.uniq
+  end
+
+  def normalize_compartment(compartment)
+    if compartment.nil? || compartment == ""
+      return @settings.compartment
+    end
+    unless compartment.is_a?(String) && !compartment.strip.empty? && compartment.bytesize <= ModelRoute::MAX_COMPARTMENT_BYTES
+      raise InvalidRequest, "invalid compartment"
+    end
+    if !@settings.catalog && compartment != @settings.compartment
+      raise RouteNotAllowed, "compartment not authorized"
+    end
+
+    compartment
+  end
+
+  def resolve_from_lease!(harness_id:, session_id:, harness:, model_id:, inference_policy:, compartment:)
+    scope = HarnessLease.authorized(@settings).where(status: "running").where("expires_at > ?", Time.now.to_i)
+    if !harness_id.nil?
+      unless harness_id.is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(harness_id)
+        raise InvalidRequest, "invalid harness_id"
+      end
+      scope = scope.where(harness_id: harness_id)
+    end
+    if !session_id.nil?
+      unless session_id.is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(session_id)
+        raise InvalidRequest, "invalid session_id"
+      end
+      scope = scope.where(session_id: session_id)
+    end
+
+    lease = scope.order(id: :desc).first
+    raise RouteNotAllowed, "no active harness lease" unless lease
+
+    if !harness.nil? && !harness.empty? && harness != lease.harness
+      raise RouteNotAllowed, "harness mismatch with active lease"
+    end
+    if !model_id.nil? && !model_id.empty? && model_id != lease.model_id
+      raise RouteNotAllowed, "model mismatch with active lease"
+    end
+    if !compartment.nil? && !compartment.empty? && compartment != lease.compartment
+      raise RouteNotAllowed, "compartment mismatch with active lease"
+    end
+
+    resolved_policy = inference_policy
+    if @settings.catalog
+      begin
+        resolved = @settings.catalog.verify_binding!(
+          project: lease.project,
+          compartment: lease.compartment,
+          repository: lease.repository,
+          template: lease.template
+        )
+        catalog_policy = @settings.catalog.effective_policy_for(resolved)
+        if !inference_policy.nil? && !inference_policy.empty? && inference_policy != catalog_policy
+          raise RouteNotAllowed, "inference_policy mismatch with lease policy"
+        end
+        resolved_policy = catalog_policy
+      rescue TemplateCatalog::InvalidBinding
+        raise RouteNotAllowed, "lease catalog binding invalid"
+      end
+    end
+
+    [lease.harness, lease.model_id, resolved_policy, lease.compartment]
+  end
+
+  def validate_inputs!(harness:, model_id:, inference_policy:)
+    unless harness.is_a?(String) && SUPPORTED_HARNESSES.include?(harness)
+      raise InvalidRequest, "invalid or unsupported harness"
+    end
+    unless model_id.is_a?(String) && MODEL_ID_PATTERN.match?(model_id)
+      raise InvalidRequest, "invalid model_id"
+    end
+    if !inference_policy.nil? && !inference_policy.empty?
+      unless inference_policy.is_a?(String) && inference_policy.length <= ModelRoute::MAX_ITEM_LENGTH && ModelRoute::IDENTIFIER.match?(inference_policy)
+        raise InvalidRequest, "invalid inference_policy"
+      end
+    end
+  end
+
+  def build_routes_map(compartment)
+    merged = {}
+    if @settings.catalog
+      @settings.catalog.routes.each do |name, entry|
+        merged[name] = entry.merge("name" => name)
+      end
+    end
+
+    if ActiveRecord::Base.connection.data_source_exists?("model_routes")
+      ModelRoute.for_compartment(compartment).ordered.each do |record|
+        base = merged[record.name] || {}
+        merged[record.name] = base.merge(record.to_api_hash)
+      end
+    end
+
+    merged
+  end
+
+  def gather_candidates(merged_routes, harness:, model_id:)
+    if @settings.catalog && !@settings.catalog.models.empty?
+      seen = {}
+      @settings.catalog.models.filter_map do |entry|
+        next unless entry["id"] == model_id
+        if entry["harnesses"].is_a?(Array) && !entry["harnesses"].empty? && !entry["harnesses"].include?(harness)
+          next
+        end
+
+        route_name = entry["route"]
+        next if seen[route_name]
+
+        route = merged_routes[route_name]
+        next unless route
+
+        seen[route_name] = true
+        {name: route_name, route: route}
+      end
+    else
+      merged_routes.map { |name, route| {name: name, route: route} }
+    end
+  end
+
+  def evaluate_candidate(candidate, harness:, policy:)
+    route = candidate[:route]
+    return nil unless route.is_a?(Hash)
+    return nil if route["status"] == "revoked" || route["active"] == false
+
+    policies = route["inference_policies"]
+    if policies.is_a?(Array) && !policies.empty? && !policies.include?(policy)
+      return nil
+    end
+
+    auth_mode = determine_auth_mode(route)
+    raw_harnesses = route["allowed_harnesses"].is_a?(Array) ? route["allowed_harnesses"] : []
+
+    allowed_harnesses = case auth_mode
+    when "first_party_passthrough"
+      effective = raw_harnesses.empty? ? ["claude"] : (raw_harnesses & ["claude"])
+      return nil unless effective.include?(harness)
+      effective
+    when "host_auth"
+      effective = raw_harnesses.empty? ? ["agy"] : (raw_harnesses & ["agy"])
+      return nil unless effective.include?(harness)
+      effective
+    else
+      if !raw_harnesses.empty? && !raw_harnesses.include?(harness)
+        return nil
+      end
+      raw_harnesses
+    end
+
+    priority = route["priority"].is_a?(Integer) ? route["priority"] : 100
+    {
+      name: candidate[:name],
+      route: route,
+      auth_mode: auth_mode,
+      allowed_harnesses: allowed_harnesses,
+      priority: priority
+    }
+  end
+
+  def determine_auth_mode(route)
+    explicit = route["auth_mode"]
+    return explicit if explicit.is_a?(String) && !explicit.empty?
+
+    billing = route["billing"]
+    provider = route["provider"] || route["inference_provider"]
+    return "api_key" if billing == "api_key"
+
+    if billing == "subscription"
+      return "first_party_passthrough" if FIRST_PARTY_PASSTHROUGH_PROVIDERS.include?(provider)
+      return "host_auth" if HOST_AUTH_PROVIDERS.include?(provider)
+      return "oauth_egress"
+    end
+
+    "api_key"
+  end
+
+  def resolve_upstream_url(name, provider, route, auth_mode)
+    explicit_route_url = non_empty(route["upstream_url"]) || non_empty(route["base_url"])
+    return explicit_route_url if explicit_route_url
+
+    env_route_url = non_empty(@env["BROKER_ROUTE_#{env_slug(name)}_UPSTREAM_URL"])
+    return env_route_url if env_route_url
+
+    return nil if auth_mode == "host_auth"
+
+    env_provider_url = non_empty(@env["BROKER_#{env_slug(provider)}_UPSTREAM_URL"])
+    return env_provider_url if env_provider_url
+
+    DEFAULT_UPSTREAM_URLS[provider]
+  end
+
+  def resolve_auth_header(name, provider, auth_mode)
+    return nil if auth_mode == "host_auth"
+
+    if auth_mode == "api_key"
+      key = read_secret_value(
+        file_keys: ["BROKER_ROUTE_#{env_slug(name)}_API_KEY_FILE", "BROKER_#{env_slug(provider)}_API_KEY_FILE"],
+        value_keys: ["BROKER_ROUTE_#{env_slug(name)}_API_KEY", "BROKER_#{env_slug(provider)}_API_KEY"]
+      )
+      return nil unless key
+
+      if ANTHROPIC_API_KEY_PROVIDERS.include?(provider)
+        "x-api-key: #{key}"
+      else
+        "Authorization: Bearer #{key}"
+      end
+    else
+      token = read_secret_value(
+        file_keys: ["BROKER_ROUTE_#{env_slug(name)}_OAUTH_TOKEN_FILE", "BROKER_#{env_slug(provider)}_OAUTH_TOKEN_FILE"],
+        value_keys: ["BROKER_ROUTE_#{env_slug(name)}_OAUTH_TOKEN", "BROKER_#{env_slug(provider)}_OAUTH_TOKEN"]
+      )
+      return nil unless token
+
+      "Authorization: Bearer #{token}"
+    end
+  end
+
+  def read_secret_value(file_keys:, value_keys:)
+    file_keys.each do |key|
+      path = non_empty(@env[key])
+      next unless path && File.file?(path)
+      value = File.read(path).strip
+      return value unless value.empty?
+    end
+
+    value_keys.each do |key|
+      value = non_empty(@env[key])
+      return value if value
+    end
+
+    nil
+  end
+
+  def env_slug(value)
+    value.to_s.upcase.gsub(/[^A-Z0-9]+/, "_")
+  end
+
+  def non_empty(value)
+    value.is_a?(String) && !value.strip.empty? ? value.strip : nil
+  end
+end
