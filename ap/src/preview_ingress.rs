@@ -54,13 +54,21 @@ fn ownership_path(dir: &Path, port: u16) -> PathBuf {
     dir.join(format!("preview-ingress-{port}.lock"))
 }
 
+struct OwnershipLock(File);
+
+impl Drop for OwnershipLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) async fn serve_owned(dir: &Path, port: u16) -> Result<()> {
     let socket = dir.join(BROWSER_SOCKET);
     require_socket(&socket)?;
     let listener = listen(port)?;
     let ownership = tempfile::NamedTempFile::new_in(dir)?;
     ownership.as_file().try_lock()?;
-    let _ownership = ownership.persist(ownership_path(dir, port))?;
+    let _ownership = OwnershipLock(ownership.persist(ownership_path(dir, port))?);
     serve(&listener, &socket).await
 }
 
