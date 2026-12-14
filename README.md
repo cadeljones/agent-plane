@@ -40,9 +40,10 @@ repositories: [github.com/acme/web-app]    # checked out into the sandbox automa
 
 harnesses: [claude, pi, codex]             # any of these coding agents can run this template
 inference:
-  routes: [daves-claude-sub, acme-openai]  # LLM subscriptions or API keys held by the access broker
+  routes: [daves-claude-sub, acme-openai-sub, acme-openrouter] # LLM subscriptions or API keys held by the access broker
   default: {model: astra-6.3, thinking: medium}
   models: ["*"]                            # allow any model those routes provide
+  policy: usa-only-zdr-only                # restrict routing to US, zero-data-retention endpoints
 
 grants:
   sandbox:                                 # compute the agent can use, and where it runs
