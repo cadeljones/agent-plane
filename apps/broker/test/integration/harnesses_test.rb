@@ -355,6 +355,36 @@ class HarnessesTest < PlacementsTest
     end
   end
 
+  test "slow provider headers emit SSE keepalives before data arrives" do
+    lease = start_inference
+    content = "data: {\"choices\":[{}]}\n\ndata: [DONE]\n\n"
+    original = InferenceStream::KEEPALIVE_INTERVAL
+    silence_warnings { InferenceStream.const_set(:KEEPALIVE_INTERVAL, 0.2) }
+    with_model(lease, content, before_headers: -> { sleep 0.55 }) do |ticket, peer|
+      invoke(ticket)
+      assert_response :ok
+      assert_includes response.body, ": keepalive\n\n"
+      assert response.body.end_with?(content)
+      assert_equal "completed", InferenceCall.sole.outcome
+      assert peer.value
+    end
+  ensure
+    silence_warnings { InferenceStream.const_set(:KEEPALIVE_INTERVAL, original) } if original
+  end
+
+  test "idle timeout aborts a silently stalled upstream stream" do
+    lease = start_inference
+    original_idle = InferenceStream::IDLE_TIMEOUT
+    silence_warnings { InferenceStream.const_set(:IDLE_TIMEOUT, 0.6) }
+    with_model(lease, "data: {\"choices\":[{}]}\n\ndata: [DONE]\n\n", before_headers: -> { sleep 3 }) do |ticket, _peer|
+      Timeout.timeout(6) { invoke(ticket) }
+      assert_error 502, "inference_unavailable"
+      assert_equal "upstream_error", InferenceCall.sole.outcome
+    end
+  ensure
+    silence_warnings { InferenceStream.const_set(:IDLE_TIMEOUT, original_idle) } if original_idle
+  end
+
   test "canceling a pending TCP connect closes the underlying socket" do
     connection = InferenceStream::Connection.new(URI("https://model.invalid"), addresses: [HTTPX::Resolver::Entry.new("127.0.0.1")])
     client, peer = Socket.pair(:UNIX, :STREAM, 0)
