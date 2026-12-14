@@ -29,7 +29,7 @@ module ProvisionerSteps
         "Return an endpoint if a harness needs access.",
         "Release the sandbox according to the requested lifetime, not on every command exit."
       ],
-      status: :todo,
+      status: :someday,
       note: "Core sandbox execution and snapshot start exist in runtime/src/workspace.rs; needs multi-surface selection, git grant checkout, setup/resume rerun, and full lifetime control."
     ),
     Rule.new(
@@ -40,7 +40,7 @@ module ProvisionerSteps
         "Start it through the adapter with the session's identity and only the configured endpoints.",
         "This operation neither creates nor requires a sandbox."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Hosted harness placement exists in apps/provisioner and runtime/src/harness.rs; needs uniform adapter startup and sandbox-optional mode."
     ),
@@ -63,7 +63,7 @@ module ProvisionerSteps
         "Suspend and wake are available where the sandbox runtime supports them: suspending a sandbox stops the sandbox to free CPU and memory while keeping its disk on the compute surface with no live identity on disk (without stopping an attached hosted harness); waking opens a fresh sandbox identity, starts the sandbox from its saved disk, runs the project's resume script, and reopens the sandbox endpoint.",
         "A hosted harness stops on its own idle threshold once no client is attached, closing its session identity and keeping its conversation state until woken or archived."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs independent sandbox/harness suspend, wake with fresh identity, and idle-threshold stop."
     ),
     Rule.new(
@@ -74,7 +74,7 @@ module ProvisionerSteps
         "Before cleanup it preserves the transcript of a hosted harness in durable storage.",
         "For a native runtime, cleanup releases resources allocated to the sandbox; it does not destroy the host."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs archive threshold, LRU disk-usage eviction, durable transcript preservation, and native runtime cleanup."
     ),
     Rule.new(
@@ -86,7 +86,7 @@ module ProvisionerSteps
         "It must be safe to run again on a workspace it already prepared.",
         "**Resume** does what a disk cannot keep, every time a sandbox starts from a snapshot or wakes: starting databases and dev servers, and anything that needs the sandbox's own identity."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs `.agents/setup` and `.agents/resume` (plus project config overrides) execution on snapshot build and sandbox start/wake."
     ),
     Rule.new(
@@ -123,7 +123,7 @@ module ProvisionerSteps
         "A compute surface may be a local single-machine host (such as an Apple Silicon MacBook running `smolvm` with zero cluster, namespace, or node-pool configuration), an existing external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider.",
         "A compute surface can run both sandboxes and hosted harnesses."
       ],
-      status: :todo,
+      status: :someday,
       note: "Local smolvm and Nomad exist; needs unified compute surface abstraction across local MacBook, Nomad/K8s, and elastic cloud."
     ),
     Rule.new(
@@ -152,7 +152,7 @@ module ProvisionerSteps
       sentences: [
         "Per-template CPU and memory requests are honored across enrolled cluster hosts rather than pinned to a single fixed profile, and the access broker reserves and releases the exact requested resources."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs per-template CPU/memory requests honored dynamically across enrolled hosts."
     ),
     Rule.new(
@@ -176,7 +176,7 @@ module ProvisionerSteps
         "A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them.",
         "To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs declared compute surface capabilities, per-request filtering/ordering, and compartment hardware pinning."
     ),
     Rule.new(

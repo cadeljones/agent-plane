@@ -14,7 +14,7 @@ module HarnessSteps
       sentences: [
         "It is trusted code, the release of a supported harness such as Pi, Claude Code, Codex, or agy, and it runs outside the sandbox on a harness host."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Hosted Pi and Claude Code run outside sandboxes (harnesses/pi/, harnesses/claude/); Codex and agy support are todo."
     ),
@@ -80,7 +80,7 @@ module HarnessSteps
         "Without a sandbox endpoint the adapter omits shell and workspace tools; it never falls back to local execution.",
         "Without a toolkit it exposes no MCP tools."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs adapter-level tool gating for sandbox-less sessions and toolkit-less MCP omission."
     ),
@@ -101,7 +101,7 @@ module HarnessSteps
       sentences: [
         "**The MCP gateway,** for upstream tools under the session's grants (including web search and scheduling tools when granted by the template)."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs MCP gateway and template-granted toolkit wiring."
     ),
     Rule.new(
@@ -122,7 +122,7 @@ module HarnessSteps
         "A state hook does.",
         "Each supported harness has a small hook that tells the dispatcher when an invocation transitions between `running`, `needs input`, `needs approval`, `finished`, and `failed`."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs per-harness state hooks reporting invocation transitions to Dispatcher."
     ),
@@ -134,7 +134,7 @@ module HarnessSteps
         "The transcript is the source of truth.",
         "The harness saves it outside its harness host."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs off-host durable transcript persistence for hosted harnesses."
     ),
@@ -144,7 +144,7 @@ module HarnessSteps
       sentences: [
         "A harness adapter turns a template into that harness's config layout: `AGENTS.md` and read-only skills readable inside the harness's confinement boundary, and its enabled tools pointed at their endpoints."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs template-driven harness config materialization (AGENTS.md, read-only skills, endpoints)."
     ),
@@ -156,7 +156,7 @@ module HarnessSteps
         "Every harness adapter normalizes its harness's native output (such as Pi `rpc`, Claude Code `stream-json`, Codex, and agy) into the single structured event protocol before events reach the dispatcher:",
         "**Uniform events:** assistant text deltas, tool calls, tool results, invocation completion, state hooks, and errors use one schema across all harnesses, so neither the dispatcher nor GUI clients carry harness-specific stream parsers."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs uniform structured event protocol adapters for Pi, Claude Code, Codex, and agy."
     ),
@@ -166,7 +166,7 @@ module HarnessSteps
       sentences: [
         "**Meta-tool unwrapping:** when a harness wraps MCP calls in a meta-tool (such as `call_mcp_tool`), its harness adapter unwraps local sandbox tools (`bash`, `read`, `write`, `edit`) and GUI tools (`html_render`, `html_preview`, `send_to_user`) into bare tool names and arguments on both `tool_call` and `tool_result` events, while preserving toolkit grouping for external MCP gateway tools."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs meta-tool unwrapping in harness adapters before events reach Dispatcher."
     ),
@@ -176,7 +176,7 @@ module HarnessSteps
       sentences: [
         "**Uniform diffs and tool call identity:** `write` and `edit` `tool_result` events emit structured file diff metadata in the same format across all harnesses, and `tool_result` events retain the normalized tool name recorded at `tool_call` start even if a harness emits a generic fallback name on completion."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs normalized diff metadata and tool-call-name retention across all harness adapters."
     )

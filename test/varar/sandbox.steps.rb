@@ -53,7 +53,7 @@ module SandboxSteps
       sentences: [
         "Every sandbox in a project starts from that project's newest [snapshot](3_provisioner.md#snapshots) for its sandbox runtime (or from a sealed prepared base when no snapshot exists), so dependencies and builds are already in its workspace."
       ],
-      status: :todo,
+      status: :someday,
       note: "Sealed prepared base is implemented (runtime/src/base.rs); per-project snapshots are todo."
     ),
     Rule.new(
@@ -91,7 +91,7 @@ module SandboxSteps
       sentences: [
         "A template can disable a sandbox's direct outbound network access so only explicitly granted brokered endpoints remain reachable."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs template-level network policy to disable direct outbound sandbox egress."
     ),
     Rule.new(
@@ -125,7 +125,7 @@ module SandboxSteps
         "upstream APIs that tools in the sandbox call themselves, such as the GitHub API for `gh`, through a stand-in backed by a repo-scoped or dynamically minted credential",
         "dynamic secrets that tools in the sandbox use directly, such as a database login for a test suite"
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs template-declared sandbox grants, brokered stand-ins, and dynamic secret issuance."
     ),
     Rule.new(
@@ -156,7 +156,7 @@ module SandboxSteps
         "A sandbox may be suspended (stopped with its workspace disk preserved on the compute surface and no live identity) and woken on demand; its workspace is deleted when the sandbox is archived or ends.",
         "Unpushed workspace changes are lost with it unless pushed through its git grant, and the transcript or the command output reported to the dispatcher says what happened in it."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs sandbox suspend/wake with preserved disk and archive/end disk reclamation."
     ),
     Rule.new(

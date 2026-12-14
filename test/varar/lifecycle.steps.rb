@@ -32,7 +32,7 @@ module LifecycleSteps
         "For a session, all placement and lifecycle requests below go through the broker:",
         "A client asks the [dispatcher](2_dispatcher.md) to start a session, or a session schedules a follow-up."
       ],
-      status: :todo,
+      status: :someday,
       note: "Client-initiated hosted session start is implemented (apps/dispatcher/app/services/hosted_launch.rb); follow-up session scheduling is todo."
     ),
     Rule.new(
@@ -71,7 +71,7 @@ module LifecycleSteps
       sentences: [
         "If startup fails, close the identities opened and release the resources acquired, including any sandbox started before the harness failed."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs complete rollback closing opened identities and releasing any eager sandbox on harness startup failure."
     ),
     Rule.new(
@@ -80,7 +80,7 @@ module LifecycleSteps
       sentences: [
         "The state hook reports each invocation's state, and the dispatcher updates subscribed clients (and sends notifications where configured)."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs state hook ingestion in Dispatcher, client subscriptions, and notification dispatch."
     ),
@@ -90,7 +90,7 @@ module LifecycleSteps
       sentences: [
         "The transcript is saved encrypted at rest outside the harness host after every invocation at the latest."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs durable encrypted off-host transcript storage updated after every invocation."
     ),
     Rule.new(
@@ -122,7 +122,7 @@ module LifecycleSteps
         "If the session still needs the workspace, the dispatcher waits for closure confirmation and requests a fresh reservation and identity with the same sandbox grants, starting from the project's newest snapshot (or a preserved disk belonging strictly to the same session).",
         "The harness keeps running and uses the replacement endpoint once ready."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs sandbox loss detection, interrupted-command reporting, and replacement sandbox provisioning."
     ),
     Rule.new(
@@ -131,7 +131,7 @@ module LifecycleSteps
       sentences: [
         "If a hosted harness is lost, restarts, or is handed off in place to another harness, the dispatcher closes the old session identity, waits for closure confirmation, validates `allowed_harnesses` and the project's inference policy, opens a fresh session identity on the same session, and places the new harness resuming from the transcript and existing sandbox endpoint."
       ],
-      status: :todo,
+      status: :someday,
       tags: [:every_harness],
       note: "Needs hosted harness recovery and in-place harness handoff resuming from transcript and sandbox endpoint."
     ),
@@ -144,7 +144,7 @@ module LifecycleSteps
         "Where the sandbox runtime supports suspend, the provisioner stops the sandbox while keeping its disk on the compute surface with no live identity on disk, freeing CPU and memory.",
         "On the next invocation or tool call, the dispatcher opens a fresh sandbox identity and requests that the provisioner wake the sandbox from its saved disk, run the project's resume script, and reopen the sandbox endpoint."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs independent sandbox idle-suspend, disk preservation without live identity, and wake-on-demand with resume script."
     ),
     Rule.new(
@@ -155,7 +155,7 @@ module LifecycleSteps
         "Once no client is attached and the session has been idle past its configured harness idle-suspend threshold, the dispatcher closes the session's identity and requests that the provisioner stop the hosted harness while keeping its conversation state on disk.",
         "On the next invocation or attach request, the dispatcher opens a fresh session identity and restarts the hosted harness from its saved conversation state and transcript."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs independent hosted harness idle-suspend when detached and restart from saved state on next invocation or attach."
     ),
     Rule.new(
@@ -165,7 +165,7 @@ module LifecycleSteps
         "**Archive and disk reclamation:** A suspended sandbox (and its session's harness state) is archived when it stays suspended past its configured archive threshold, when its compute surface crosses its configured disk-usage threshold (evicting the least-recently-used suspended sandboxes first without touching running sandboxes), or when a client archives the session explicitly.",
         "Archiving deletes the sandbox's disk and saved harness state (releasing any snapshot the sandbox pinned for garbage collection) while keeping the session record and durable transcript readable."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs idle-archive sweep, LRU disk-pressure eviction of suspended sandboxes, explicit archive, and disk/snapshot cleanup."
     ),
     Rule.new(
@@ -174,7 +174,7 @@ module LifecycleSteps
       sentences: [
         "Sending a new invocation to an archived session is either refused or resumes from the transcript with a fresh sandbox only if configured."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs configurable archived-session re-invocation policy (refuse vs resume from transcript with fresh sandbox)."
     ),
     Rule.new(
@@ -183,7 +183,7 @@ module LifecycleSteps
       sentences: [
         "All lifecycle thresholds—sandbox idle-suspend timeout, harness idle-suspend timeout, archive timeout, and per-surface disk high-water mark—are operator-configurable, with plane defaults that may be overridden per template or compute surface."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs operator-configurable lifecycle thresholds with plane defaults and per-template/per-surface overrides."
     ),
     Rule.new(
@@ -193,7 +193,7 @@ module LifecycleSteps
         "A session ends when a client or the session itself ends it.",
         "The dispatcher then closes the session's identity and all of its sandboxes' identities (refused within one minute), and the provisioner preserves the durable transcript and releases and deletes the sandboxes and hosted harness."
       ],
-      status: :todo,
+      status: :someday,
       note: "Needs unified session-end teardown with 1-minute identity revocation and durable transcript preservation."
     )
   ])
