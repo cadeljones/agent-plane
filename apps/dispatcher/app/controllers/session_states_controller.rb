@@ -31,7 +31,7 @@ class SessionStatesController < OperatorController
     return render_error("invalid_request", 400) unless request.query_string.empty?
 
     scope = scoped_states
-    return render_error("unknown_session", 404) unless scope.exists? || session_exists?
+    return render_error("unknown_session", 404) unless session_readable?(session_id, has_records: scope.exists?)
 
     records = scope.order(:id).to_a
     render json: {

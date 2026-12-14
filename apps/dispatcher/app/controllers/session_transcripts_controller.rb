@@ -36,7 +36,7 @@ class SessionTranscriptsController < OperatorController
     end
 
     scope = scoped_entries
-    return render_error("unknown_session", 404) unless scope.exists? || session_exists?
+    return render_error("unknown_session", 404) unless session_readable?(session_id, has_records: scope.exists?)
 
     query = after ? scope.where("sequence > ?", after.to_i) : scope
     entries = query.order(:sequence).limit(PAGE_SIZE + 1).to_a

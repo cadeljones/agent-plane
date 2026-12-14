@@ -13,7 +13,13 @@ class SandboxLaunch
     unless SandboxLease.exists?(operation_id: launch.operation_id)
       launch.authorize!(@settings, Time.now.to_i)
       if launch.resume_from
-        prior = SandboxLease.authorized(@settings).find_by(session_id: launch.session_id, sandbox_id: launch.resume_from)
+        prior = SandboxLease.authorized(@settings).find_by(
+          session_id: launch.session_id,
+          sandbox_id: launch.resume_from,
+          project: launch.project,
+          compartment: launch.compartment,
+          repository: launch.repository
+        )
         raise LaunchAuthorization::Invalid unless prior&.placed_on?(@settings)
         prior.reconcile_successor!(@settings)
         pending = bound_harness(launch, Time.now.to_i)
@@ -41,8 +47,13 @@ class SandboxLaunch
   private
 
   def bound_harness(launch, now)
-    HarnessLease.authorized(@settings).where(session_id: launch.session_id, status: HarnessLease::ACTIVE)
-      .where("sandbox_id IS NOT NULL OR workspace_seconds IS NOT NULL").where("expires_at > ?", now).sole
+    HarnessLease.authorized(@settings).where(
+      session_id: launch.session_id,
+      project: launch.project,
+      compartment: launch.compartment,
+      repository: launch.repository,
+      status: HarnessLease::ACTIVE
+    ).where("sandbox_id IS NOT NULL OR workspace_seconds IS NOT NULL").where("expires_at > ?", now).sole
   rescue ActiveRecord::RecordNotFound
     nil
   end
@@ -55,8 +66,15 @@ class SandboxLaunch
       return sandbox_id
     end
 
-    prior = SandboxLease.authorized(@settings).find_by(session_id: launch.session_id, sandbox_id: launch.resume_from,
-      cpus: launch.cpus, memory_mib: launch.memory_mib)
+    prior = SandboxLease.authorized(@settings).find_by(
+      session_id: launch.session_id,
+      sandbox_id: launch.resume_from,
+      project: launch.project,
+      compartment: launch.compartment,
+      repository: launch.repository,
+      cpus: launch.cpus,
+      memory_mib: launch.memory_mib
+    )
     raise LaunchAuthorization::Invalid unless prior&.placed_on?(@settings)
     recoverable = prior.status == "suspended" || (prior.status == "exited" && prior.workspace_ready)
     raise OperationConflict unless recoverable && !prior.successor?

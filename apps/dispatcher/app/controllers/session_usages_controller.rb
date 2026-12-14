@@ -23,7 +23,7 @@ class SessionUsagesController < OperatorController
     return render_error("invalid_request", 400) unless request.query_string.empty?
 
     record = SessionUsage.find_by(owner: @owner, broker_id: configuration.broker_id, session_id: session_id)
-    return render_error("unknown_session", 404) unless record || session_exists?
+    return render_error("unknown_session", 404) unless session_readable?(session_id, has_records: !record.nil?)
 
     render json: record ? record.as_api_json : SessionUsage.empty_json(session_id)
   end

@@ -54,6 +54,8 @@ class HarnessLaunch
     claims = verify(token, "ap-host-suspend+jwt", [SUSPEND], 60)
     now = Time.now.to_i
     unless claims["sub"] == lease.harness_id && claims["session_id"] == lease.session_id &&
+        claims.values_at("project", "compartment", "repository", "policy_revision") ==
+          [lease.project, lease.compartment, lease.repository, lease.policy_revision] &&
         claims["iat"] <= now && now < claims["exp"]
       raise LaunchAuthorization::Invalid
     end
@@ -137,7 +139,9 @@ class HarnessLaunch
     session = claims.fetch("session_id")
     previous = HarnessLease.where(session_id: session).order(:id).last
     if previous
-      unless HarnessLease.authorized(@settings).exists?(id: previous.id) && previous.harness == claims["harness"] &&
+      unless HarnessLease.authorized(@settings).exists?(id: previous.id) &&
+          [previous.project, previous.compartment, previous.repository] == claims.values_at("project", "compartment", "repository") &&
+          previous.harness == claims["harness"] &&
           previous.model_id == claims["model_id"] && previous.sandbox_id.nil? == claims["sandbox_id"].nil? &&
           previous.workspace_seconds == claims["workspace_seconds"]
         raise LaunchAuthorization::Invalid
@@ -156,7 +160,13 @@ class HarnessLaunch
     end
     return unless claims["sandbox_id"]
 
-    sandbox = SandboxLease.authorized(@settings).find_by(session_id: session, sandbox_id: claims["sandbox_id"])
+    sandbox = SandboxLease.authorized(@settings).find_by(
+      session_id: session,
+      sandbox_id: claims["sandbox_id"],
+      project: claims["project"],
+      compartment: claims["compartment"],
+      repository: claims["repository"]
+    )
     raise LaunchAuthorization::Invalid unless sandbox&.placed_on?(@settings)
     raise SandboxLaunch::OperationConflict unless sandbox.status == "running" && sandbox.expires_at > now
   end
