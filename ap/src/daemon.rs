@@ -5,8 +5,11 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream as StdUnixStream,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -1352,6 +1355,87 @@ pub fn write_systemd_unit(dir: &Path, ap_bin: &Path, home: &Path) -> Result<Path
     tmp.as_file().sync_all()?;
     tmp.persist(&dest).map_err(|e| e.error)?;
     Ok(dest)
+}
+
+/// Sends a synchronous HTTP/1.1 JSON request over the daemon's Unix control socket.
+pub fn control_request(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    read_timeout: Duration,
+) -> Result<(u16, Vec<u8>)> {
+    let mut stream = StdUnixStream::connect(socket)
+        .with_context(|| format!("connecting to ap daemon socket {}", socket.display()))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
+    let payload = body.unwrap_or(&[]);
+    let header = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    if !payload.is_empty() {
+        stream.write_all(payload)?;
+    }
+    stream.flush()?;
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .context("reading response from ap daemon")?;
+    let header_end =
+        find_subslice(&resp, b"\r\n\r\n").context("malformed HTTP response from ap daemon")?;
+    let head = std::str::from_utf8(&resp[..header_end])
+        .context("non-UTF-8 HTTP response header from ap daemon")?;
+    let status_line = head
+        .lines()
+        .next()
+        .context("missing HTTP status line from ap daemon")?;
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .context("missing HTTP status code from ap daemon")?
+        .parse()
+        .context("invalid HTTP status code from ap daemon")?;
+    Ok((code, resp[header_end + 4..].to_vec()))
+}
+
+pub fn fetch_status(socket: &Path) -> Result<DaemonStatus> {
+    let (code, body) = control_request(socket, "GET", "/v1/status", None, Duration::from_secs(15))?;
+    ensure!(
+        code == 200,
+        "daemon status failed with HTTP {code}: {}",
+        String::from_utf8_lossy(&body).trim()
+    );
+    serde_json::from_slice(&body).context("parsing daemon status response")
+}
+
+pub fn send_upgrade(
+    socket: &Path,
+    request: &UpgradeRequest,
+    read_timeout: Duration,
+) -> Result<(u16, UpgradeResponse)> {
+    let payload = serde_json::to_vec(request)?;
+    let (code, body) =
+        control_request(socket, "POST", "/v1/upgrade", Some(&payload), read_timeout)?;
+    let resp: UpgradeResponse = serde_json::from_slice(&body).with_context(|| {
+        format!(
+            "parsing daemon upgrade response (HTTP {code}): {}",
+            String::from_utf8_lossy(&body).trim()
+        )
+    })?;
+    Ok((code, resp))
+}
+
+pub fn send_stop(socket: &Path) -> Result<StopResponse> {
+    let (code, body) = control_request(socket, "POST", "/v1/stop", None, Duration::from_secs(30))?;
+    ensure!(
+        code == 200,
+        "daemon stop failed with HTTP {code}: {}",
+        String::from_utf8_lossy(&body).trim()
+    );
+    serde_json::from_slice(&body).context("parsing daemon stop response")
 }
 
 #[cfg(test)]
