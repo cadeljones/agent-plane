@@ -31,7 +31,7 @@ module DispatcherSteps
       id: "DISP-PROJECT-MODEL",
       spec: "spec/2_dispatcher.md#dispatcher",
       sentences: [
-        "Each project belongs to one compartment, carries its own repositories, inference policy, default template, setup and resume scripts, and the template its snapshots are built with, and tracks its associated sessions and sandboxes.",
+        "Each project belongs to one compartment, carries its own repositories, inference policy, default template, setup, services, and resume configuration, and the template its snapshots are built with, and tracks its associated sessions and sandboxes.",
         "A project is declared in the template catalog or created from a [project rule](#launching-by-repository).",
         "A declared `scratch` project and compartment with an explicit inference policy handles launches that require no repository."
       ],
