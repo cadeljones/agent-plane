@@ -76,12 +76,7 @@ impl AdminLab {
 
         let mut child = command.spawn().unwrap();
         if let Some(input) = stdin_data {
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
+            let _ = child.stdin.as_mut().unwrap().write_all(input.as_bytes());
             drop(child.stdin.take());
         }
         child.wait_with_output().unwrap()
