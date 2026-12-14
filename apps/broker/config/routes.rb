@@ -1,5 +1,8 @@
 Rails.application.routes.draw do
+  get "/health", to: "health#show", format: false
+
   scope "/v1", format: false do
+    post "admin/catalog/reload", to: "admin_catalog#reload"
     resources :previews, only: :create, constraints: {id: /[a-f0-9]{32}/} do
       post :revoke, on: :member
       post :pulse, on: :collection, controller: :preview_pulses

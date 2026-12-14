@@ -195,6 +195,13 @@ func configureBrokerClient(rawURL string, override *http.Client) (string, *http.
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 
+	if r.Method == http.MethodGet && !r.URL.IsAbs() && r.URL.Path == "/health" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
+
 	auth, ok := extractStandIn(r.Header.Get("Authorization"))
 	if !ok {
 		h.logger.Printf("egress denied method=%s reason=missing_or_invalid_stand_in", r.Method)

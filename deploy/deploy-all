@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NOMAD_DIR="${SCRIPT_DIR}/nomad"
+DRY_RUN=false
+PLAN_ONLY=false
+EXTRA_ARGS=()
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [--dry-run] [--plan] [--dir <path>] [-- <extra nomad args>]
+
+Submit Agent Plane Nomad job specifications in dependency order.
+
+Options:
+  --dry-run      Print the ordered nomad commands without executing them
+  --plan         Run 'nomad job plan' instead of 'nomad job run'
+  --dir <path>   Directory containing *.nomad.hcl files (default: ${NOMAD_DIR})
+  -h, --help     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --plan)
+      PLAN_ONLY=true
+      shift
+      ;;
+    --dir)
+      NOMAD_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+# Dependency order:
+# 1. Compute provisioner & access broker
+# 2. Credential-less gateways (depend on broker)
+# 3. Dispatcher (depends on broker) & T3 server (depends on dispatcher)
+# 4. Parameterized sandbox/harness compute jobs (dispatched by broker)
+JOBS=(
+  "provisioner.nomad.hcl"
+  "broker.nomad.hcl"
+  "egress-gateway.nomad.hcl"
+  "model-gateway.nomad.hcl"
+  "mcp-gateway.nomad.hcl"
+  "preview-gateway.nomad.hcl"
+  "dispatcher.nomad.hcl"
+  "t3-server.nomad.hcl"
+  "sandbox.nomad.hcl"
+  "harness.nomad.hcl"
+)
+
+SUBCMD="run"
+if [[ "${PLAN_ONLY}" == "true" ]]; then
+  SUBCMD="plan"
+fi
+
+for job_file in "${JOBS[@]}"; do
+  full_path="${NOMAD_DIR}/${job_file}"
+  if [[ ! -f "${full_path}" ]]; then
+    echo "error: missing Nomad job spec: ${full_path}" >&2
+    exit 1
+  fi
+
+  cmd=(nomad job "${SUBCMD}")
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    cmd+=("${EXTRA_ARGS[@]}")
+  fi
+  cmd+=("${full_path}")
+
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    echo "[dry-run] ${cmd[*]}"
+  else
+    echo "==> ${cmd[*]}"
+    "${cmd[@]}"
+  fi
+done

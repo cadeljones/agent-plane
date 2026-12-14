@@ -1,4 +1,6 @@
 Rails.application.routes.draw do
+  get "/health", to: "health#show", format: false
+
   scope "/v1", format: false do
     post "nomad/sandboxes", to: "sandboxes#create", defaults: {surface: "nomad"}
     post "nomad/harnesses", to: "harnesses#create", defaults: {surface: "nomad"}
