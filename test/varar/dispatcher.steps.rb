@@ -35,7 +35,8 @@ module DispatcherSteps
         "A project is declared in the template catalog or created from a [project rule](#launching-by-repository).",
         "A declared `scratch` project and compartment with an explicit inference policy handles launches that require no repository."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["apps/dispatcher/app/models/project.rb", "apps/dispatcher/app/controllers/projects_controller.rb", "apps/dispatcher/app/services/template_catalog.rb"],
       note: "Needs multi-project/compartment registry and declared `scratch` project in Dispatcher."
     ),
     Rule.new(
@@ -47,7 +48,8 @@ module DispatcherSteps
         "Templates supply instructions (`AGENTS.md`) and skills uniformly to every supported harness on its harness host, inside a read-only path readable within the harness's confinement boundary.",
         "Templates are validated by plane-wide rules (including checking that every model in a template's model set is available on an allowed route and that its default model is in its model set)."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["apps/dispatcher/app/services/template_catalog.rb", "apps/dispatcher/app/controllers/projects_controller.rb"],
       tags: [:every_harness],
       note: "Needs Git template catalog loader, uniform read-only AGENTS.md/skills delivery, and plane-wide template validation."
     ),

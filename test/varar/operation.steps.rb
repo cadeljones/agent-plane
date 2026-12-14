@@ -36,7 +36,8 @@ module OperationSteps
         "An operator adds an API-key model route by piping the secret on stdin (for example, `ap route add anthropic --api-key --stdin`), so the raw key never appears in shell history or process arguments.",
         "The access broker stores the credential in its private store and activates the route in the template catalog and model gateway with its inference policies, without ever writing the secret to the template catalog, model gateway, harness host, or sandbox."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["ap/src/admin.rs", "apps/broker/app/models/model_route.rb", "apps/broker/app/controllers/model_routes_controller.rb"],
       note: "Currently static BROKER_*_UPSTREAM_API_KEY_FILE; needs `ap route add --api-key --stdin` and dynamic route activation."
     ),
     Rule.new(
@@ -46,7 +47,8 @@ module OperationSteps
         "An operator adds a first-party subscription model route (for example, `ap route add claude --subscription`) by completing the sign-in flow in the access broker's operator interface.",
         "`ap routes` lists active model routes, their priority order, and their inference policies without printing secret values."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["ap/src/admin.rs", "apps/broker/app/models/model_route.rb", "apps/broker/app/controllers/model_routes_controller.rb"],
       note: "Needs broker subscription sign-in flow and `ap routes` listing."
     ),
     Rule.new(
@@ -56,7 +58,8 @@ module OperationSteps
         "An operator adds a scoped capability credential by piping it on stdin with its capability and scope (for example, `ap credential add github-acme-pr --capability github --repo acme/web-app --stdin`).",
         "`ap credentials` lists registered credentials and their scopes without printing secret values, and the access broker refuses to inject a repo-scoped credential for any other repository."
       ],
-      status: :todo,
+      status: :implemented,
+      files: ["ap/src/admin.rs", "apps/broker/app/models/connection.rb", "apps/broker/app/controllers/connections_controller.rb"],
       note: "Needs `ap credential add`/`ap credentials` and broker-enforced scoped credential store."
     ),
     Rule.new(
