@@ -35,30 +35,43 @@ In agent-plane, an agent is defined by its **template**, which is a single file 
 
 ```yaml
 name: web-app-dev
-project: acme/web-app                      # isolates secrets and grants to the acme compartment
-repositories: [github.com/acme/web-app]    # checked out into the sandbox automatically
+# Isolates secrets and grants to the acme compartment
+project: acme/web-app
+# Checked out into the sandbox automatically
+repositories: [github.com/acme/web-app]
 
-harnesses: [claude, pi, codex]             # any of these coding agents can run this template
+# Any of these coding agents can run this template
+harnesses: [claude, pi, codex]
 inference:
-  routes: [daves-claude-sub, acme-openai-sub, acme-openrouter] # LLM subscriptions or API keys held by the access broker
+  # LLM subscriptions or API keys held by the access broker
+  routes: [daves-claude-sub, acme-openai-sub, acme-openrouter]
   default: {model: astra-6.3, thinking: medium}
-  models: ["*"]                            # allow any model those routes provide
-  policy: usa-only-zdr-only                # restrict routing to US, zero-data-retention endpoints
+  # Allow any model those routes provide
+  models: ["*"]
+  # Restrict routing to US, zero-data-retention endpoints
+  policy: usa-only-zdr-only
 
 grants:
-  sandbox:                                 # compute the agent can use, and where it runs
+  # Compute the agent can use, and where it runs
+  sandbox:
     granted: {cpu: 2, memory: 4GiB, surfaces: [homelab]}
-    requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]} # asks an operator to scale or burst to cloud
+    # Asks an operator to scale up or burst to cloud
+    requestable: {cpu: 16, memory: 32GiB, surfaces: [homelab, daytona]}
   env:
-    GH_TOKEN:                              # sandbox gets a stand-in; real short-lived token is swapped in on egress
+    # Sandbox gets a stand-in; real short-lived token is swapped in on egress
+    GH_TOKEN:
       connection: acme-github
       repositories: [acme/web-app]
       permissions: {contents: write, pull_requests: write}
-  mcp:                                     # MCP tools exposed through the gateway; omitted tools are forbidden
+  # MCP tools exposed through the gateway; omitted tools are forbidden
+  mcp:
     sentry:
-      connection: acme-sentry              # named OAuth or API-key connection held by the access broker
-      granted: [list_issues]               # allowed automatically
-      requestable: [resolve_issue]         # asks an operator to approve
+      # Named OAuth or API-key connection held by the access broker
+      connection: acme-sentry
+      # Allowed automatically
+      granted: [list_issues]
+      # Asks an operator to approve
+      requestable: [resolve_issue]
     linear:
       connection: acme-linear
       granted: [list_issues, create_comment]
