@@ -24,6 +24,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io,
@@ -73,6 +74,28 @@ struct Bootstrap {
     handoff_key: Option<String>,
     demand_key: Option<String>,
     current_sandbox: Option<String>,
+    #[serde(default)]
+    mcp_token: Option<String>,
+    #[serde(default)]
+    mcp_tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    mcp_servers: Vec<String>,
+}
+
+fn valid_mcp_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 128
+        && slug.as_bytes()[0].is_ascii_alphanumeric()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_mcp_token(token: &str) -> bool {
+    token.starts_with("ap_mcp_")
+        && token.len() > "ap_mcp_".len()
+        && token.len() <= 256
+        && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Grant {
@@ -100,7 +123,7 @@ impl Grant {
                 && grant.model_id.bytes().all(|b| b.is_ascii_graphic())
                 && grant.cpus == 1
                 && grant.memory_mib == 1536
-                && (80..=2048).contains(&grant.sealed.len())
+                && (80..=4096).contains(&grant.sealed.len())
                 && grant.exp > grant.iat
                 && grant.exp - grant.iat <= 3600,
             "invalid harness grant"
@@ -157,7 +180,13 @@ impl Grant {
                 && identity.handoff_key.is_some() == bound
                 && tokens
                     .iter()
-                    .all(|s| s.len() == 86 && URL_SAFE_NO_PAD.decode(s).is_ok()),
+                    .all(|s| s.len() == 86 && URL_SAFE_NO_PAD.decode(s).is_ok())
+                && identity.mcp_token.as_deref().is_none_or(valid_mcp_token)
+                && identity
+                    .mcp_tokens
+                    .iter()
+                    .all(|(k, v)| valid_mcp_slug(k) && valid_mcp_token(v))
+                && identity.mcp_servers.iter().all(|s| valid_mcp_slug(s)),
             "invalid session credentials"
         );
         let count = tokens.len();
@@ -430,7 +459,20 @@ async fn run(
         "pi" | "codex" | "agy" => "http://127.0.0.1:18267/v1",
         _ => "http://127.0.0.1:18267",
     };
-    let session = serde_json::json!({"session_id":grant.uuid(),"sandbox":identity.tool_token.is_some(),"model_id":grant.model_id,"model_url":model_url});
+    let has_mcp = config.mcp_gateway_url.is_some()
+        && (!identity.mcp_tokens.is_empty() || identity.mcp_token.is_some());
+    let mut session = serde_json::json!({"session_id":grant.uuid(),"sandbox":identity.tool_token.is_some(),"model_id":grant.model_id,"model_url":model_url});
+    if has_mcp && let Some(obj) = session.as_object_mut() {
+        obj.insert("mcp_url".into(), serde_json::json!("http://127.0.0.1:18268/mcp"));
+        let servers: Vec<&str> = if !identity.mcp_servers.is_empty() {
+            identity.mcp_servers.iter().map(String::as_str).collect()
+        } else {
+            identity.mcp_tokens.keys().map(String::as_str).collect()
+        };
+        if !servers.is_empty() {
+            obj.insert("mcp_servers".into(), serde_json::json!(servers));
+        }
+    }
     fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
     let permissions = fs::Permissions::from_mode(0o700);
     let relative = Path::new("jobs").join(&grant.sub);
@@ -470,6 +512,19 @@ async fn run(
         None
     };
     let model = relay::model(&socket("model"), job, grant, identity.model_token)?;
+    let mcp = if let Some(gateway_url) = config.mcp_gateway_url.as_deref()
+        && (!identity.mcp_tokens.is_empty() || identity.mcp_token.is_some())
+    {
+        Some(relay::mcp(
+            &socket("mcp"),
+            job,
+            gateway_url,
+            identity.mcp_tokens,
+            identity.mcp_token,
+        )?)
+    } else {
+        None
+    };
     if job.join("suspend").try_exists()? {
         return Ok(Completion::suspended());
     }
@@ -512,8 +567,13 @@ async fn run(
         if grant.interface == "tui" {
             vm.arg("-t");
         }
-        for name in ["control", "model", "sandbox"] {
-            if name != "sandbox" || tools.is_some() {
+        for name in ["control", "model", "sandbox", "mcp"] {
+            let include = match name {
+                "sandbox" => tools.is_some(),
+                "mcp" => mcp.is_some(),
+                _ => true,
+            };
+            if include {
                 vm.args([
                     "--mount-socket",
                     &format!("{}:/run/agent-plane/{name}.sock", socket(name).display()),
@@ -566,6 +626,7 @@ async fn run(
         biased;
         result = wait_for_suspend(job) => result?,
         status = &mut exited => {
+            drop(mcp);
             drop(model);
             drop(tools);
             let code = status?;
@@ -573,6 +634,7 @@ async fn run(
             return Ok(Completion::exited(Output{exit_code:code,stdout:String::new(),stderr:String::new()}));
         }
     }
+    drop(mcp);
     drop(model);
     drop(tools);
     let shutdown = async {

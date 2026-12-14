@@ -6,6 +6,7 @@ const MODES = new Set(['tui', 'rpc', 'stream-json']);
 const MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LOOPBACK_URL_RE = /^http:\/\/(?:127\.\d+\.\d+\.\d+|\[::1\])(?::[0-9]+)?(?:\/[A-Za-z0-9_./~-]*)?$/;
+const MCP_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 const [mode = 'tui', ...extra] = process.argv.slice(2);
 if (
@@ -22,7 +23,14 @@ function readSession() {
   if (!raw || typeof raw !== 'object') {
     throw new Error('invalid session.json');
   }
-  const { session_id: sessionId, sandbox, model_id: modelId, model_url: modelUrl } = raw;
+  const {
+    session_id: sessionId,
+    sandbox,
+    model_id: modelId,
+    model_url: modelUrl,
+    mcp_url: mcpUrl,
+    mcp_servers: mcpServers,
+  } = raw;
   if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) {
     throw new Error('session_id must be a canonical UUID');
   }
@@ -35,7 +43,20 @@ function readSession() {
   if (typeof modelUrl !== 'string' || !LOOPBACK_URL_RE.test(modelUrl)) {
     throw new Error('model_url must be a literal loopback HTTP base URL');
   }
-  return { sessionId, sandbox, modelId, modelUrl };
+  if (mcpUrl !== undefined && mcpUrl !== null && (typeof mcpUrl !== 'string' || !LOOPBACK_URL_RE.test(mcpUrl))) {
+    throw new Error('mcp_url must be a literal loopback HTTP base URL');
+  }
+  let normalizedServers = [];
+  if (mcpServers !== undefined && mcpServers !== null) {
+    if (!Array.isArray(mcpServers) || !mcpServers.every(s => typeof s === 'string' && MCP_SLUG_RE.test(s))) {
+      throw new Error('mcp_servers must be an array of safe MCP server names');
+    }
+    if (mcpServers.length > 0 && !mcpUrl) {
+      throw new Error('mcp_servers requires mcp_url');
+    }
+    normalizedServers = mcpServers;
+  }
+  return { sessionId, sandbox, modelId, modelUrl, mcpUrl: mcpUrl ?? null, mcpServers: normalizedServers };
 }
 
 process.umask(0o077);
@@ -50,15 +71,29 @@ const workDir = join(runtime, 'work');
 const agentsDir = join(workDir, '.agents');
 mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
 
+const mcpServers = {};
+const allowedMcp = [];
 if (hasSandboxToken) {
-  const mcpConfig = {
-    mcpServers: {
-      sandbox: {
-        command: '/usr/local/bin/node',
-        args: ['/app/sandbox-mcp.mjs'],
-      },
-    },
+  mcpServers.sandbox = {
+    command: '/usr/local/bin/node',
+    args: ['/app/sandbox-mcp.mjs'],
   };
+  allowedMcp.push('mcp(sandbox/*)');
+}
+if (session.mcpUrl) {
+  if (session.mcpServers.length > 0) {
+    const base = session.mcpUrl.replace(/\/+$/, '');
+    for (const name of session.mcpServers) {
+      mcpServers[name] = { serverUrl: `${base}/${name}` };
+      allowedMcp.push(`mcp(${name}/*)`);
+    }
+  } else {
+    mcpServers['agent-plane'] = { serverUrl: session.mcpUrl };
+    allowedMcp.push('mcp(agent-plane/*)');
+  }
+}
+if (Object.keys(mcpServers).length > 0) {
+  const mcpConfig = { mcpServers };
   writeFileSync(join(agentsDir, 'mcp_config.json'), `${JSON.stringify(mcpConfig, null, 2)}\n`, {
     mode: 0o600,
   });
@@ -76,7 +111,7 @@ const settings = {
       'execute_url(*)',
       'download_url(*)',
     ],
-    allow: hasSandboxToken ? ['mcp(sandbox/*)'] : [],
+    allow: allowedMcp,
   },
 };
 const settingsPath = join(runtime, 'settings.json');

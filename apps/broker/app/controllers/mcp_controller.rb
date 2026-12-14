@@ -82,7 +82,7 @@ class McpController < ActionController::API
     end
 
     mcp_token = McpToken.authenticate(payload["mcp_token"])
-    unless mcp_token && mcp_token.compartment == @settings.compartment
+    unless mcp_token && @settings.authorized_compartment?(mcp_token.compartment)
       return refuse("invalid_mcp_token", 403)
     end
     return refuse("mcp_token_revoked", 403) if mcp_token.revoked?

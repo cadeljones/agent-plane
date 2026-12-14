@@ -64,11 +64,11 @@ fn isolate_vm(uid: u32) -> Result<()> {
     Ok(())
 }
 
-async fn proxy(mut local: TcpStream) -> Result<()> {
-    let mut model = UnixStream::connect("/run/agent-plane/model.sock").await?;
+async fn proxy(mut local: TcpStream, socket_path: &'static str) -> Result<()> {
+    let mut upstream = UnixStream::connect(socket_path).await?;
     timeout(
         Duration::from_secs(300),
-        copy_bidirectional(&mut local, &mut model),
+        copy_bidirectional(&mut local, &mut upstream),
     )
     .await??;
     Ok(())
@@ -82,7 +82,13 @@ async fn serve(mut command: Command, wait_for_editor: bool) -> Result<ExitCode> 
         None
     };
     let listener = TcpListener::bind("127.0.0.1:18267").await?;
+    let mcp_listener = if std::path::Path::new("/run/agent-plane/mcp.sock").exists() {
+        Some(TcpListener::bind("127.0.0.1:18268").await?)
+    } else {
+        None
+    };
     let mut connections = JoinSet::new();
+    let mut mcp_connections = JoinSet::new();
     let mut control = UnixStream::connect("/run/agent-plane/control.sock").await?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut harness = command
@@ -118,11 +124,25 @@ async fn serve(mut command: Command, wait_for_editor: bool) -> Result<ExitCode> 
             }
             result = listener.accept(), if connections.len() < 16 => {
                 let (client, _) = result?;
-                connections.spawn(proxy(client));
+                connections.spawn(proxy(client, "/run/agent-plane/model.sock"));
             }
             Some(outcome) = connections.join_next() => {
                 if let Err(error) = outcome? {
                     eprintln!("model connection: {error}");
+                }
+            }
+            result = async {
+                match &mcp_listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if mcp_connections.len() < 16 => {
+                let (client, _) = result?;
+                mcp_connections.spawn(proxy(client, "/run/agent-plane/mcp.sock"));
+            }
+            Some(outcome) = mcp_connections.join_next() => {
+                if let Err(error) = outcome? {
+                    eprintln!("mcp connection: {error}");
                 }
             }
         }

@@ -26,9 +26,24 @@ LOCAL_API_PLACEHOLDER = "local-bridge-placeholder"
 MAX_SESSION_TOKEN_BYTES = 8192
 
 
+MCP_SLUG_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
+LOOPBACK_URL_RE = re.compile(r"http://(?:127\.\d+\.\d+\.\d+|\[::1\])(?::[0-9]+)?(?:/[A-Za-z0-9_./~-]*)?")
+
+
+def validate_loopback_url(raw, label):
+    if not isinstance(raw, str) or not LOOPBACK_URL_RE.fullmatch(raw):
+        raise ValueError(f"{label} must be a literal loopback HTTP base URL")
+    url = urlsplit(raw)
+    if not ipaddress.ip_address(url.hostname).is_loopback or url.port == 0:
+        raise ValueError(f"{label} must be a literal loopback HTTP base URL")
+    return raw, url.port or 80
+
+
 def session():
     value = json.loads((CONFIG / "session.json").read_text())
-    if not isinstance(value, dict) or value.keys() != {"session_id", "sandbox", "model_id", "model_url"}:
+    required = {"session_id", "sandbox", "model_id", "model_url"}
+    allowed = required | {"mcp_url", "mcp_servers"}
+    if not isinstance(value, dict) or not required.issubset(value.keys()) or not value.keys().issubset(allowed):
         raise ValueError("expected session_id, sandbox, model_id and model_url")
     session_id = value["session_id"]
     if not isinstance(session_id, str) or str(UUID(session_id)) != session_id:
@@ -38,13 +53,22 @@ def session():
     model = value["model_id"]
     if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/\-]{0,199}", model):
         raise ValueError("invalid model_id")
-    model_url = value["model_url"]
-    if not isinstance(model_url, str) or not re.fullmatch(r"http://(?:127\.\d+\.\d+\.\d+|\[::1\])(?::[0-9]+)?(?:/[A-Za-z0-9_./~-]*)?", model_url):
-        raise ValueError("model_url must be a literal loopback HTTP base URL")
-    url = urlsplit(model_url)
-    if not ipaddress.ip_address(url.hostname).is_loopback or url.port == 0:
-        raise ValueError("model_url must be a literal loopback HTTP base URL")
-    return session_id, value["sandbox"], model, model_url, url.port or 80
+    model_url, model_port = validate_loopback_url(value["model_url"], "model_url")
+    mcp_url = None
+    mcp_port = None
+    if value.get("mcp_url") is not None:
+        mcp_url, mcp_port = validate_loopback_url(value["mcp_url"], "mcp_url")
+    mcp_servers = []
+    if value.get("mcp_servers") is not None:
+        raw_servers = value["mcp_servers"]
+        if not isinstance(raw_servers, list) or not all(
+            isinstance(name, str) and MCP_SLUG_RE.fullmatch(name) for name in raw_servers
+        ):
+            raise ValueError("mcp_servers must be a list of safe MCP server names")
+        if raw_servers and mcp_url is None:
+            raise ValueError("mcp_servers requires mcp_url")
+        mcp_servers = raw_servers
+    return session_id, value["sandbox"], model, model_url, model_port, mcp_url, mcp_port, mcp_servers
 
 
 def read_session_token():
@@ -136,7 +160,7 @@ def main():
         raise ValueError("Claude must run as an unprivileged user")
     require_loopback()
     os.umask(0o077)
-    session_id, sandbox, model, model_url, model_port = session()
+    session_id, sandbox, model, model_url, model_port, mcp_url, mcp_port, mcp_servers = session()
     lock = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -149,18 +173,30 @@ def main():
     tmp = home / "tmp"
     mcp = {"mcpServers": {}}
     ports = [model_port]
+    allowed_tools = []
     if sandbox:
         port, url = start_bridge()
         ports.append(port)
         mcp["mcpServers"]["sandbox"] = {"type": "http", "url": url}
+        allowed_tools.extend(f"mcp__sandbox__{name}" for name in FIELDS)
+    if mcp_url is not None:
+        ports.append(mcp_port)
+        if mcp_servers:
+            base = mcp_url.rstrip("/")
+            for name in mcp_servers:
+                mcp["mcpServers"][name] = {"type": "http", "url": f"{base}/{name}"}
+                allowed_tools.append(f"mcp__{name}__*")
+        else:
+            mcp["mcpServers"]["agent-plane"] = {"type": "http", "url": mcp_url}
+            allowed_tools.append("mcp__agent-plane__*")
     prompt = ("You are running a hosted Agent Plane session. "
               + ("Use only the sandbox MCP tools for shell and filesystem operations." if sandbox
                  else "This session has no shell or filesystem tools."))
     args = [str(CLAUDE), "--bare", "--restricted", "--tools", "", "--strict-mcp-config",
             "--mcp-config", json.dumps(mcp), "--setting-sources", "", "--disable-slash-commands",
             "--permission-mode", "dontAsk", "--model", model, "--system-prompt", prompt, identity, session_id]
-    if sandbox:
-        args.extend(["--allowedTools", ",".join(f"mcp__sandbox__{name}" for name in FIELDS)])
+    if allowed_tools:
+        args.extend(["--allowedTools", ",".join(allowed_tools)])
     if sys.argv[1] == "stream-json":
         args.extend(["--print", "--verbose", "--output-format", "stream-json"])
     env = {

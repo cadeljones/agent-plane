@@ -19,7 +19,7 @@ class HarnessLaunch
   end
 
   def call(token)
-    claims = verify(token, "ap-host+jwt", [CLAIMS, ON_DEMAND], 300, allow_template: true)
+    claims, resolved = verify(token, "ap-host+jwt", [CLAIMS, ON_DEMAND], 300, allow_template: true, return_resolved: true)
     harness, interface, model = claims.values_at("harness", "interface", "model_id")
     seconds = claims["lease_seconds"]
     model_allowed = if @settings.catalog
@@ -40,7 +40,7 @@ class HarnessLaunch
       end
     end
 
-    lease = reserve(claims, Digest::SHA256.hexdigest(token))
+    lease = reserve(claims, Digest::SHA256.hexdigest(token), resolved: resolved)
     return lease unless lease.status == "reserved"
 
     if lease.expires_at <= Time.now.to_i
@@ -76,7 +76,7 @@ class HarnessLaunch
     value.is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(value)
   end
 
-  def verify(token, type, keys, window, allow_template: false)
+  def verify(token, type, keys, window, allow_template: false, return_resolved: false)
     claims = CompactJws.verify(token, @settings.operator_key, type: type)
     claim_keys = if claims.is_a?(Hash)
       (allow_template ? (claims.keys - OPTIONAL_CLAIMS) : claims.keys).sort
@@ -88,7 +88,7 @@ class HarnessLaunch
         claims["iat"].is_a?(Integer) && claims["exp"].is_a?(Integer) && (1..window).cover?(claims["exp"] - claims["iat"])
       raise LaunchAuthorization::Invalid
     end
-    @settings.authorize_catalog_binding!(
+    resolved = @settings.authorize_catalog_binding!(
       project: claims["project"],
       compartment: claims["compartment"],
       policy_revision: claims["policy_revision"],
@@ -98,12 +98,12 @@ class HarnessLaunch
       model_id: claims["model_id"],
       thinking_level: claims["thinking_level"]
     )
-    claims
+    return_resolved ? [claims, resolved] : claims
   rescue CompactJws::Invalid
     raise LaunchAuthorization::Invalid
   end
 
-  def reserve(claims, digest)
+  def reserve(claims, digest, resolved: nil)
     HarnessLease.transaction do
       now = Time.now.to_i
       HarnessLease.expire_due!(now)
@@ -127,7 +127,8 @@ class HarnessLaunch
       lease.request_limit = @settings.request_limit if route || (route_key && @settings.catalog && @settings.request_limit)
       payload = lease.attributes.slice("session_id", "project", "compartment", "harness", "interface", "model_id",
         "sandbox_id", "cpus", "memory_mib").merge("aud" => lease.runtime_id, "sub" => lease.harness_id,
-          "jti" => lease.operation_id, "iat" => now, "exp" => lease.expires_at, "sealed" => lease.sealed_tokens(@settings))
+          "jti" => lease.operation_id, "iat" => now, "exp" => lease.expires_at,
+          "sealed" => lease.sealed_tokens(@settings, template: resolved&.template))
       lease.signed_lease = CompactJws.sign(payload, @settings.lease_key, type: "ap-harness+jwt")
       lease.save!
       lease

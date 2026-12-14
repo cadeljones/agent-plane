@@ -6,6 +6,8 @@ const MODES = new Set(['tui', 'rpc', 'stream-json']);
 const MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LOOPBACK_URL_RE = /^http:\/\/(?:127\.\d+\.\d+\.\d+|\[::1\])(?::[0-9]+)?(?:\/[A-Za-z0-9_./~-]*)?$/;
+const MCP_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const TOML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const LOCAL_API_PLACEHOLDER = 'local-bridge-placeholder';
 
 const [mode = 'tui', ...extra] = process.argv.slice(2);
@@ -23,7 +25,14 @@ function readSession() {
   if (!raw || typeof raw !== 'object') {
     throw new Error('invalid session.json');
   }
-  const { session_id: sessionId, sandbox, model_id: modelId, model_url: modelUrl } = raw;
+  const {
+    session_id: sessionId,
+    sandbox,
+    model_id: modelId,
+    model_url: modelUrl,
+    mcp_url: mcpUrl,
+    mcp_servers: mcpServers,
+  } = raw;
   if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) {
     throw new Error('session_id must be a canonical UUID');
   }
@@ -36,10 +45,23 @@ function readSession() {
   if (typeof modelUrl !== 'string' || !LOOPBACK_URL_RE.test(modelUrl)) {
     throw new Error('model_url must be a literal loopback HTTP base URL');
   }
-  return { sessionId, sandbox, modelId, modelUrl };
+  if (mcpUrl !== undefined && mcpUrl !== null && (typeof mcpUrl !== 'string' || !LOOPBACK_URL_RE.test(mcpUrl))) {
+    throw new Error('mcp_url must be a literal loopback HTTP base URL');
+  }
+  let normalizedServers = [];
+  if (mcpServers !== undefined && mcpServers !== null) {
+    if (!Array.isArray(mcpServers) || !mcpServers.every(s => typeof s === 'string' && MCP_SLUG_RE.test(s))) {
+      throw new Error('mcp_servers must be an array of safe MCP server names');
+    }
+    if (mcpServers.length > 0 && !mcpUrl) {
+      throw new Error('mcp_servers requires mcp_url');
+    }
+    normalizedServers = mcpServers;
+  }
+  return { sessionId, sandbox, modelId, modelUrl, mcpUrl: mcpUrl ?? null, mcpServers: normalizedServers };
 }
 
-function buildConfigToml(modelUrl, enableSandboxMcp) {
+function buildConfigToml(modelUrl, enableSandboxMcp, mcpUrl, mcpServers) {
   const lines = [
     'approval_policy = "never"',
     'sandbox_mode = "read-only"',
@@ -64,6 +86,25 @@ function buildConfigToml(modelUrl, enableSandboxMcp) {
       'args = ["/app/sandbox-mcp.mjs"]',
     );
   }
+  if (mcpUrl) {
+    if (mcpServers && mcpServers.length > 0) {
+      const base = mcpUrl.replace(/\/+$/, '');
+      for (const name of mcpServers) {
+        const key = TOML_BARE_KEY_RE.test(name) ? name : JSON.stringify(name);
+        lines.push(
+          '',
+          `[mcp_servers.${key}]`,
+          `url = ${JSON.stringify(`${base}/${name}`)}`,
+        );
+      }
+    } else {
+      lines.push(
+        '',
+        '[mcp_servers.agent_plane]',
+        `url = ${JSON.stringify(mcpUrl)}`,
+      );
+    }
+  }
   return `${lines.join('\n')}\n`;
 }
 
@@ -74,9 +115,11 @@ const hasSandboxToken = session.sandbox && existsSync('/config/session.token');
 const codexStateDir = '/data/codex';
 mkdirSync(codexStateDir, { recursive: true, mode: 0o700 });
 const runtime = mkdtempSync('/tmp/hosted-codex-');
-writeFileSync(join(runtime, 'config.toml'), buildConfigToml(session.modelUrl, hasSandboxToken), {
-  mode: 0o600,
-});
+writeFileSync(
+  join(runtime, 'config.toml'),
+  buildConfigToml(session.modelUrl, hasSandboxToken, session.mcpUrl, session.mcpServers),
+  { mode: 0o600 },
+);
 
 const codexFlags = [
   '--dangerously-bypass-approvals-and-sandbox',

@@ -37,7 +37,7 @@ class HarnessLease < ActiveRecord::Base
     Base64.urlsafe_encode64(settings.lease_key.sign(nil, "ap-#{purpose}-v1:#{session_id}:#{harness_id}"), padding: false)
   end
 
-  def sealed_tokens(settings)
+  def sealed_tokens(settings, template: nil)
     generation = HarnessLease.where(session_id: session_id).count + 1
     tokens = {generation: generation, pane_token: token(settings, "pane"), model_token: token(settings, "model")}
     if sandbox_id || workspace_seconds
@@ -57,11 +57,56 @@ class HarnessLease < ActiveRecord::Base
         tokens[:workspace_token] = settings.workspace_token(session_id, sandbox_id, sandbox.bound_harness_id)
       end
     end
+    mcp_tokens = issue_mcp_tokens(settings, template)
+    unless mcp_tokens.empty?
+      tokens[:mcp_tokens] = mcp_tokens
+      tokens[:mcp_servers] = mcp_tokens.keys.sort
+    end
     cipher = OpenSSL::Cipher.new("aes-256-gcm").encrypt
     cipher.key = settings.host_key
     nonce = cipher.random_iv
     cipher.auth_data = "ap-harness-v1:#{runtime_id}:#{harness_id}"
     encrypted = cipher.update(JSON.generate(tokens)) + cipher.final
     Base64.urlsafe_encode64(nonce + encrypted + cipher.auth_tag(16), padding: false)
+  end
+
+  private
+
+  def issue_mcp_tokens(settings, template)
+    mcp_grants = template&.grants&.dig("mcp")
+    return {} unless mcp_grants.is_a?(Hash) && !mcp_grants.empty?
+    return {} unless ActiveRecord::Base.connection.data_source_exists?("mcp_tokens") &&
+      ActiveRecord::Base.connection.data_source_exists?("connections")
+
+    ttl = [[expires_at - Time.now.to_i, 1].max, settings.max_lease_seconds].min
+    mcp_grants.each_with_object({}) do |(toolkit, entry), issued|
+      next if toolkit == "sandbox" || !entry.is_a?(Hash)
+
+      connection_name = entry["connection"]
+      next unless connection_name.is_a?(String) && !connection_name.strip.empty?
+
+      connection = Connection.active.find_by(name: connection_name, compartment: compartment)
+      next unless connection
+
+      upstream_url = entry["upstream_url"].presence || connection.metadata["upstream_url"].presence
+      next if upstream_url.blank?
+
+      allowed_tools = entry["granted"]
+      next unless allowed_tools.is_a?(Array) && !allowed_tools.empty?
+
+      forbidden_tools = entry["forbidden"] if entry["forbidden"].is_a?(Array)
+      _record, raw_token = McpToken.issue!(
+        session_id: session_id,
+        compartment: compartment,
+        toolkit: toolkit,
+        connection_name: connection.name,
+        upstream_url: upstream_url,
+        allowed_tools: allowed_tools,
+        forbidden_tools: forbidden_tools,
+        ttl_seconds: ttl,
+        max_ttl_seconds: settings.max_lease_seconds
+      )
+      issued[toolkit] = raw_token
+    end
   end
 end

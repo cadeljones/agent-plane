@@ -1,11 +1,11 @@
-use super::{Grant, demand::Workspace};
+use super::{Grant, demand::Workspace, valid_mcp_slug};
 use crate::{lease, workspace};
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use axum::{
     body::{Body, Bytes},
     http::{
         HeaderMap, Method, Request, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE},
+        header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
     },
     response::{IntoResponse, Response},
 };
@@ -16,8 +16,10 @@ use hyper::{body::Incoming, client::conn::http1, server, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sha2::Sha256;
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     future::Future,
+    io,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, OnceLock},
@@ -26,7 +28,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::{UnixListener, UnixStream},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpStream, UnixListener, UnixStream},
     sync::{Semaphore, SemaphorePermit},
     task::{JoinHandle, JoinSet},
     time::{Timeout, timeout},
@@ -35,7 +38,52 @@ use tokio::{
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
-type UpstreamConnection = http1::Connection<TokioIo<UnixStream>, Body>;
+enum UpstreamStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+type UpstreamConnection = http1::Connection<TokioIo<UpstreamStream>, Body>;
 
 struct UpstreamBody {
     body: Incoming,
@@ -160,7 +208,7 @@ pub async fn send(
         let stream = UnixStream::connect(socket)
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        let (mut sender, conn) = http1::handshake(TokioIo::new(UpstreamStream::Unix(stream)))
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let mut connection = Box::pin(timeout(CONNECTION_TIMEOUT, conn));
@@ -355,6 +403,291 @@ pub fn tools(
         suspend: job.join("suspend"),
     };
     listen(socket, "/v1/tools", route, 512 * 1024)
+}
+
+enum McpUpstream {
+    Unix(PathBuf),
+    Tcp {
+        addr: String,
+        host: String,
+        base_path: String,
+    },
+}
+
+impl McpUpstream {
+    fn parse(raw: &str) -> Result<Self> {
+        if let Some(sock) = raw.strip_prefix("unix://") {
+            ensure!(sock.starts_with('/') && sock.len() > 1, "invalid unix MCP gateway URL");
+            return Ok(Self::Unix(PathBuf::from(sock)));
+        }
+        let Some(rest) = raw.strip_prefix("http://") else {
+            bail!("unsupported MCP gateway URL scheme");
+        };
+        ensure!(
+            !rest.contains(['?', '#', '@']) && !rest.bytes().any(|b| b.is_ascii_whitespace()),
+            "invalid MCP gateway URL"
+        );
+        let (authority, path) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
+            None => (rest, String::new()),
+        };
+        ensure!(!authority.is_empty(), "missing MCP gateway host");
+        let base_path = if path == "/" { String::new() } else { path };
+        let addr = if authority.starts_with('[') {
+            if authority.contains("]:") {
+                authority.to_owned()
+            } else {
+                format!("{authority}:80")
+            }
+        } else if authority.contains(':') {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        };
+        Ok(Self::Tcp {
+            addr,
+            host: authority.to_owned(),
+            base_path,
+        })
+    }
+
+    fn host_header(&self) -> &str {
+        match self {
+            Self::Unix(_) => "localhost",
+            Self::Tcp { host, .. } => host,
+        }
+    }
+
+    fn base_path(&self) -> &str {
+        match self {
+            Self::Unix(_) => "",
+            Self::Tcp { base_path, .. } => base_path,
+        }
+    }
+
+    async fn connect(&self) -> Result<UpstreamStream, StatusCode> {
+        match self {
+            Self::Unix(path) => UnixStream::connect(path)
+                .await
+                .map(UpstreamStream::Unix)
+                .map_err(|_| StatusCode::BAD_GATEWAY),
+            Self::Tcp { addr, .. } => TcpStream::connect(addr)
+                .await
+                .map(UpstreamStream::Tcp)
+                .map_err(|_| StatusCode::BAD_GATEWAY),
+        }
+    }
+}
+
+struct McpRoute {
+    upstream: McpUpstream,
+    tokens: BTreeMap<String, String>,
+    default_token: Option<String>,
+    permits: Semaphore,
+    suspend: PathBuf,
+}
+
+impl McpRoute {
+    fn check_suspend(&self) -> Result<(), StatusCode> {
+        match self.suspend.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(error) => {
+                eprintln!("checking harness suspension: {error}");
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            }
+        }
+    }
+
+    fn resolve(&self, req_path: &str) -> Result<(String, &str), StatusCode> {
+        if let Some(toolkit) = req_path.strip_prefix("/mcp/") {
+            if !valid_mcp_slug(toolkit) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let token = self
+                .tokens
+                .get(toolkit)
+                .or(self.default_token.as_ref())
+                .map(String::as_str)
+                .ok_or(StatusCode::FORBIDDEN)?;
+            return Ok((format!("{}/mcp/{toolkit}", self.upstream.base_path()), token));
+        }
+        if req_path == "/mcp" {
+            if self.tokens.len() == 1
+                && let Some((toolkit, token)) = self.tokens.iter().next()
+            {
+                return Ok((format!("{}/mcp/{toolkit}", self.upstream.base_path()), token));
+            }
+            if let Some(token) = self.default_token.as_deref() {
+                return Ok((format!("{}/mcp", self.upstream.base_path()), token));
+            }
+        }
+        Err(StatusCode::NOT_FOUND)
+    }
+}
+
+async fn forward_mcp<'a>(
+    route: &'a McpRoute,
+    admitted: &OnceLock<SemaphorePermit<'a>>,
+    request: Request<Incoming>,
+) -> Result<Response, StatusCode> {
+    const MAX_MCP_BODY: usize = 4 * 1024 * 1024;
+    route.check_suspend()?;
+    if request.method() != Method::POST {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let (upstream_path, token) = route.resolve(request.uri().path())?;
+    let permit = route
+        .permits
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    admitted
+        .set(permit)
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let content_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let mcp_session_id = request
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = request.into_body();
+    if body.size_hint().lower() > MAX_MCP_BODY as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let body = timeout(UPLOAD_TIMEOUT, Limited::new(body, MAX_MCP_BODY).collect())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| {
+            if error.is::<LengthLimitError>() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })?
+        .to_bytes();
+    route.check_suspend()?;
+
+    let mut req_builder = Request::post(upstream_path)
+        .header("Host", route.upstream.host_header())
+        .header(CONTENT_TYPE, content_type)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header("Connection", "close");
+    if let Some(session_id) = mcp_session_id {
+        req_builder = req_builder.header("Mcp-Session-Id", session_id);
+    }
+    let upstream_req = req_builder
+        .body(Body::from(body))
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let exchange = async {
+        let stream = route.upstream.connect().await?;
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let mut connection = Box::pin(timeout(CONNECTION_TIMEOUT, conn));
+        let mut connection_active = true;
+        let response = {
+            let send = sender.send_request(upstream_req);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                response = &mut send => response,
+                closed = &mut connection => {
+                    closed.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                    connection_active = false;
+                    send.await
+                }
+            }
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+        };
+        let mut result = Response::builder()
+            .status(response.status())
+            .header("Cache-Control", "no-store");
+        if let Some(ct) = response.headers().get(CONTENT_TYPE) {
+            result = result.header(CONTENT_TYPE, ct);
+        }
+        if let Some(length) = response.headers().get("content-length") {
+            result = result.header("content-length", length);
+        }
+        if let Some(sid) = response.headers().get("mcp-session-id") {
+            result = result.header("mcp-session-id", sid);
+        }
+        result
+            .body(Body::new(UpstreamBody {
+                body: response.into_body(),
+                connection: connection_active.then_some(connection),
+            }))
+            .map_err(|_| StatusCode::BAD_GATEWAY)
+    };
+    timeout(Duration::from_secs(60), exchange)
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+}
+
+async fn serve_mcp(listener: UnixListener, route: McpRoute) -> io::Result<()> {
+    let connection_limit = 2 * route.permits.available_permits();
+    let route = Arc::new(route);
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if connections.len() < connection_limit => {
+                let (stream, _) = accepted?;
+                let route = route.clone();
+                connections.spawn(async move {
+                    let admitted = OnceLock::new();
+                    let route = &*route;
+                    let admitted = &admitted;
+                    let service = service_fn(move |request| async move {
+                        Ok::<_, Infallible>(
+                            forward_mcp(route, admitted, request).await.into_response()
+                        )
+                    });
+                    let result = timeout(
+                        CONNECTION_TIMEOUT,
+                        server::conn::http1::Builder::new()
+                            .keep_alive(false)
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(10))
+                            .serve_connection(TokioIo::new(stream), service),
+                    ).await;
+                    if !matches!(result, Ok(Ok(()))) && admitted.get().is_some() {
+                        eprintln!("harness mcp relay connection: {result:?}");
+                    }
+                });
+            }
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result {
+                    eprintln!("harness mcp relay task: {error}");
+                }
+            }
+        }
+    }
+}
+
+pub fn mcp(
+    socket: &Path,
+    job: &Path,
+    gateway_url: &str,
+    tokens: BTreeMap<String, String>,
+    default_token: Option<String>,
+) -> Result<Listener> {
+    let upstream = McpUpstream::parse(gateway_url)?;
+    let listener = UnixListener::bind(socket)?;
+    let route = McpRoute {
+        upstream,
+        tokens,
+        default_token,
+        permits: Semaphore::new(16),
+        suspend: job.join("suspend"),
+    };
+    Ok(Listener(tokio::spawn(serve_mcp(listener, route))))
 }
 
 #[cfg(test)]

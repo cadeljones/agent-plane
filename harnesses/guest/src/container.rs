@@ -130,6 +130,7 @@ pub fn check() -> Result<()> {
             "/run/agent-plane/sandbox.sock",
             fs::exists("/config/session.token")?,
         ),
+        ("/run/agent-plane/mcp.sock", false),
     ] {
         let result = match fs::symlink_metadata(path) {
             Err(error) if !required && error.kind() == io::ErrorKind::NotFound => continue,
