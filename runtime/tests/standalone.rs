@@ -878,6 +878,7 @@ fn unfinished_handoff_without_a_boot_releases_capacity_and_keeps_replay_record()
     let signed = server.sign(&claims());
     server.request(TOKEN, Some(&signed), 200);
     server.wait();
+    server.restart();
     fs::remove_file(job(&server).join("result")).unwrap();
     let invoked = server.events.join("invoked");
     fs::remove_file(&invoked).unwrap();
@@ -1136,7 +1137,11 @@ fi
         .output()
         .unwrap();
     assert!(!delayed_boot.status.success());
-    assert!(String::from_utf8_lossy(&delayed_boot.stderr).contains("sandbox already terminated"));
+    let stderr = String::from_utf8_lossy(&delayed_boot.stderr);
+    assert!(
+        stderr.contains("sandbox already terminated"),
+        "expected sandbox already terminated, got: {stderr}"
+    );
     assert_clean(&job(&server));
     assert_eq!(fs::read_to_string(cache).unwrap(), "public input");
     assert_eq!(

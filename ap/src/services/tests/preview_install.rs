@@ -428,7 +428,7 @@ fn preview_ingress_rejects_an_occupied_port_and_a_matching_404_without_ownership
     drop(occupied);
 
     let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
-    let impostor = preview_ingress::bind(port).unwrap();
+    let impostor = bind_after_release(port);
     let server = thread::spawn(move || {
         let mut stream = accept_ingress_probe(&impostor);
         write_ingress_404(&mut stream);
@@ -464,7 +464,7 @@ fn preview_ingress_requires_the_same_ownership_lock_after_the_404() {
     set_preview_port(&bundle, port);
     put(&bundle, "preview.tar", "preview image");
     let services = Services::install(&root, &bundle, REPO, None, &[]).unwrap();
-    let listener = preview_ingress::bind(port).unwrap();
+    let listener = bind_after_release(port);
     let path = services.dir.join(format!("preview-ingress-{port}.lock"));
     let publish_lock = move || {
         let lock = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
@@ -691,6 +691,20 @@ fn generated_preview_identity_supports_runtime_tls_and_is_deployment_specific() 
         assert_eq!(result.is_ok(), success);
         if success {
             assert_eq!(&reply, b"pong");
+        }
+    }
+}
+
+fn bind_after_release(port: u16) -> std::net::TcpListener {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match preview_ingress::bind(port) {
+            Ok(listener) => return listener,
+            Err(error) if std::time::Instant::now() < deadline => {
+                let _ = error;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("failed to bind released port {port}: {error:#}"),
         }
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     reservations::{Claim, durable, ending, supervisor_live},
     workspace,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -735,7 +735,13 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     } else if is_workspace || snapshot || scoped || worker {
         gate.lock()?;
     } else {
-        gate.try_lock()?;
+        match gate.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) if ending(job)? => {
+                bail!("sandbox already terminated");
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     ensure!(!ending(job)?, "sandbox already terminated");
     ensure!(

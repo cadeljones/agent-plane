@@ -184,9 +184,14 @@ pub fn cancel_command(job: &Path, boot: &str) -> Result<(), StatusCode> {
         return Err(StatusCode::NOT_FOUND);
     }
     let claim = Claim::read(job).map_err(internal)?;
-    let _gate = engine::try_gate(job)
-        .map_err(internal)?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if ending(job).map_err(internal)? {
+        return Ok(());
+    }
+    let _gate = match engine::try_gate(job).map_err(internal)? {
+        Some(gate) => gate,
+        None if ending(job).map_err(internal)? => return Ok(()),
+        None => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
     if !ending(job).map_err(internal)? {
         if claim.boot != boot || lease::now().map_err(internal)? >= claim.exp {
             return Err(StatusCode::CONFLICT);

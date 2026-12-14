@@ -1484,17 +1484,17 @@ mod tests {
         let sock_meta = fs::symlink_metadata(&sock).unwrap();
         assert_eq!(sock_meta.mode() & 0o777, 0o600);
 
-        // Wait for detached process PID file to appear.
+        // Wait for detached process PID file to be written.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !detached_pid_file.exists() {
+        let detached_pid: i32 = loop {
+            if let Ok(contents) = fs::read_to_string(&detached_pid_file)
+                && let Ok(pid) = contents.trim().parse::<i32>()
+            {
+                break pid;
+            }
             assert!(Instant::now() < deadline, "detached PID file never written");
             sleep(Duration::from_millis(25)).await;
-        }
-        let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
         assert!(pid_alive(detached_pid));
 
         // GET /v1/status

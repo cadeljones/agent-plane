@@ -89,7 +89,16 @@ fn preview_ingress_ownership_requires_exact_bind_and_ends_on_cancellation() {
             ingress.abort();
             assert!(ingress.await.unwrap_err().is_cancelled());
             assert!(ownership.require_locked().is_err());
-            assert!(bind(port).is_ok());
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    if bind(port).is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
         });
 }
 
