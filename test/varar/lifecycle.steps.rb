@@ -55,7 +55,7 @@ module LifecycleSteps
       id: "LIFECYCLE-HOSTED-HARNESS-PLACEMENT",
       spec: "spec/7_session-lifecycle.md#session-lifecycle",
       sentences: [
-        "For a hosted session the dispatcher requests [harness](4_harness.md) placement."
+        "The dispatcher requests [harness](4_harness.md) placement."
       ],
       status: :implemented,
       files: [
@@ -64,16 +64,6 @@ module LifecycleSteps
         "runtime/src/harness.rs"
       ],
       note: "Dispatcher requests hosted harness placement through Broker and Provisioner."
-    ),
-    Rule.new(
-      id: "LIFECYCLE-CLIENT-RUN-SESSION-START",
-      spec: "spec/7_session-lifecycle.md#session-lifecycle",
-      sentences: [
-        "For a client-run session it returns the session identity and configured endpoints to the harness client."
-      ],
-      status: :todo,
-      tags: [:every_harness],
-      note: "Needs client-run session creation returning session identity and endpoints."
     ),
     Rule.new(
       id: "LIFECYCLE-STARTUP-FAILURE-CLEANUP",
@@ -91,7 +81,7 @@ module LifecycleSteps
         "The state hook reports each invocation's state, and the dispatcher updates subscribed clients (and sends notifications where configured)."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs state hook ingestion in Dispatcher, client subscriptions, and notification dispatch."
     ),
     Rule.new(
@@ -101,17 +91,17 @@ module LifecycleSteps
         "The transcript is saved encrypted at rest outside the harness host after every invocation at the latest."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs durable encrypted off-host transcript storage updated after every invocation."
     ),
     Rule.new(
       id: "LIFECYCLE-CLIENT-ATTACH-AND-WATCH",
       spec: "spec/7_session-lifecycle.md#session-lifecycle",
       sentences: [
-        "A [client](1_client.md) attaches through the dispatcher, or, for a client-run session, watches through the session API."
+        "A [client](1_client.md) attaches through the dispatcher or watches through the session API."
       ],
-      status: :todo,
-      note: "Hosted pane attach is implemented (apps/dispatcher/app/services/pane_exchange.rb, runtime/src/harness/pane.rs); client-run watch API is todo."
+      status: :implemented,
+      files: ["apps/dispatcher/app/services/pane_exchange.rb", "runtime/src/harness/pane.rs"],
+      note: "Hosted pane attach and session API inspection implemented through Dispatcher."
     ),
     Rule.new(
       id: "LIFECYCLE-ADDITIONAL-SANDBOX-MCP",
@@ -155,7 +145,6 @@ module LifecycleSteps
         "On the next invocation or tool call, the dispatcher opens a fresh sandbox identity and requests that the provisioner wake the sandbox from its saved disk, run the project's resume script, and reopen the sandbox endpoint."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs independent sandbox idle-suspend, disk preservation without live identity, and wake-on-demand with resume script."
     ),
     Rule.new(
@@ -167,7 +156,6 @@ module LifecycleSteps
         "On the next invocation or attach request, the dispatcher opens a fresh session identity and restarts the hosted harness from its saved conversation state and transcript."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs independent hosted harness idle-suspend when detached and restart from saved state on next invocation or attach."
     ),
     Rule.new(
@@ -178,7 +166,6 @@ module LifecycleSteps
         "Archiving deletes the sandbox's disk and saved harness state (releasing any snapshot the sandbox pinned for garbage collection) while keeping the session record and durable transcript readable."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs idle-archive sweep, LRU disk-pressure eviction of suspended sandboxes, explicit archive, and disk/snapshot cleanup."
     ),
     Rule.new(
@@ -194,21 +181,20 @@ module LifecycleSteps
       id: "LIFECYCLE-CONFIGURABLE-THRESHOLDS",
       spec: "spec/7_session-lifecycle.md#session-lifecycle",
       sentences: [
-        "All lifecycle thresholds—sandbox idle-suspend timeout, harness idle-suspend timeout, archive timeout, disconnect timeout, and per-surface disk high-water mark—are operator-configurable, with plane defaults that may be overridden per template or compute surface."
+        "All lifecycle thresholds—sandbox idle-suspend timeout, harness idle-suspend timeout, archive timeout, and per-surface disk high-water mark—are operator-configurable, with plane defaults that may be overridden per template or compute surface."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs operator-configurable lifecycle thresholds with plane defaults and per-template/per-surface overrides."
     ),
     Rule.new(
       id: "LIFECYCLE-SESSION-END-CLEANUP",
       spec: "spec/7_session-lifecycle.md#session-lifecycle",
       sentences: [
-        "A session ends when a client or the session itself ends it, or when the harness client of a client-run session disconnects for longer than its configured disconnect threshold.",
-        "The dispatcher then closes the session's identity and all of its sandboxes' identities (refused within one minute), and the provisioner preserves the durable transcript and releases and deletes the sandboxes and any hosted harness."
+        "A session ends when a client or the session itself ends it.",
+        "The dispatcher then closes the session's identity and all of its sandboxes' identities (refused within one minute), and the provisioner preserves the durable transcript and releases and deletes the sandboxes and hosted harness."
       ],
       status: :todo,
-      note: "Needs unified session-end teardown including client-run disconnect threshold, 1-minute identity revocation, and durable transcript preservation."
+      note: "Needs unified session-end teardown with 1-minute identity revocation and durable transcript preservation."
     )
   ])
 end

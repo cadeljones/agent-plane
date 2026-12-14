@@ -38,12 +38,11 @@ module ProvisionerSteps
       sentences: [
         "**Hosted harness placement.** Place the harness on a harness host on an allowed surface.",
         "Start it through the adapter with the session's identity and only the configured endpoints.",
-        "This operation neither creates nor requires a sandbox.",
-        "Client-run harnesses skip it."
+        "This operation neither creates nor requires a sandbox."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
-      note: "Hosted harness placement exists in apps/provisioner and runtime/src/harness.rs; needs uniform adapter startup, sandbox-optional mode, and client-run skip."
+      tags: [:every_harness],
+      note: "Hosted harness placement exists in apps/provisioner and runtime/src/harness.rs; needs uniform adapter startup and sandbox-optional mode."
     ),
     Rule.new(
       id: "PROV-LEASE-ENFORCEMENT",

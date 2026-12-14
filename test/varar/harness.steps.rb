@@ -32,7 +32,7 @@ module HarnessSteps
       id: "HARNESS-HOSTED-PLACEMENT",
       spec: "spec/4_harness.md#where-it-runs",
       sentences: [
-        "**Hosted:** the provisioner places the harness on a harness host the plane runs, on a compute surface the template allows and outside every sandbox's VM.",
+        "Every harness is hosted: the provisioner places it on a harness host the plane runs, on a compute surface the template allows and outside every sandbox's VM.",
         "A terminal client attaches to its named pane through the dispatcher's tunnel, and it outlives any client connection."
       ],
       status: :implemented,
@@ -44,18 +44,6 @@ module HarnessSteps
         "runtime/src/harness/pane.rs"
       ],
       note: "Hosted harnesses run outside sandbox VMs and expose named panes via Broker-signed pane_token through Dispatcher."
-    ),
-    Rule.new(
-      id: "HARNESS-CLIENT-RUN",
-      spec: "spec/4_harness.md#where-it-runs",
-      sentences: [
-        "**Client-run:** a harness client runs the harness on the operator's machine.",
-        "The plane provides the session's identity and configured endpoints, and the session lasts while that harness runs it.",
-        "When launched inside an untrusted repository checkout on the operator's laptop, the client launches the harness with strict confinement flags (such as `claude --bare --strict-mcp-config`) so repo-local settings, MCP definitions, and hooks cannot execute code on the laptop."
-      ],
-      status: :todo,
-      tags: [:every_harness],
-      note: "Needs client-run session launch mode with strict laptop confinement flags across supported harnesses."
     ),
     Rule.new(
       id: "HARNESS-HOST-NO-EXECUTION",
@@ -93,7 +81,7 @@ module HarnessSteps
         "Without a toolkit it exposes no MCP tools."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs adapter-level tool gating for sandbox-less sessions and toolkit-less MCP omission."
     ),
     Rule.new(
@@ -101,21 +89,11 @@ module HarnessSteps
       spec: "spec/4_harness.md#tools",
       sentences: [
         "**The sandbox endpoint,** for every shell command, file read, file write and edit.",
-        "A hosted harness has no local filesystem or shell tool; a harness adapter turns those tools into sandbox calls."
+        "A harness has no local filesystem or shell tool; a harness adapter turns those tools into sandbox calls."
       ],
       status: :implemented,
       files: ["harnesses/claude/restrictions.py", "harnesses/pi/launch.mjs", "runtime/src/workspace.rs", "runtime/src/tool.py"],
       note: "Hosted Pi and Claude adapters proxy shell and file tools to the sandbox endpoint."
-    ),
-    Rule.new(
-      id: "HARNESS-CLIENT-RUN-NO-LOCAL-EXEC",
-      spec: "spec/4_harness.md#tools",
-      sentences: [
-        "A client-run harness is configured the same way, so its operator's machine runs none of the agent's commands."
-      ],
-      status: :todo,
-      tags: [:every_harness],
-      note: "Needs client-run harness tool redirection to the remote sandbox endpoint."
     ),
     Rule.new(
       id: "HARNESS-MCP-GATEWAY-TOOLS",
@@ -124,7 +102,6 @@ module HarnessSteps
         "**The MCP gateway,** for upstream tools under the session's grants (including web search and scheduling tools when granted by the template)."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs MCP gateway and template-granted toolkit wiring."
     ),
     Rule.new(
@@ -146,7 +123,7 @@ module HarnessSteps
         "Each supported harness has a small hook that tells the dispatcher when an invocation transitions between `running`, `needs input`, `needs approval`, `finished`, and `failed`."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs per-harness state hooks reporting invocation transitions to Dispatcher."
     ),
     Rule.new(
@@ -155,11 +132,11 @@ module HarnessSteps
       sentences: [
         "The pane is disposable.",
         "The transcript is the source of truth.",
-        "A hosted harness saves it outside its harness host; a client-run harness sends it to the dispatcher after every invocation at the latest."
+        "The harness saves it outside its harness host."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
-      note: "Needs off-host durable transcript persistence for hosted and client-run harnesses."
+      tags: [:every_harness],
+      note: "Needs off-host durable transcript persistence for hosted harnesses."
     ),
     Rule.new(
       id: "HARNESS-TEMPLATE-CONFIG-LAYOUT",
@@ -168,7 +145,7 @@ module HarnessSteps
         "A harness adapter turns a template into that harness's config layout: `AGENTS.md` and read-only skills readable inside the harness's confinement boundary, and its enabled tools pointed at their endpoints."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs template-driven harness config materialization (AGENTS.md, read-only skills, endpoints)."
     ),
     Rule.new(
@@ -180,7 +157,7 @@ module HarnessSteps
         "**Uniform events:** assistant text deltas, tool calls, tool results, invocation completion, state hooks, and errors use one schema across all harnesses, so neither the dispatcher nor GUI clients carry harness-specific stream parsers."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs uniform structured event protocol adapters for Pi, Claude Code, Codex, and agy."
     ),
     Rule.new(
@@ -190,7 +167,7 @@ module HarnessSteps
         "**Meta-tool unwrapping:** when a harness wraps MCP calls in a meta-tool (such as `call_mcp_tool`), its harness adapter unwraps local sandbox tools (`bash`, `read`, `write`, `edit`) and GUI tools (`html_render`, `html_preview`, `send_to_user`) into bare tool names and arguments on both `tool_call` and `tool_result` events, while preserving toolkit grouping for external MCP gateway tools."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs meta-tool unwrapping in harness adapters before events reach Dispatcher."
     ),
     Rule.new(
@@ -200,7 +177,7 @@ module HarnessSteps
         "**Uniform diffs and tool call identity:** `write` and `edit` `tool_result` events emit structured file diff metadata in the same format across all harnesses, and `tool_result` events retain the normalized tool name recorded at `tool_call` start even if a harness emits a generic fallback name on completion."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs normalized diff metadata and tool-call-name retention across all harness adapters."
     )
   ])

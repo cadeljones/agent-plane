@@ -15,7 +15,6 @@ module DispatcherSteps
         "The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Basic session/sandbox records exist in apps/dispatcher; needs project, compute surface, cost/usage, and starter metadata."
     ),
     Rule.new(
@@ -23,12 +22,10 @@ module DispatcherSteps
       spec: "spec/2_dispatcher.md#dispatcher",
       sentences: [
         "The session API: start, list, inspect, submit and cancel structured invocations, stream transcript events over SSE or WebSocket, read the transcript, get an attach handle, suspend, archive, end.",
-        "A harness client starts a client-run session through the same API and gets back the session's identity and any configured sandbox endpoint instead of an attach handle.",
         "A client may also start, list, inspect, and cancel standalone sandboxes in a project without starting a session or harness, and ask for a new [snapshot](3_provisioner.md#snapshots) of a project."
       ],
       status: :todo,
-      tags: [:t3_blocker],
-      note: "Start/list/inspect/end/attach and standalone sandboxes exist; needs structured invocations, SSE/WS streaming, transcripts, suspend/archive, client-run, and snapshot trigger."
+      note: "Start/list/inspect/end/attach and standalone sandboxes exist; needs structured invocations, SSE/WS streaming, transcripts, suspend/archive, and snapshot trigger."
     ),
     Rule.new(
       id: "DISP-PROJECT-MODEL",
@@ -39,7 +36,6 @@ module DispatcherSteps
         "A declared `scratch` project and compartment with an explicit inference policy handles launches that require no repository."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs multi-project/compartment registry and declared `scratch` project in Dispatcher."
     ),
     Rule.new(
@@ -52,7 +48,7 @@ module DispatcherSteps
         "Templates are validated by plane-wide rules (including checking that every model in a template's model set is available on an allowed route and that its default model is in its model set)."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs Git template catalog loader, uniform read-only AGENTS.md/skills delivery, and plane-wide template validation."
     ),
     Rule.new(
@@ -62,7 +58,7 @@ module DispatcherSteps
         "State hooks and client updates: per-harness state hooks report invocation transitions (`running`, `needs input`, `needs approval`, `finished`, `failed`) to the dispatcher, which persists session state and publishes updates to subscribed clients (and notifications out where configured)."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs per-harness state hooks and live client state broadcasting."
     ),
     Rule.new(
@@ -91,7 +87,7 @@ module DispatcherSteps
         "Tunnels and adapts clients to send and receive results of invocations to their harnesses."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Terminal pane tunneling exists; needs structured invocation forwarding to harness adapters."
     ),
     Rule.new(
@@ -148,7 +144,6 @@ module DispatcherSteps
         "A repository that matches no rule is refused, so a repository never reaches a compartment that an operator did not choose for it."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs repository-to-project matching, rule-based project creation, and unmatched-repo refusal."
     ),
     Rule.new(
@@ -159,7 +154,6 @@ module DispatcherSteps
         "The usual rules still apply: the template must be allowed in the project's compartment."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs template resolution and compartment allowlist enforcement."
     ),
     Rule.new(
@@ -173,7 +167,7 @@ module DispatcherSteps
         "The dispatcher refuses the launch if any check fails."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs effective inference_policy resolution, template model-set validation, and route allowed_harnesses gating."
     ),
     Rule.new(

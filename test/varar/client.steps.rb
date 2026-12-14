@@ -63,11 +63,11 @@ module ClientSteps
       spec: "spec/1_client.md#support",
       sentences: [
         "A harness is supported when it has a harness adapter.",
-        "Only a supported harness can run a session, hosted or client-run."
+        "Only a supported harness can run a session."
       ],
       status: :todo,
       tags: [:every_harness],
-      note: "Needs uniform harness adapter registry gating all hosted and client-run sessions."
+      note: "Needs uniform harness adapter registry gating all sessions."
     ),
     Rule.new(
       id: "CLI-COMMON-SESSION-OPS",
@@ -95,7 +95,7 @@ module ClientSteps
         "Only GUI clients get structured events."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs normalized SSE/WebSocket structured event stream for GUI clients."
     ),
     Rule.new(
@@ -108,16 +108,6 @@ module ClientSteps
       note: "Deferred (Someday/Maybe): push and channel notifications."
     ),
     Rule.new(
-      id: "CLI-HARNESS-CLIENT-CONTRACT",
-      spec: "spec/1_client.md#support",
-      sentences: [
-        "A harness client runs the harness, so it gets what that harness's own interface gives it, and the plane gives it the session's identity, the permitted gateways and a sandbox endpoint only when configured."
-      ],
-      status: :todo,
-      tags: [:every_harness],
-      note: "Needs client-run session mode returning session identity, gateway endpoints, and optional sandbox endpoint."
-    ),
-    Rule.new(
       id: "CLI-LAUNCH-BY-REPO",
       spec: "spec/1_client.md#support",
       sentences: [
@@ -125,26 +115,25 @@ module ClientSteps
         "A client needs no list of projects: it can start a session by naming a repository, and the dispatcher [finds or creates its project](2_dispatcher.md#launching-by-repository)."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs project resolution and rule-based project creation by repository in Dispatcher."
     ),
     Rule.new(
       id: "CLI-AP-HARNESS-ZERO-FLAG",
-      spec: "spec/1_client.md#harness-client-ergonomics",
+      spec: "spec/1_client.md#terminal-client-ergonomics",
       sentences: [
-        "An operator starts a client-run session on their laptop with `ap <harness>` (such as `ap claude` or `ap pi`) with zero required flags.",
-        "Inside a git checkout, `ap <harness>` infers the repository from `git remote`, submits a signed client-run launch to the dispatcher, resolves the project and default template via project rules, and attaches or omits a remote sandbox automatically based on the resolved template.",
-        "Outside a git checkout, `ap <harness>` launches a client-run session bound to the declared `scratch` project and compartment, and `ap <harness> owner/repo` targets a repository directly without requiring `--github`."
+        "An operator starts a hosted session from their terminal with `ap <harness>` (such as `ap claude` or `ap pi`) with zero required flags, attaching directly to its pane.",
+        "Inside a git checkout, `ap <harness>` infers the repository from `git remote`, submits a signed launch to the dispatcher, resolves the project and default template via project rules, and attaches or omits a sandbox automatically based on the resolved template.",
+        "Outside a git checkout, `ap <harness>` launches a session bound to the declared `scratch` project and compartment, and `ap <harness> owner/repo` targets a repository directly without requiring `--github`."
       ],
       status: :todo,
       tags: [:every_harness],
-      note: "Needs zero-flag `ap <harness>` client-run UX, git remote inference, and `scratch` fallback."
+      note: "Needs zero-flag `ap <harness>` hosted terminal UX, git remote inference, and `scratch` fallback."
     ),
     Rule.new(
       id: "CLI-AP-HARNESS-PASSTHROUGH",
-      spec: "spec/1_client.md#harness-client-ergonomics",
+      spec: "spec/1_client.md#terminal-client-ergonomics",
       sentences: [
-        "`ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last client-run session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell."
+        "`ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell."
       ],
       status: :todo,
       tags: [:every_harness],
@@ -154,7 +143,7 @@ module ClientSteps
       id: "CLI-LOCAL-DEFAULTS-TRUST",
       spec: "spec/1_client.md#local-agent-plane-defaults",
       sentences: [
-        "`ap` reads a trusted `.agent-plane` file in `$PWD` or an ancestor directory for default launch hints (`plane`, `project`, `template`, `harness`, `model`, `harness_placement`), enabling bare `ap` in a directory.",
+        "`ap` reads a trusted `.agent-plane` file in `$PWD` or an ancestor directory for default launch hints (`plane`, `project`, `template`, `harness`, `model`), enabling bare `ap` in a directory.",
         "`plane` resolves only against named planes pre-registered in the operator's local config.",
         "`ap` refuses any untrusted or modified `.agent-plane` file until the operator explicitly runs `ap trust`, and never allows `.agent-plane` to specify an arbitrary dispatcher URL, execute host commands, or widen grants beyond the template catalog."
       ],
@@ -168,7 +157,7 @@ module ClientSteps
         "A GUI client (such as T3 Code, BB, or Paseo) connects to the dispatcher through the session API to launch, stream, cancel, and resume hosted sessions across all supported harnesses (`pi`, `claude`, `codex`, `agy`)."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs client-neutral GUI session API support across all four harnesses."
     ),
     Rule.new(
@@ -178,7 +167,7 @@ module ClientSteps
         "**Streaming, cancellation, and resume:** Invocations stream incremental assistant text, tool calls, tool results, and thread title updates from the harness adapter; stopping an invocation cancels it cleanly without breaking the session; reconnecting or sending a follow-up to a suspended session reattaches to the existing session, opens fresh identities in the access broker, and wakes the harness and sandbox transparently."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs incremental event streaming, clean cancellation, and transparent reconnect/wake."
     ),
     Rule.new(
@@ -198,7 +187,7 @@ module ClientSteps
         "**In-place cross-harness handoff:** Handing off a session from one harness to another stops the previous harness, closes its session identity (refused within one minute), validates `allowed_harnesses` and the project's inference policy for the target harness, opens a fresh session identity on the same session, and attaches the new harness (seeded with handoff context) to the same session's existing sandbox endpoint—preserving uncommitted workspace state without ever mounting a sandbox disk across sessions."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs in-place harness handoff preserving the same session's sandbox endpoint."
     ),
     Rule.new(
@@ -208,7 +197,6 @@ module ClientSteps
         "**Context forking:** Forking a session starts a new session in the same compartment seeded with the forked context, with an isolated sandbox and transcript and zero inherited grants or temporary approvals."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs session forking into a new isolated session with zero inherited grants."
     ),
     Rule.new(
@@ -218,7 +206,7 @@ module ClientSteps
         "**Up-front model validation:** The dispatcher validates `(harness, model, thinking_level)` up front and rejects invalid combinations cleanly without leaving a session stuck in a failed state."
       ],
       status: :todo,
-      tags: [:t3_blocker, :every_harness],
+      tags: [:every_harness],
       note: "Needs up-front `(harness, model, thinking_level)` validation in Dispatcher."
     )
   ])

@@ -4,8 +4,7 @@ The harness is the session's head: the agent loop that sends the model its conte
 
 ## Where it runs
 
-- **Hosted:** the provisioner places the harness on a harness host the plane runs, on a compute surface the template allows and outside every sandbox's VM. A terminal client attaches to its named pane through the dispatcher's tunnel, and it outlives any client connection.
-- **Client-run:** a harness client runs the harness on the operator's machine. The plane provides the session's identity and configured endpoints, and the session lasts while that harness runs it. When launched inside an untrusted repository checkout on the operator's laptop, the client launches the harness with strict confinement flags (such as `claude --bare --strict-mcp-config`) so repo-local settings, MCP definitions, and hooks cannot execute code on the laptop.
+Every harness is hosted: the provisioner places it on a harness host the plane runs, on a compute surface the template allows and outside every sandbox's VM. A terminal client attaches to its named pane through the dispatcher's tunnel, and it outlives any client connection.
 
 A harness host runs harnesses and nothing a session asks it to run. It holds no repository checkout, and no command the agent chooses runs on it.
 
@@ -13,7 +12,7 @@ A harness host runs harnesses and nothing a session asks it to run. It holds no 
 
 The harness uses its session identity for inference. Sandbox and MCP tools are optional and independent. Without a sandbox endpoint the adapter omits shell and workspace tools; it never falls back to local execution. Without a toolkit it exposes no MCP tools.
 
-- **The sandbox endpoint,** for every shell command, file read, file write and edit. A hosted harness has no local filesystem or shell tool; a harness adapter turns those tools into sandbox calls. A client-run harness is configured the same way, so its operator's machine runs none of the agent's commands.
+- **The sandbox endpoint,** for every shell command, file read, file write and edit. A harness has no local filesystem or shell tool; a harness adapter turns those tools into sandbox calls.
 - **The MCP gateway,** for upstream tools under the session's grants (including web search and scheduling tools when granted by the template).
 - **The model gateway,** for inference.
 
@@ -25,7 +24,7 @@ The terminal pane is the lowest-common-denominator harness contract for terminal
 
 A pane does not report state. A state hook does. Each supported harness has a small hook that tells the dispatcher when an invocation transitions between `running`, `needs input`, `needs approval`, `finished`, and `failed`.
 
-The pane is disposable. The transcript is the source of truth. A hosted harness saves it outside its harness host; a client-run harness sends it to the dispatcher after every invocation at the latest.
+The pane is disposable. The transcript is the source of truth. The harness saves it outside its harness host.
 
 A harness adapter turns a template into that harness's config layout: `AGENTS.md` and read-only skills readable inside the harness's confinement boundary, and its enabled tools pointed at their endpoints. Every harness adapter normalizes its harness's native output (such as Pi `rpc`, Claude Code `stream-json`, Codex, and agy) into the single structured event protocol before events reach the dispatcher:
 

@@ -38,7 +38,7 @@ Notification services only say that a request is waiting. They are trusted with 
 
 The broker verifies launch authority and policy independently of the dispatcher. Catalog reviewers are trusted to choose policy within operator-set compartment ceilings, not to change those ceilings. The following components are assumed compromisable: the dispatcher, the provisioner, the MCP and model gateways, harness hosts, sandboxes and the compute surfaces that run them.
 
-A harness is trusted to carry out the agent's requests only as tool calls, and to keep its identity out of the sandbox. A harness that does not, through a malicious release or a bug, can do whatever its session's grants allow, and no more. A harness client's machine is trusted the same way as the client itself.
+A harness is trusted to carry out the agent's requests only as tool calls, and to keep its identity out of the sandbox. A harness that does not, through a malicious release or a bug, can do whatever its session's grants allow, and no more.
 
 A client, whether an operator's device or their account on a message service such as Slack, acts with its operator's full authority, within that operator's launch permissions, until its sign-in expires or is revoked. agent-plane sets no rules for clients, so the tenant must secure every device and message account its operators use as one.
 
@@ -51,7 +51,7 @@ A client, whether an operator's device or their account on a message service suc
 - **A careless agent.** An agent does something destructive without being attacked.
 - **A compromised untrusted component.** The dispatcher, a gateway, the provisioner or a compute surface is taken over through a vulnerability or a malicious release.
 - **An agent working on its approvals.** A session tries to answer, forge, replay or widen its own approval, to change which actions need one, or to wear an operator down with requests.
-- **A compromised client.** A lost or stolen device, a taken-over message account, or a compromised machine running a harness client.
+- **A compromised client.** A lost or stolen device, or a taken-over message account.
 - **Cross-compartment reach.** A session in one compartment tries to use another compartment's grants or read its confidential information.
 - **A compromised neighbor.** Another machine that can reach agent-plane's components over the network, such as a device on the same LAN or tailnet.
 - **Upstream services.** Inference providers and the services agent-plane calls see what is sent to them.
@@ -128,5 +128,4 @@ Each promise holds even when every untrusted component is compromised, unless it
 - **An operator approving the wrong thing.** Promises 11 to 13 make each approval specific and deliberate; they cannot make it wise. A compromised device showing the request can show something other than what is signed.
 - **What upstream services see.** Inference providers retain what their terms allow, and services agent-plane calls see the requests it makes.
 - **Data a session may read.** A session can send what its grants let it read to anywhere its network allows, by writing it into the sandbox.
-- **A harness client's machine.** A client-run session's harness runs on its operator's machine, so that machine's compromise is the session's compromise, bounded by the session's grants.
 - **Loss of the access broker.** Its compromise is a total loss.

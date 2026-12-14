@@ -1,50 +1,38 @@
 {
   "version": 3,
   "oathPath": "README.md",
-  "sourceHash": "fnv1a:765b975b",
+  "sourceHash": "fnv1a:5501bcad",
   "examples": [
     {
-      "name": "What's agent-plane?",
+      "name": "agent-plane › **Access to your configured secrets and MCP servers**",
       "status": "passed",
       "lines": [
-        24,
-        25,
-        26,
-        27,
-        28
+        9,
+        10,
+        11
       ]
     },
     {
-      "name": "Deploy an agent with one file",
+      "name": "agent-plane › **Use any client, and bring your own**",
       "status": "passed",
       "lines": [
-        34
+        13,
+        14,
+        15
       ]
     },
     {
-      "name": "Paranoid security without terrible UX",
+      "name": "Templates: deploy an agent with one file",
       "status": "passed",
       "lines": [
-        84
+        56
       ]
     },
     {
-      "name": "Client-neutral",
+      "name": "Upgrading `agent-plane`",
       "status": "passed",
       "lines": [
-        98,
-        99,
-        100,
-        101
-      ]
-    },
-    {
-      "name": "Complete observability",
-      "status": "passed",
-      "lines": [
-        107,
-        108,
-        109
+        115
       ]
     }
   ]

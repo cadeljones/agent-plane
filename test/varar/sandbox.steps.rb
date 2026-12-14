@@ -54,7 +54,6 @@ module SandboxSteps
         "Every sandbox in a project starts from that project's newest [snapshot](3_provisioner.md#snapshots) for its sandbox runtime (or from a sealed prepared base when no snapshot exists), so dependencies and builds are already in its workspace."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Sealed prepared base is implemented (runtime/src/base.rs); per-project snapshots are todo."
     ),
     Rule.new(
@@ -127,7 +126,6 @@ module SandboxSteps
         "dynamic secrets that tools in the sandbox use directly, such as a database login for a test suite"
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs template-declared sandbox grants, brokered stand-ins, and dynamic secret issuance."
     ),
     Rule.new(
@@ -159,7 +157,6 @@ module SandboxSteps
         "Unpushed workspace changes are lost with it unless pushed through its git grant, and the transcript or the command output reported to the dispatcher says what happened in it."
       ],
       status: :todo,
-      tags: [:t3_blocker],
       note: "Needs sandbox suspend/wake with preserved disk and archive/end disk reclamation."
     ),
     Rule.new(

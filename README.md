@@ -1,35 +1,57 @@
 # agent-plane
 
-The infinitely scalable plane for agents in your organization.
+The infinitely scalable, secure and fast backend for AI agents.
 
-| File | Job |
-|---|---|
-| [spec/](spec/) | What agent-plane is |
-| [SECURITY.md](SECURITY.md) | The threat model for the spec: assets, trust, promises and accepted risks. |
-| [PERF.md](PERF.md) | Latency budgets for key user and control-plane experiences. |
-| [GLOSSARY.md](GLOSSARY.md) | Vocabulary shared by all of the above. |
-| [references/](references/references.md) | Other systems adjacent to agent-plane that we use for inspo |
+Every agent running on `agent-plane` gets:
 
-## What's agent-plane?
+* **A secure sandbox**. `$ ap new claude` starts a new Claude Code session inside of two separate sandboxes: one for the harness, one for the agent's "hands" in the sandbox.
+* **An infinitely scalable compute plane**. Dictate the size of the agent's initial sandbox (2vCPU, 4GB) but allow them to request up to an infinite amount of compute on any compute provider, like AWS, GCP, or more managed sandboxes like Modal and Daytona. Works on your own local machine or homelab too.
+* **Access to your configured secrets and MCP servers**. Securely store and manage secrets (API keys, etc) and OAuth connections. Specify which agents can access which, and what tools or privileges they get. Mint short-lived access tokens by default.
+* **No readable secrets, ever**. `agent-plane` uses a proxy so your agents _cannot access any secret value at any time_, including your inference keys.
+* **Model access pathways**. Budgets, subscriptions, mapping to particular API keys for different agents.
+* **Use any harness, or bring your own**. `agent-plane`'s pluggable infrastructure allows you to use Claude, Codex, Pi, or whatever your heart desires.
+* **Use any client, and bring your own**. The same running harness can be accessed via your laptop's CLI, clients like T3 Code, or messaging channels like Slack.
+* **Tunnels** allow you to see running examples of what an agent is working on. Use it to demo PRs.
+* **Logs**. All agents and services point into the same log drain. Connect it to Datadog or any other log drain.
+* **Pluggable at every layer**. Swap in your own [clients, harnesses, compute surfaces, and sandbox runtimes](#pluggable-at-every-layer)—and wire up any model route, Streamable HTTP MCP server, or log drain purely through configuration.
 
-agent-plane was borne out of a vision that all of these agent usecases actually have the same deployment concerns:
+`agent-plane` is a backend, not an application in itself. Bring your own clients, bring your own "apps" which launch AI agents on top of it and modify them only slightly to use `agent-plane` as a backend.
 
-* **A developer watching four Claude Code sessions on their laptop** wants agents to be inside a virtual machine, so they can control CPU/memory allocation and keep agents away from their plaintext secrets on their filesystem
-* **An automated reviewbot on a repository** needs access to MCP tools such as o11y providers in order to provide good feedback
-* **An issue triage bot** needs a place to stick its compute sandbox when it's been triggered as the result of an incoming email message
-* **A security vulnerability reproduction bot** needs substantial resources but also substantial controls, like network allowlisting
+100% of your AI agent workloads can and should run on `agent-plane`.
 
-And almost all of these _types_ of sessions need various features and controls, all of which are usually implemented ad-hoc, if at all:
+## Requirements
 
-1. Budgets, for tokens
-2. MCP tool use policies.
-3. The ability to create 1-to-infinite subagents or collaborator agents with arbitrarily scalable compute backing them
-4. Isolation from secret values, such as API keys
-5. Tunnels out from the agents' sandbox, e.g. for preview environments
+* **OS & virtualization:** Apple Silicon Mac (`Hypervisor.framework`) or Linux (`x86_64` / `arm64`) with KVM (`/dev/kvm`).
+* **CPU & RAM (overhead on top of running harnesses natively):**
+  * **Fixed (control plane):** about 2 GiB RAM and minimal idle CPU, regardless of how many sessions you run.
+  * **Per active session:** about 128 MiB RAM of microVM overhead and negligible idle CPU on top of what your harness and workspace already use. Idle sandboxes and detached harnesses suspend automatically to free CPU and RAM.
+* **What `ap` installs:** everything lives privately in `$HOME/.agent-plane-appliance`—a pinned [`smolvm`](https://github.com/smol-machines/smolvm) microVM runtime, `ap daemon` (a lightweight local supervisor registered with `launchd`/`systemd`), the control-plane OCI microVMs (`dispatcher`, `access broker`, `provisioner`, and gateways), your Ed25519 operator keypair, and local SQLite state. No Nomad, Docker Desktop, Ruby, Go, or Node required on the host.
 
-agent-plane aims to be the agent backend for your entire organization, for every agent.
+## Install locally (60 second quickstart)
 
-## Deploy an agent with one file
+If you are a solo developer who runs Claude Code, etc directly on your laptop, follow these instructions to immediately upgrade to a secure and infinitely scalable `agent-plane`.
+
+1. **Download `ap`** from the GitHub Releases page for your platform and put it on your `PATH`.
+2. `$ ap init`
+3. **Add a model route**
+   ```shell
+   ap route add claude --subscription
+   ```
+   `agent-plane` swaps in Claude subscription tokens in a manner consistent with Anthropic's ToS, when using Claude Code as an underlying harness.
+4. **Launch an agent in any repo:**
+   ```sh
+   cd ~/code/my-app
+   ap new claude
+   ```
+   `agent-plane` spins up an isolated harness microVM and a fresh sandbox microVM for your repo and attaches your terminal directly to it. You can also use `herdr`, `t3`, or any other client.
+
+## Install in k8s or Nomad
+
+For organizations, you'll want to have a single `agent-plane` install accessible on your company's VPN or tailnet. We recommend installing to k8s or Nomad.
+
+Run `ap install --nomad <nomad-config.json>` (or deploy the control-plane OCI images to Kubernetes) to place the `dispatcher`, `access broker`, `provisioner`, and gateways in a dedicated `services` namespace, while giving the broker a separate least-privilege token restricted solely to dispatching workloads in a `sandboxes` namespace. Dedicated Linux KVM compute hosts enroll via `ap install --runtime-only` under an unprivileged account with no cluster management credentials, and your team points the plane at a reviewed Git repository for its template catalog.
+
+## Templates: deploy an agent with one file
 
 In agent-plane, an agent is defined by its **template**, which is a single file in the template catalog, such as `templates/web-app-dev.yml`:
 
@@ -75,36 +97,33 @@ grants:
       granted: [list_issues, create_comment]
 ```
 
-Any client (e.g., a Slack thread, a Claude Code window, a T3Code mobile app, a webhook) can launch a session using this template.
+Any client (e.g., your terminal via `ap`, a Slack thread, T3 Code, or a webhook) can launch a session using this template.
 
-## Paranoid security without terrible UX
+## Pluggable at every layer
 
-agent-plane brings a strong security model:
+| Layer | Built-in | Extensions & bring-your-own |
+|---|---|---|
+| **Clients** | `ap` CLI (terminal) | [`agent-plane-t3`](https://github.com/speedshop/agent-plane-t3) (T3 Code), or make your own via the [session API](spec/2_dispatcher.md) |
+| **Harnesses** | Claude Code, Pi, Codex, agy | Make your own via a [harness adapter](spec/4_harness.md#contract-and-harness-adapter-protocol) |
+| **Compute surfaces** | Local (`ap daemon`), Nomad, Kubernetes | Modal, Daytona, or make your own via the [provisioner](spec/3_provisioner.md) |
+| **Sandbox runtimes** | [`smolvm`](https://github.com/smol-machines/smolvm) (macOS & Linux KVM) | Make your own behind the [sandbox contract](spec/5_sandbox.md) |
 
-* **Agents never see secrets**. Agents only get one secret: their own session identity. They present that identity to agent-plane's LLM gateway, MCP proxy, or access broker in order to obtain additional privileges. Even then, the secret won't enter the LLM's sandbox or context: it's injected outside.
-* **No more babysitting permission prompts**. You know exactly what tools are available to the agent at any time, so agents can act freely within boundaries.
-* **Agents can't touch their own logs**. The harness runs outside the sandbox, so agents can't modify their own logs.
+**Model routes, MCP servers, and log drains are pure configuration**—you never have to write a plugin for them. Add any model route (subscriptions, API keys, OpenRouter, or self-hosted inference), any Streamable HTTP MCP server, or any log drain (Datadog, etc.) directly in your template catalog and `access broker` config.
 
-## BYOC, anywhere
+## Upgrading `agent-plane`
 
-You shouldn't be stuck on a single sandbox provider's infrastructure. agent-plane provides a complete compute abstraction for agents, so they can deploy anywhere there is CPU and RAM available.
+You can upgrade your `agent-plane` control plane at any time without killing a running sandbox or harness session. We migrate running workloads over time so sessions don't get interrupted.
 
-From the homelab, to infinitely scalable cloud sandboxes like Modal, anywhere you can run a binary, you can turn into a destination for agent-plane agents.
+If you're running `agent-plane` without Nomad or K8s, you can just run `ap upgrade` and we'll run migrations and restart control-plane services. Your active sandboxes and harness sessions won't be interrupted.
 
-## Client-neutral
+For users running `agent-plane` inside of orchestration, you'll just use our published OCI images to bump the tag and do a normal deploy. `agent-plane` handles its own database migrations, and we publish `/health` endpoints. `agent-plane`'s control-plane workloads and sandbox workloads are separate, so upgrading the control plane doesn't nuke your sandboxes.
 
-agent-plane doesn't want to own the "client" layer of your agents. All of the following can be used with agent-plane backing the actual compute:
+## Architecture & specs
 
-1. Claude Code, Codex, OpenCode or Pi running on your local laptop (as a "head", with all tool calls running inside an agent-plane sandbox's "hands")
-2. ADEs like T3Code, bb, Orca, Herdr Paseo and Conductor
-3. Software factories like Fabro
-4. Messaging channels like Slack, Telegram, and Whatsapp.
-
-## Complete observability
-
-Running all the agents in your company through agent-plane means you get a single place to log and audit:
-
-* All your session logs
-* Every MCP tool call
-* Every LLM inference call
-
+| File | Job |
+|---|---|
+| [spec/](spec/) | Canonical specification for operation, clients, dispatcher, provisioner, harnesses, sandboxes, capabilities, and session lifecycle |
+| [SECURITY.md](SECURITY.md) | Threat model: assets, trust boundaries, promises, and accepted risks |
+| [PERF.md](PERF.md) | Latency and resource budgets |
+| [GLOSSARY.md](GLOSSARY.md) | Shared vocabulary |
+| [references/](references/references.md) | Adjacent systems used for inspiration |
