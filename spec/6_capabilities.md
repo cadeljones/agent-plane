@@ -125,7 +125,7 @@ This bounds concurrent **authorizations** per session, not total spend or physic
 
 Every approval is an access request. A session's identity files one directly with the access broker when it needs a grant it does not hold, including a single use of one tool. Only `requestable` uses qualify. Neither the gateways nor the dispatcher decide approvals.
 
-- A person decides each request in the access broker's own operator interface, never in a client. It displays the session, project, compartment, capability, and exact tool name and arguments as the broker holds them, and never displays the agent's explanation as fact. Approving takes their hardware authenticator's assertion, bound to that one request. An approved grant goes to the session's identity, never the sandbox's.
+- A person decides each request through a pluggable approval provider configured on the access broker, never inside a client's UI or iframe. The built-in default provider is the access broker's own HTTPS WebAuthn operator interface; operators may also plug in external providers (such as a native iOS/macOS Secure Enclave app, Okta Verify, Duo, or enterprise PAM) that return a cryptographically verified decision bound to the request ID and canonical arguments digest. The broker may return the approval URL to the calling client (and optionally send a notification) so the operator can open it directly, while the approval provider displays the session, project, compartment, capability, and exact tool name and arguments as the broker holds them—never displaying the agent's explanation as fact. Approving always requires a hardware authenticator's assertion bound to that one request; if a capability does not warrant a hardware assertion, it belongs in `granted` rather than `requestable`. An approved grant goes to the session's identity, never the sandbox's.
 - At approval the broker rechecks the pinned `requestable` scope. It issues only the exact approved tool call (consumed atomically on execution) or a short-lived grant within that scope and project.
 - Every approved grant expires, unless it is for a single use.
 - The broker rate-limits each session's requests, across all its identities over the session's life, so a session cannot wear an approver down.
@@ -151,15 +151,19 @@ The model gateway holds no provider credential or subscription login. It reaches
 
 ### Model route types and `allowed_harnesses`
 
-Each model route declares its `inference_provider`, `billing` (`api_key` or `subscription`), `inference_policies`, `allowed_harnesses`, and priority:
+Operators define model routes in the catalog, declaring each route's `inference_provider`, `tags` (such as `subscription`, `usa-no-train`, or `hipaa-baa`), and `allowed_harnesses`:
 
 - **API-key routes:** open to any harness through the model gateway with protocol translation and live model discovery.
 - **Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress.
 - **First-party pass-through subscription routes (such as Claude):** pinned to `allowed_harnesses: [claude]`. The official harness presents only its session identity and sends its native protocol through the model gateway in pass-through mode (without protocol rewriting), while the access broker injects the OAuth credential on egress and enforces budgets, revocation, and usage logging. Any other harness attempting to use the route is rejected.
 - **First-party host-authenticated subscription routes (such as agy):** pinned to `allowed_harnesses: [agy]`. The official harness runs on its harness host with its subscription auth isolated from the sandbox and from other compartments' credentials (an explicit accepted risk), reporting usage and events through the harness adapter, while any other harness attempting to use the route is rejected.
 
-### Route priority and dynamic model discovery
+### Template composition, Starlark rules, and dynamic model discovery
 
-When multiple model routes serve the same model, the plane selects by explicit route priority (for example, preferring a flat-rate subscription route on `unrestricted` projects, falling back to an API-key route only when exhausted and fallback is enabled, and automatically filtering out subscription routes on `usa-no-train` projects).
+Templates share a single YAML schema; any block (such as `grants.inference`, `grants.sandbox`, or `grants.mcp`) may stay inline or be extracted into a reusable file via `$include` (or `extends`).
 
-Neither harnesses nor GUI clients ship a hardcoded model list. The dispatcher discovers available models dynamically from the model gateway (for API-key and ChatGPT routes) combined with configured first-party route metadata (for `claude` and `agy`) and catalog metadata (thinking levels, tags). When a GUI client opens a thread for a project and harness, the dispatcher returns the intersection of available models satisfying the project's inference policy, the template's model set, and `allowed_harnesses`.
+Operators enforce static template guardrails and runtime model filters using hermetic, zero-I/O **Starlark** rules executed in a sandboxed evaluator. Static template rules (`check_template`) run on catalog load, CI, `ap catalog check`, `propose_catalog_change` dry-runs, and session launch, failing closed with the violating rule and field.
+
+Route preference belongs to the template: a template lists its permitted `grants.inference.routes` in explicit order, and the first route in that list serving the requested model (and permitting the harness) wins. On transient rate limits or exhaustion (`429`), the plane retries that route with exponential backoff and jitter (honoring `Retry-After`).
+
+Neither harnesses nor GUI clients ship a hardcoded model list. The dispatcher discovers live model IDs dynamically from the model gateway (combined with configured first-party route metadata for `claude` and `agy`), optionally enriches them with cached `models.dev` metadata (reasoning effort levels, context limits, modalities, release dates, pricing) without hiding newly released models absent from `models.dev`, and applies the template's Starlark `filter_models` rules. `ap models preview <template>` live-resolves a template against the gateway and shows the exact models and winning routes available right now.

@@ -543,13 +543,14 @@ module CapabilitiesSteps
       id: "CAP-ACCESS-REQUEST-OPERATOR-UI",
       spec: "spec/6_capabilities.md#access-requests",
       sentences: [
-        "A person decides each request in the access broker's own operator interface, never in a client.",
-        "It displays the session, project, compartment, capability, and exact tool name and arguments as the broker holds them, and never displays the agent's explanation as fact.",
-        "Approving takes their hardware authenticator's assertion, bound to that one request.",
+        "A person decides each request through a pluggable approval provider configured on the access broker, never inside a client's UI or iframe.",
+        "The built-in default provider is the access broker's own HTTPS WebAuthn operator interface; operators may also plug in external providers (such as a native iOS/macOS Secure Enclave app, Okta Verify, Duo, or enterprise PAM) that return a cryptographically verified decision bound to the request ID and canonical arguments digest.",
+        "The broker may return the approval URL to the calling client (and optionally send a notification) so the operator can open it directly, while the approval provider displays the session, project, compartment, capability, and exact tool name and arguments as the broker holds them—never displaying the agent's explanation as fact.",
+        "Approving always requires a hardware authenticator's assertion bound to that one request; if a capability does not warrant a hardware assertion, it belongs in `granted` rather than `requestable`.",
         "An approved grant goes to the session's identity, never the sandbox's."
       ],
       status: :someday,
-      note: "Needs Broker operator approval UI with hardware authenticator assertion."
+      note: "Needs pluggable ApprovalProvider interface, built-in HTTPS WebAuthn approval UI with mandatory hardware assertion, and approval_url surfacing."
     ),
     Rule.new(
       id: "CAP-ACCESS-REQUEST-ISSUANCE",
@@ -650,14 +651,14 @@ module CapabilitiesSteps
       id: "CAP-MODEL-ROUTE-API-AND-MULTI-HARNESS",
       spec: "spec/6_capabilities.md#model-route-types-and-allowed_harnesses",
       sentences: [
-        "Each model route declares its `inference_provider`, `billing` (`api_key` or `subscription`), `inference_policies`, `allowed_harnesses`, and priority:",
+        "Operators define model routes in the catalog, declaring each route's `inference_provider`, `tags` (such as `subscription`, `usa-no-train`, or `hipaa-baa`), and `allowed_harnesses`:",
         "**API-key routes:** open to any harness through the model gateway with protocol translation and live model discovery.",
         "**Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress."
       ],
       status: :implemented,
       files: ["apps/broker/app/models/model_route.rb", "apps/broker/app/services/model_route_resolver.rb", "apps/broker/app/controllers/model_routes_controller.rb", "gateways/model/main.go"],
       tags: [:every_harness],
-      note: "ModelRoute supports api_key and subscription billings with allowed_harnesses enforcement; ModelRouteResolver selects by harness, model_id, and inference_policy."
+      note: "ModelRoute supports api_key and subscription billings with allowed_harnesses enforcement; ModelRouteResolver selects by harness and model_id."
     ),
     Rule.new(
       id: "CAP-MODEL-ROUTE-FIRST-PARTY-PASSTHROUGH",
@@ -685,30 +686,42 @@ module CapabilitiesSteps
       note: "HOST_AUTH_PROVIDERS (agy) use auth_mode=host_auth; no egress credential injection, harness host handles auth isolation; other harnesses are rejected."
     ),
     Rule.new(
-      id: "CAP-MODEL-ROUTE-PRIORITY-AND-POLICY",
-      spec: "spec/6_capabilities.md#route-priority-and-dynamic-model-discovery",
+      id: "CAP-TEMPLATE-COMPOSITION-AND-STARLARK-RULES",
+      spec: "spec/6_capabilities.md#template-composition-starlark-rules-and-dynamic-model-discovery",
       sentences: [
-        "When multiple model routes serve the same model, the plane selects by explicit route priority (for example, preferring a flat-rate subscription route on `unrestricted` projects, falling back to an API-key route only when exhausted and fallback is enabled, and automatically filtering out subscription routes on `usa-no-train` projects)."
+        "Templates share a single YAML schema; any block (such as `grants.inference`, `grants.sandbox`, or `grants.mcp`) may stay inline or be extracted into a reusable file via `$include` (or `extends`).",
+        "Operators enforce static template guardrails and runtime model filters using hermetic, zero-I/O **Starlark** rules executed in a sandboxed evaluator.",
+        "Static template rules (`check_template`) run on catalog load, CI, `ap catalog check`, `propose_catalog_change` dry-runs, and session launch, failing closed with the violating rule and field."
       ],
-      status: :someday,
-      note: "Needs priority-ordered route selection, exhaustion fallback, and inference-policy filtering."
+      status: :todo,
+      note: "Needs YAML $include/extends loader, sandboxed Starlark evaluator, check_template enforcement, and ap catalog check CLI."
+    ),
+    Rule.new(
+      id: "CAP-MODEL-ROUTE-PRIORITY-AND-POLICY",
+      spec: "spec/6_capabilities.md#template-composition-starlark-rules-and-dynamic-model-discovery",
+      sentences: [
+        "Route preference belongs to the template: a template lists its permitted `grants.inference.routes` in explicit order, and the first route in that list serving the requested model (and permitting the harness) wins.",
+        "On transient rate limits or exhaustion (`429`), the plane retries that route with exponential backoff and jitter (honoring `Retry-After`)."
+      ],
+      status: :todo,
+      note: "Needs ordered template grants.inference.routes resolution and exponential backoff+jitter retry on 429."
     ),
     Rule.new(
       id: "CAP-DYNAMIC-MODEL-DISCOVERY",
-      spec: "spec/6_capabilities.md#route-priority-and-dynamic-model-discovery",
+      spec: "spec/6_capabilities.md#template-composition-starlark-rules-and-dynamic-model-discovery",
       sentences: [
         "Neither harnesses nor GUI clients ship a hardcoded model list.",
-        "The dispatcher discovers available models dynamically from the model gateway (for API-key and ChatGPT routes) combined with configured first-party route metadata (for `claude` and `agy`) and catalog metadata (thinking levels, tags).",
-        "When a GUI client opens a thread for a project and harness, the dispatcher returns the intersection of available models satisfying the project's inference policy, the template's model set, and `allowed_harnesses`."
+        "The dispatcher discovers live model IDs dynamically from the model gateway (combined with configured first-party route metadata for `claude` and `agy`), optionally enriches them with cached `models.dev` metadata (reasoning effort levels, context limits, modalities, release dates, pricing) without hiding newly released models absent from `models.dev`, and applies the template's Starlark `filter_models` rules.",
+        "`ap models preview <template>` live-resolves a template against the gateway and shows the exact models and winning routes available right now."
       ],
-      status: :implemented,
+      status: :todo,
       files: [
         "apps/dispatcher/app/controllers/models_controller.rb",
         "apps/dispatcher/app/services/template_catalog.rb",
         "test/e2e/story_a_t3_e2e_test.rb"
       ],
       tags: [:every_harness],
-      note: "GET /v1/models dynamically discovers models filtered by project inference_policy, template model_set, and allowed_harnesses."
+      note: "Dynamic /v1/models discovery exists; needs models.dev metadata integration, Starlark filter_models evaluation, and ap models preview CLI."
     )
   ])
 end

@@ -46,7 +46,7 @@ module OperationSteps
       spec: "spec/0_operation.md#adding-routes-and-credentials",
       sentences: [
         "An operator adds a first-party subscription model route (for example, `ap route add claude --subscription`) by completing the sign-in flow in the access broker's operator interface; subscription routes are for personal use by a single operator, not a shared subscription pool.",
-        "`ap routes` lists active model routes, their priority order, and their inference policies without printing secret values."
+        "`ap routes` lists active model routes and their tags without printing secret values."
       ],
       status: :implemented,
       files: ["ap/src/admin.rs", "apps/broker/app/models/model_route.rb", "apps/broker/app/controllers/model_routes_controller.rb"],

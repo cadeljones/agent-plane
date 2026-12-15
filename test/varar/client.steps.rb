@@ -43,7 +43,7 @@ module ClientSteps
       id: "CLI-APPROVALS-OUTSIDE-CLIENT",
       spec: "spec/1_client.md#client",
       sentences: [
-        "A person decides access requests in the [access broker's operator interface](6_capabilities.md#access-requests), which is not a client."
+        "A person decides access requests through the [access broker's configured approval provider](6_capabilities.md#access-requests), never inside a client's UI; a client may surface the approval URL to the operator."
       ],
       status: :someday,
       note: "Needs dedicated access broker operator approval UI outside clients."
