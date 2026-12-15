@@ -177,10 +177,18 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}, nil
 }
 
-// ServeHTTP resolves a model route, forwards the request to the upstream, and fails over once on 429.
+// ServeHTTP resolves a model route, forwards the request to the upstream, and retries the winning route on 429.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+
+	// Refuse spoofed session/harness identity headers when no bearer identity token is presented.
+	if (strings.TrimSpace(r.Header.Get("X-Agent-Plane-Session-Id")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Agent-Plane-Harness-Id")) != "") &&
+		!strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
@@ -212,24 +220,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Automatic single-hop failover on upstream 429 rate-limit / quota exhaustion.
-	if resp.StatusCode == http.StatusTooManyRequests {
+	// On transient 429 rate limits, retry the winning route (honoring Retry-After)
+	// rather than silently failing over to a lower-priority route.
+	const maxRateLimitRetries = 2
+	for attempt := 0; attempt < maxRateLimitRetries && resp.StatusCode == http.StatusTooManyRequests; attempt++ {
+		delay := parseRetryAfterDelay(resp.Header.Get("Retry-After"), attempt)
 		_ = resp.Body.Close()
 
-		retryReq := resolveReq
-		retryReq.ExcludeRoutes = append([]string(nil), resolved.RouteName)
-
-		fallback, err := h.resolver.Resolve(r.Context(), retryReq)
-		if err != nil {
-			handleResolveError(w, err)
-			return
-		}
-		if !canForward(fallback) {
-			writeError(w, http.StatusForbidden, "route_not_allowed")
-			return
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-r.Context().Done():
+				timer.Stop()
+				writeError(w, http.StatusGatewayTimeout, "request_cancelled")
+				return
+			case <-timer.C:
+			}
 		}
 
-		resolved = fallback
 		resp, err = h.forward(r.Context(), r, resolved, body)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "upstream_unavailable")
@@ -239,6 +247,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	relayResponse(w, resp, resolved.RouteName)
+}
+
+func parseRetryAfterDelay(raw string, attempt int) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if secs, err := time.ParseDuration(raw + "s"); err == nil && secs >= 0 {
+			if secs > 5*time.Second {
+				return 5 * time.Second
+			}
+			return secs
+		}
+	}
+	return time.Duration(50*(1<<attempt)) * time.Millisecond
 }
 
 func buildResolveRequest(r *http.Request, body []byte) (ResolveRequest, bool) {

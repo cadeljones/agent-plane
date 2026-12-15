@@ -79,6 +79,23 @@ end
   end
 end
 
+# 6. Ban unpinned default HTTP clients and raw net.Dial in Go gateways.
+Dir.glob("gateways/{model,mcp,egress}/**/*.go").sort.each do |file|
+  next if file.end_with?("_test.go")
+
+  File.readlines(file, chomp: true).each_with_index do |line, idx|
+    lineno = idx + 1
+    next if line.lstrip.start_with?("//")
+
+    if line.match?(/\bhttp\.(?:DefaultClient|DefaultTransport|Get|Post|PostForm|Head)\b/)
+      errors << "#{file}:#{lineno}: default Go http client/helpers are forbidden in gateways (use configured broker/gateway client)"
+    end
+    if line.match?(/\bnet\.Dial(?:Timeout)?\s*\(/)
+      errors << "#{file}:#{lineno}: raw net.Dial is forbidden in gateways (use configured transport)"
+    end
+  end
+end
+
 unless errors.empty?
   errors.each { |e| warn "poka-yoke error: #{e}" }
   exit 1

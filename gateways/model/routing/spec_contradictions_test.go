@@ -73,10 +73,6 @@ func TestModelGatewayDoesNotReceiveRawUpstreamCredentials(t *testing.T) {
 
 // CAP-GATEWAY-TOKEN-EXCHANGE
 func TestModelGatewayRequiresDualPrincipalTokenExchange(t *testing.T) {
-	if os.Getenv("RUN_VARAR_FAILING") != "1" {
-		t.Skip("TRACKED IN VARAR (CAP-GATEWAY-TOKEN-EXCHANGE): Model gateway /v1/route/* trusts unauthenticated X-Agent-Plane-Session-Id / X-Agent-Plane-Harness-Id headers with static BrokerToken instead of dual-principal token exchange")
-	}
-
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(routing.ResolvedRoute{
@@ -118,10 +114,6 @@ func TestModelGatewayRequiresDualPrincipalTokenExchange(t *testing.T) {
 
 // CAP-MODEL-ROUTE-PRIORITY-AND-POLICY
 func TestModelGatewayRetriesWinningRouteOn429InsteadOfFailingOver(t *testing.T) {
-	if os.Getenv("RUN_VARAR_FAILING") != "1" {
-		t.Skip("TRACKED IN VARAR (CAP-MODEL-ROUTE-PRIORITY-AND-POLICY): Model gateway /v1/route/* fails over to the next route on HTTP 429 instead of retrying the winning route")
-	}
-
 	var primaryHits atomic.Int32
 	var secondaryHits atomic.Int32
 
