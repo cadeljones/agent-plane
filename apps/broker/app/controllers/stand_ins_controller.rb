@@ -99,6 +99,23 @@ class StandInsController < ActionController::API
       response_payload[:permissions] = credential[:permissions] if credential.key?(:permissions)
     end
 
+    AuditLog.record!(
+      event_type: "request",
+      session_id: nil,
+      actor: @stand_in.sandbox_id,
+      capability: "stand_in",
+      action: "egress",
+      outcome: "allowed",
+      details: {
+        sandbox_id: @stand_in.sandbox_id,
+        compartment: @stand_in.compartment,
+        env_var: @stand_in.env_var,
+        repository: target_repository,
+        connection_name: connection.name,
+        service: connection.service
+      }
+    )
+
     Rails.logger.info(
       "stand_in egress authorized sandbox_id=#{@stand_in.sandbox_id} env_var=#{@stand_in.env_var} connection=#{connection.name} service=#{connection.service} compartment=#{@stand_in.compartment}"
     )

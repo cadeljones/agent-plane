@@ -8,7 +8,7 @@ typos = "1.51.1"
 
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:links", "lint:typos", "lint:secrets", "lint:test-layout", "lint:test-hygiene"]
+depends = ["lint:links", "lint:typos", "lint:secrets", "lint:test-layout", "lint:test-hygiene", "lint:poka-yoke"]
 
 [tasks."lint:links"]
 description = "Check that local Markdown links and anchors resolve"
@@ -34,6 +34,11 @@ run = "ruby script/lint_test_layout.rb"
 description = "Ban known flaky test patterns across Rust and Rails test suites"
 sources = ["script/lint_test_hygiene.rb", "apps/*/test/**/*.rb", "ap/tests/**/*.rs", "runtime/tests/**/*.rs", "runtime/src/scripts.rs", "harnesses/guest/tests/**/*.rs"]
 run = "ruby script/lint_test_hygiene.rb"
+
+[tasks."lint:poka-yoke"]
+description = "Enforce architectural poka-yoke invariants across control-plane services"
+sources = ["script/lint_poka_yoke.rb", "apps/*/app/**/*.rb"]
+run = "ruby script/lint_poka_yoke.rb"
 
 [tasks."spec:test"]
 description = "Verify Varar spec traceability steps against README.md, SECURITY.md, PERF.md, and spec/*.md"

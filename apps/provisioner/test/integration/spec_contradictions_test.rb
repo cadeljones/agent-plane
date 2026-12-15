@@ -91,19 +91,17 @@ class ProvisionerSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # SEC-P23-AUTHENTICATED-CONTROL-PLANE, SANDBOX-ENDPOINT-ISOLATION
   test "SandboxCapabilityToken fails closed instead of using a hardcoded secret when env var is unset" do
-    skip "TRACKED IN VARAR (SEC-P23-AUTHENTICATED-CONTROL-PLANE, SANDBOX-ENDPOINT-ISOLATION): SandboxCapabilityToken falls back to hardcoded dev-sandbox-capability-secret when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     ENV.delete("PROVISIONER_SANDBOX_CAPABILITY_SECRET")
+    ENV.delete("PROVISIONER_BROKER_TOKEN")
+    ENV.delete("PROVISIONER_TOKEN")
     now = Time.now.to_i
-    assert_raises(StandardError, "must fail closed when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset") do
-      SandboxCapabilityToken.sign({"session_id" => "sess-1", "iat" => now, "exp" => now + 300})
+    assert_raises(SandboxCapabilityToken::MissingSecret, "must fail closed when capability secret env vars are unset") do
+      SandboxCapabilityToken.sign({"session_id" => "sess-1", "iat" => now, "exp" => now + 60})
     end
   end
 
   # SEC-P19-ENCRYPTED-TRANSCRIPTS, LIFECYCLE-ENCRYPTED-TRANSCRIPT-SAVE
   test "archived session transcripts are encrypted at rest rather than written as plaintext JSON" do
-    skip "TRACKED IN VARAR (SEC-P19-ENCRYPTED-TRANSCRIPTS, LIFECYCLE-ENCRYPTED-TRANSCRIPT-SAVE): SandboxLifecycleService copies transcripts as plaintext JSON to unencrypted disk (defaulting to /tmp)" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     token = issue_token
     created = call_mcp_tool("create_sandbox", {"name" => "transcript-test"}, token: token)
     sandbox_id = created.dig("structuredContent", "sandbox_id")
@@ -121,12 +119,12 @@ class ProvisionerSpecContradictionsTest < ActionDispatch::IntegrationTest
     assert File.file?(dest), "expected archived transcript at #{dest}"
     refute_includes File.binread(dest), secret_line.b,
       "archived transcript #{dest} must be encrypted at rest, not plaintext JSON"
+    decrypted = JSON.parse(TranscriptCipher.decrypt(File.read(dest)))
+    assert_includes decrypted.fetch("content"), secret_line
   end
 
   # SEC-P05-SCOPED-GRANTS
   test "sandbox MCP enforce_features fails closed when allowed_features is empty" do
-    skip "TRACKED IN VARAR (SEC-P05-SCOPED-GRANTS): SandboxMcpService#enforce_features! returns early when allowed_features is empty, allowing requested features to bypass grant checks" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     token = issue_token("allowed_features" => [])
     res = call_mcp_tool(
       "create_sandbox",
@@ -139,8 +137,6 @@ class ProvisionerSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # PROV-LEASE-ENFORCEMENT, CAP-PROVIDER-LEASE-ENFORCEMENT
   test "waking a suspended ManagedSandbox requires a verified broker compute lease" do
-    skip "TRACKED IN VARAR (PROV-LEASE-ENFORCEMENT, CAP-PROVIDER-LEASE-ENFORCEMENT): ManagedSandboxesController#wake wakes a sandbox without verifying a signed broker compute lease" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     token = issue_token
     created = call_mcp_tool("create_sandbox", {"name" => "wake-lease-test"}, token: token)
     sandbox_id = created.dig("structuredContent", "sandbox_id")

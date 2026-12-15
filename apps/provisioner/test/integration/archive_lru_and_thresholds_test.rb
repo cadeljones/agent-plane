@@ -249,7 +249,9 @@ class ArchiveLruAndThresholdsTest < ActionDispatch::IntegrationTest
     # Durable transcript preserved before disk & harness state deletion
     durable_path = SandboxLifecycleService.durable_transcript_path(expired)
     assert File.file?(durable_path)
-    preserved = JSON.parse(File.read(durable_path))
+    raw = File.read(durable_path)
+    refute_includes raw, transcript_payload
+    preserved = JSON.parse(TranscriptCipher.decrypt(raw))
     assert_equal expired.session_id, preserved["session_id"]
     assert_equal "archive_threshold_exceeded", preserved["archive_reason"]
     assert_equal transcript_payload, preserved["content"]

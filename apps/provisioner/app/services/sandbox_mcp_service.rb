@@ -720,9 +720,9 @@ class SandboxMcpService
   end
 
   def enforce_features!(requested)
-    allowed = Array(@grant["allowed_features"]).map(&:to_s).reject(&:empty?)
-    return if allowed.empty? || requested.empty?
+    return if requested.empty?
 
+    allowed = Array(@grant["allowed_features"]).map(&:to_s).reject(&:empty?)
     disallowed = requested - allowed
     return if disallowed.empty?
 

@@ -214,7 +214,7 @@ module CapabilitiesSteps
       sentences: [
         "Closing an identity ends its access within one minute."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/services/identity_token_service.rb",
         "apps/broker/app/services/session_identity_revocation.rb",
@@ -230,7 +230,7 @@ module CapabilitiesSteps
       sentences: [
         "The broker records every brokered request, refusal, access request, and decision in an append-only, hash-chained audit log attributed to the session that made it, which no compromised gateway or dispatcher can update or delete, and which never records raw credentials."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/db/migrate/20261215080000_create_audit_entries.rb",
         "apps/broker/app/models/audit_entry.rb",
@@ -298,7 +298,7 @@ module CapabilitiesSteps
         "**Minted downscoped credentials:** For providers that support ephemeral downscoped minting (such as a GitHub App or AWS STS role), a template may declare the provider's own native permission block (for example, GitHub `repositories` and `permissions: { contents: write, pull_requests: write }`).",
         "At sandbox launch, the broker mints a short-lived token scoped strictly to that native block and the project's compartment, hides it behind a stand-in, and revokes it within one minute of sandbox termination."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/services/github_app_minter.rb",
         "apps/broker/app/models/stand_in.rb",
@@ -371,7 +371,7 @@ module CapabilitiesSteps
         "**Forbidden:** refuse both the use and any access request for it.",
         "A direct filing gets the same check; no operator prompt is sent."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/services/grant_policy.rb",
         "apps/broker/app/controllers/policies_controller.rb",
@@ -460,7 +460,7 @@ module CapabilitiesSteps
         "Waking or replacing an identity does not refresh the policy, restore spent approvals or reset reservations.",
         "A catalog edit affects new launches only."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/db/migrate/20261215080001_create_pinned_session_policies.rb",
         "apps/broker/app/models/pinned_session_policy.rb",
@@ -551,7 +551,7 @@ module CapabilitiesSteps
       sentences: [
         "A hard physical limit requires the resource provider to enforce one allocation per valid lease and stop it at expiry."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/provisioner/app/services/signed_lease.rb",
         "runtime/src/lease.rs",

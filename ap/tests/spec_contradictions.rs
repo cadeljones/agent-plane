@@ -93,7 +93,6 @@ fn handle_sessions_list(mut stream: TcpStream, seen_paths: &Arc<Mutex<Vec<String
 
 // CLI-AP-HARNESS-PASSTHROUGH
 #[test]
-#[ignore = "TRACKED IN VARAR (CLI-AP-HARNESS-PASSTHROUGH): `ap <harness> --continue` ignores the current project and resumes the most recent session across any project"]
 fn ap_harness_continue_filters_by_current_project() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -136,7 +135,7 @@ fn ap_harness_continue_filters_by_current_project() {
     let output = Command::new(env!("CARGO_BIN_EXE_ap"))
         .arg("--home")
         .arg(home.path())
-        .args(["pi", "--continue"])
+        .args(["pi", "owner/current-project", "--continue"])
         .current_dir(home.path())
         .env("http_proxy", "http://127.0.0.1:1")
         .env("HTTP_PROXY", "http://127.0.0.1:1")

@@ -111,7 +111,7 @@ class UnifiedSandboxCapabilityTest < PlacementsTest
       assert_equal ["docker", "network-egress"], claims["allowed_features"]
       assert_equal "lab-broker", claims["broker_id"]
       assert_equal Time.now.to_i, claims["iat"]
-      assert_equal Time.now.to_i + 300, claims["exp"]
+      assert_equal claims["iat"] + SandboxCapabilityToken::DEFAULT_TTL_SECONDS, claims["exp"]
 
       # Tampered token and wrong secret fail verification
       assert_nil SandboxCapabilityToken.verify("#{cap_token}x")

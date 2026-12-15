@@ -145,7 +145,7 @@ module SandboxSteps
         "It accepts calls only from its session's identity (or broker-authorized sandbox capability token).",
         "A sandbox cannot call the harness, the dispatcher, or the gateways, and it cannot read the harness's context."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "runtime/src/workspace.rs",
         "runtime/src/tool.py",

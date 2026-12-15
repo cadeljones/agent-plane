@@ -50,7 +50,8 @@ class PinnedSessionPolicy < ActiveRecord::Base
 
     if grants["env"].is_a?(Hash)
       env_sandbox = grants["env"].each_with_object({}) do |(env_var, entry), acc|
-        next unless entry.is_a?(Hash) && entry["sandbox"] == true
+        next unless entry.is_a?(Hash)
+        next if entry["sandbox"] == false
         acc[env_var.to_s] = deep_dup_json(entry.except("requestable"))
       end
       extracted["env"] = env_sandbox unless env_sandbox.empty?

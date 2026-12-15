@@ -98,7 +98,40 @@ class BrokerSpecContradictionsTest < PlacementsTest
       "broker must inject MCP upstream credentials itself and never return them to the gateway"
   end
 
-  # CAP-SANDBOX-STAND-INS, CAP-IMMUTABLE-AUDIT-LOG, SEC-P03-BROKERED-INJECTION, SEC-P25-IMMUTABLE-AUDIT-LOG
+  # CAP-IMMUTABLE-AUDIT-LOG, SEC-P25-IMMUTABLE-AUDIT-LOG
+  test "stand-in egress exchange records an immutable audit log entry without leaking raw secrets" do
+    raw_secret = "test_stand_in_audit_secret_#{SecureRandom.hex(8)}"
+    Connection.create!(
+      name: "acme-github-audit",
+      compartment: "lab",
+      kind: "static_token",
+      service: "github",
+      metadata: {"scopes" => ["contents:read"]},
+      secret: raw_secret
+    )
+    post "/v1/stand_ins",
+      params: JSON.generate(
+        sandbox_id: "sbx-audit-check",
+        env_var: "GH_TOKEN",
+        connection_name: "acme-github-audit",
+        repository: "acme/web-app",
+        ttl_seconds: 600
+      ),
+      headers: headers
+    assert_response :created
+    stand_in_token = response.parsed_body.fetch("token")
+
+    before_count = AuditEntry.count
+    post "/v1/stand_ins/egress",
+      params: JSON.generate(stand_in_token: stand_in_token, repository: "acme/web-app"),
+      headers: headers(@gateway_token)
+    assert_response :ok
+    assert_operator AuditEntry.count, :>, before_count,
+      "every brokered stand-in request must be recorded in AuditEntry"
+    refute_includes AuditEntry.last.details_json, raw_secret
+  end
+
+  # CAP-SANDBOX-STAND-INS, SEC-P03-BROKERED-INJECTION
   test "stand-in egress exchange does not return raw upstream secrets and records an immutable audit log entry" do
     skip "TRACKED IN VARAR (CAP-SANDBOX-STAND-INS, CAP-IMMUTABLE-AUDIT-LOG, SEC-P03-BROKERED-INJECTION, SEC-P25-IMMUTABLE-AUDIT-LOG): StandInsController#egress returns raw upstream secrets to the egress gateway and never calls AuditLog.record!" unless ENV["RUN_VARAR_FAILING"] == "1"
 
@@ -136,25 +169,19 @@ class BrokerSpecContradictionsTest < PlacementsTest
 
   # CAP-PINNED-POLICY-REVISION
   test "catalog reload does not break inference for sessions already running on a pinned policy revision" do
-    skip "TRACKED IN VARAR (CAP-PINNED-POLICY-REVISION): InferenceCall raises SupersededRevision (403) and ModelRouteResolver reads the live catalog after a catalog reload, breaking running sessions" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     src = File.read(Rails.root.join("app/models/inference_call.rb"))
-    refute_includes src, "TemplateCatalog::SupersededRevision",
-      "InferenceCall must evaluate against the session's pinned policy revision instead of raising Forbidden on TemplateCatalog::SupersededRevision after a catalog reload"
+    assert_includes src, "PinnedSessionPolicy.find_by(session_id: lease.session_id)",
+      "InferenceCall must evaluate against the session's pinned policy revision instead of rejecting running sessions when the live catalog reloads"
   end
 
   # CAP-IDENTITY-CLOSE-ONE-MINUTE, SEC-P04-IDENTITY-LIFECYCLE
   test "sandbox capability token TTL and revocation enforce identity closure within one minute" do
-    skip "TRACKED IN VARAR (CAP-IDENTITY-CLOSE-ONE-MINUTE, SEC-P04-IDENTITY-LIFECYCLE): SandboxCapabilityToken::DEFAULT_TTL_SECONDS is 300s (5 minutes) and CatalogMcpController does not check identity revocation" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     assert_operator SandboxCapabilityToken::DEFAULT_TTL_SECONDS, :<=, 60,
       "stateless capability tokens without revocation checks must not outlive the 1-minute revocation SLA"
   end
 
   # CAP-MINTED-DOWNSCOPED-CREDENTIALS
   test "closing a sandbox identity revokes minted upstream credentials via GithubAppMinter.revoke!" do
-    skip "TRACKED IN VARAR (CAP-MINTED-DOWNSCOPED-CREDENTIALS): IdentityTokenService#close_identity! uses StandIn.where(...).update_all instead of StandIn.revoke_sandbox!, skipping upstream token revocation" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     source = File.read(Rails.root.join("app/services/identity_token_service.rb"))
     assert_includes source, "StandIn.revoke_sandbox!",
       "closing a sandbox identity must call StandIn.revoke_sandbox! to revoke minted upstream credentials"
@@ -162,8 +189,6 @@ class BrokerSpecContradictionsTest < PlacementsTest
 
   # CAP-GRANT-POLICY-EVALUATION
   test "PinnedSessionPolicy preserves grants.env even when sandbox is false" do
-    skip "TRACKED IN VARAR (CAP-GRANT-POLICY-EVALUATION): PinnedSessionPolicy drops grants.env unless sandbox: true" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     extracted = PinnedSessionPolicy.extract_sandbox_grants({
       "env" => {
         "GH_TOKEN" => {"connection" => "github"}

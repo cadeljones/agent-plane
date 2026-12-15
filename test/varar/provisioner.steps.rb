@@ -72,7 +72,7 @@ module ProvisionerSteps
         "For leased work the provisioner checks the lease before starting or waking, places only within its constraints and stops work at expiry unless renewed.",
         "It reports failure, suspension and termination for release."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/provisioner/app/services/signed_lease.rb",
         "apps/provisioner/app/services/sandbox_lease.rb",
