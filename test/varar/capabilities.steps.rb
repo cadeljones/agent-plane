@@ -17,12 +17,13 @@ module CapabilitiesSteps
         "Results and resource handles return to the dispatcher.",
         "A handle identifies a resource; it is not authority to operate on it."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/services/sandbox_launch.rb",
-        "apps/broker/app/services/harness_launch.rb"
+        "apps/broker/app/services/harness_launch.rb",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
       ],
-      note: "Dispatcher submits launch/placement operations to Broker, which reserves capacity and forwards signed leases to Provisioner."
+      note: "CONTRADICTION: Dispatcher SessionLifecycleService and SessionsController POST directly to DISPATCHER_PROVISIONER_URL instead of mediating lifecycle ops through Broker."
     ),
     Rule.new(
       id: "CAP-HOSTED-HARNESS-SERVICE-GRANT",
@@ -165,15 +166,17 @@ module CapabilitiesSteps
         "When a gateway acts for a session, it exchanges the session's token for a broker token naming both the session and the gateway, and the broker requires both to be allowed.",
         "A gateway can act only for sessions currently calling it, and only until their tokens expire."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/models/service_identity.rb",
         "apps/broker/app/models/identity_token.rb",
         "apps/broker/app/services/identity_token_service.rb",
         "apps/broker/app/controllers/tokens_controller.rb",
-        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb"
+        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb",
+        "gateways/model/routing/spec_contradictions_test.go",
+        "gateways/mcp/spec_contradictions_test.go"
       ],
-      note: "ServiceIdentity and POST /v1/tokens/exchange enforce strict audience binding and dual-principal gateway token exchange capped at the session token's expiry."
+      note: "CONTRADICTION: MCP gateway uses static gateway_token instead of dual-principal token exchange, and Model gateway /v1/route/* trusts unauthenticated X-Agent-Plane-Session-Id/X-Agent-Plane-Harness-Id headers with static BrokerToken."
     ),
     Rule.new(
       id: "CAP-BROKER-HOLDS-CREDENTIALS",
@@ -182,9 +185,13 @@ module CapabilitiesSteps
         "The access broker holds every credential, issues and closes identities, and keeps grants and access requests.",
         "No credential is stored in a template, a catalog, or a repository."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/services/inference_route.rb", "apps/broker/app/models/harness_lease.rb"],
-      note: "Credentials live only in apps/broker."
+      status: :failing,
+      files: [
+        "apps/broker/app/services/inference_route.rb",
+        "apps/broker/app/models/harness_lease.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Broker discloses raw upstream credentials to Model, MCP, and Egress gateways instead of keeping them inside the broker."
     ),
     Rule.new(
       id: "CAP-BROKER-CREDENTIAL-INJECTION",
@@ -193,9 +200,13 @@ module CapabilitiesSteps
         "It uses credentials on an identity's behalf, within that identity's grants, by injecting them into upstream requests.",
         "Traffic that does not go through the broker still reaches the network, without credentials."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/services/inference_route.rb", "apps/broker/app/services/inference_stream.rb"],
-      note: "InferenceRoute injects upstream API keys on egress and streams responses back without exposing secrets."
+      status: :failing,
+      files: [
+        "apps/broker/app/services/inference_route.rb",
+        "apps/broker/app/services/inference_stream.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: ModelRouteResolver, McpController#authorize, and StandInsController#egress return raw upstream credentials to gateways instead of injecting them in the broker."
     ),
     Rule.new(
       id: "CAP-IDENTITY-CLOSE-ONE-MINUTE",
@@ -203,14 +214,15 @@ module CapabilitiesSteps
       sentences: [
         "Closing an identity ends its access within one minute."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/services/identity_token_service.rb",
         "apps/broker/app/services/session_identity_revocation.rb",
         "apps/broker/app/controllers/tokens_controller.rb",
-        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb"
+        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
       ],
-      note: "Closing an identity immediately revokes all active tokens, leases, and secrets at the broker and guarantees <=60s max propagation via hard 60s token TTL cap."
+      note: "CONTRADICTION: SandboxCapabilityToken::DEFAULT_TTL_SECONDS is 300s (5 min) without revocation checks in CatalogMcpController, violating the 1-minute identity closure SLA."
     ),
     Rule.new(
       id: "CAP-IMMUTABLE-AUDIT-LOG",
@@ -218,15 +230,16 @@ module CapabilitiesSteps
       sentences: [
         "The broker records every brokered request, refusal, access request, and decision in an append-only, hash-chained audit log attributed to the session that made it, which no compromised gateway or dispatcher can update or delete, and which never records raw credentials."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/db/migrate/20261215080000_create_audit_entries.rb",
         "apps/broker/app/models/audit_entry.rb",
         "apps/broker/app/services/audit_log.rb",
         "apps/broker/app/controllers/audit_controller.rb",
-        "apps/broker/test/integration/audit_log_and_policy_pinning_test.rb"
+        "apps/broker/test/integration/audit_log_and_policy_pinning_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
       ],
-      note: "SQLite trigger-enforced append-only, SHA-256 hash-chained audit_entries table with recursive credential scrubbing, chain verification, and read-only /v1/audit endpoints."
+      note: "CONTRADICTION: StandInsController#egress never calls AuditLog.record!, leaving brokered stand-in requests unlogged."
     ),
     Rule.new(
       id: "CAP-HARDWARE-AUTH-AND-REVOCATION",
@@ -269,9 +282,14 @@ module CapabilitiesSteps
         "The sandbox's upstream traffic for that capability passes through the broker, which verifies the active sandbox identity, swaps the stand-in for the real credential on egress, and records the request.",
         "A stand-in grant does not invent a custom HTTP action vocabulary or path parser in the broker: the upstream credential's own scope is its limit."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/models/stand_in.rb", "apps/broker/app/controllers/stand_ins_controller.rb"],
-      note: "Needs brokered sandbox stand-in proxy for git/gh and upstream APIs."
+      status: :failing,
+      files: [
+        "apps/broker/app/models/stand_in.rb",
+        "apps/broker/app/controllers/stand_ins_controller.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb",
+        "gateways/egress/spec_contradictions_test.go"
+      ],
+      note: "CONTRADICTION: StandInsController#egress returns raw upstream secrets to gateways/egress instead of proxying through Broker and never records an AuditLog entry."
     ),
     Rule.new(
       id: "CAP-MINTED-DOWNSCOPED-CREDENTIALS",
@@ -280,9 +298,14 @@ module CapabilitiesSteps
         "**Minted downscoped credentials:** For providers that support ephemeral downscoped minting (such as a GitHub App or AWS STS role), a template may declare the provider's own native permission block (for example, GitHub `repositories` and `permissions: { contents: write, pull_requests: write }`).",
         "At sandbox launch, the broker mints a short-lived token scoped strictly to that native block and the project's compartment, hides it behind a stand-in, and revokes it within one minute of sandbox termination."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/services/github_app_minter.rb", "apps/broker/app/models/stand_in.rb", "apps/broker/db/migrate/20261214000400_add_secret_and_minted_token_columns.rb"],
-      note: "GithubAppMinter mints repo-scoped short-lived tokens; StandIn#record_minted_token! stores them and revoke! clears them on sandbox close."
+      status: :failing,
+      files: [
+        "apps/broker/app/services/github_app_minter.rb",
+        "apps/broker/app/models/stand_in.rb",
+        "apps/broker/db/migrate/20261214000400_add_secret_and_minted_token_columns.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: IdentityTokenService#close_identity! uses StandIn.where(...).update_all instead of StandIn.revoke_sandbox!, skipping upstream GithubAppMinter.revoke!."
     ),
     Rule.new(
       id: "CAP-SCOPED-STATIC-CREDENTIALS-INTROSPECTION",
@@ -348,9 +371,13 @@ module CapabilitiesSteps
         "**Forbidden:** refuse both the use and any access request for it.",
         "A direct filing gets the same check; no operator prompt is sent."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/services/grant_policy.rb", "apps/broker/app/controllers/policies_controller.rb"],
-      note: "Needs template grant policy parser and granted/requestable/forbidden evaluator in apps/broker."
+      status: :failing,
+      files: [
+        "apps/broker/app/services/grant_policy.rb",
+        "apps/broker/app/controllers/policies_controller.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: PinnedSessionPolicy drops grants.env unless sandbox: true."
     ),
     Rule.new(
       id: "CAP-NATIVE-SCOPE-DIMENSIONS",
@@ -433,7 +460,7 @@ module CapabilitiesSteps
         "Waking or replacing an identity does not refresh the policy, restore spent approvals or reset reservations.",
         "A catalog edit affects new launches only."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/db/migrate/20261215080001_create_pinned_session_policies.rb",
         "apps/broker/app/models/pinned_session_policy.rb",
@@ -441,9 +468,10 @@ module CapabilitiesSteps
         "apps/broker/app/services/sandbox_launch.rb",
         "apps/broker/app/controllers/sessions_controller.rb",
         "apps/broker/app/controllers/sandboxes_controller.rb",
-        "apps/broker/test/integration/audit_log_and_policy_pinning_test.rb"
+        "apps/broker/test/integration/audit_log_and_policy_pinning_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
       ],
-      note: "PinnedSessionPolicy pins resolved catalog revision, granted scope, and sandbox grants per session; wake and identity replacement preserve pinned policy, spent approvals, and reservations while rejecting sandbox grant escalation."
+      note: "CONTRADICTION: Catalog reload causes InferenceCall to raise SupersededRevision (403) and ModelRouteResolver reads the live catalog, breaking inference for already-running sessions."
     ),
     Rule.new(
       id: "CAP-PROPOSE-CATALOG-CHANGE",
@@ -523,9 +551,13 @@ module CapabilitiesSteps
       sentences: [
         "A hard physical limit requires the resource provider to enforce one allocation per valid lease and stop it at expiry."
       ],
-      status: :implemented,
-      files: ["apps/provisioner/app/services/signed_lease.rb", "runtime/src/lease.rs"],
-      note: "Provisioner and compute host runtime verify Ed25519 lease signatures and enforce expiry."
+      status: :failing,
+      files: [
+        "apps/provisioner/app/services/signed_lease.rb",
+        "runtime/src/lease.rs",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Provisioner ManagedSandboxesController#wake wakes a ManagedSandbox without verifying a signed broker compute lease."
     ),
     Rule.new(
       id: "CAP-ACCESS-REQUEST-FILING",
@@ -626,9 +658,16 @@ module CapabilitiesSteps
         "Instead of returning the refusal, the gateway may hold the call while the session's access request is decided, then retry it.",
         "A session's token reaches only its template's toolkits and cannot manage the gateway."
       ],
-      status: :implemented,
-      files: ["gateways/mcp/mcp.go", "apps/broker/app/controllers/mcp_controller.rb", "apps/broker/app/services/oauth_connection_manager.rb", "test/e2e/mcp_gateway_and_cutover_e2e_test.rb"],
-      note: "Broker-proxied MCP authorization, toolkit-scoped ap_mcp tokens, tools/list filtering, and encrypted OAuth2/API-key egress injection."
+      status: :failing,
+      files: [
+        "gateways/mcp/mcp.go",
+        "apps/broker/app/controllers/mcp_controller.rb",
+        "apps/broker/app/services/oauth_connection_manager.rb",
+        "test/e2e/mcp_gateway_and_cutover_e2e_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb",
+        "gateways/mcp/spec_contradictions_test.go"
+      ],
+      note: "CONTRADICTION: Broker McpController#authorize returns raw upstream authorization headers to gateways/mcp, which calls upstream MCP servers directly."
     ),
     Rule.new(
       id: "CAP-MCP-SCHEMA-VALIDATION",
@@ -668,14 +707,16 @@ module CapabilitiesSteps
         "The model gateway holds no provider credential or subscription login.",
         "It reaches inference providers through the access broker on the calling session's behalf, injecting credentials on egress and redacting accidental key disclosure."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "gateways/model/main.go",
         "apps/broker/app/controllers/inference_controller.rb",
         "apps/broker/app/services/inference_route.rb",
-        "apps/broker/app/services/inference_stream.rb"
+        "apps/broker/app/services/inference_stream.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb",
+        "gateways/model/routing/spec_contradictions_test.go"
       ],
-      note: "Model gateway forwards to apps/broker, which injects API keys on egress and redacts accidental disclosure."
+      note: "CONTRADICTION: Broker ModelRouteResolver returns raw auth_header to gateways/model, which calls inference providers directly instead of proxying through Broker."
     ),
     Rule.new(
       id: "CAP-MODEL-ROUTE-API-AND-MULTI-HARNESS",
@@ -746,7 +787,7 @@ module CapabilitiesSteps
         "Route preference belongs to the template: a template lists its permitted `grants.inference.routes` in explicit order, and the first route in that list serving the requested model (and permitting the harness) wins.",
         "On transient rate limits or exhaustion (`429`), the plane retries that route with exponential backoff and jitter (honoring `Retry-After`)."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/services/model_route_resolver.rb",
         "apps/broker/app/services/rate_limit_retry.rb",
@@ -755,9 +796,10 @@ module CapabilitiesSteps
         "apps/broker/app/models/inference_call.rb",
         "apps/broker/app/controllers/inference_controller.rb",
         "apps/broker/test/integration/ordered_routes_and_rate_limit_retry_test.rb",
-        "apps/dispatcher/app/services/template_catalog.rb"
+        "apps/dispatcher/app/services/template_catalog.rb",
+        "gateways/model/routing/spec_contradictions_test.go"
       ],
-      note: "ModelRouteResolver and TemplateCatalog select the first route in the template's ordered grants.inference.routes serving the model and permitting the harness; InferenceStream uses RateLimitRetry for Sidekiq-style exponential backoff + jitter on 429 (honoring numeric/HTTP-date Retry-After) without silent cross-route spillover."
+      note: "CONTRADICTION: Model gateway /v1/route/* fails over to the next route on HTTP 429 instead of retrying the winning route with backoff and jitter."
     ),
     Rule.new(
       id: "CAP-DYNAMIC-MODEL-DISCOVERY",

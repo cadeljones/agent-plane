@@ -139,7 +139,7 @@ module DispatcherSteps
         "It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch.",
         "When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/dispatcher/app/services/hosted_launch.rb",
         "apps/dispatcher/app/services/session_lifecycle_service.rb",
@@ -147,9 +147,10 @@ module DispatcherSteps
         "apps/dispatcher/app/controllers/session_sandboxes_controller.rb",
         "apps/dispatcher/app/controllers/sandboxes_controller.rb",
         "apps/dispatcher/app/models/sandbox_operation.rb",
-        "apps/dispatcher/test/integration/session_api_and_identity_lifecycle_test.rb"
+        "apps/dispatcher/test/integration/session_api_and_identity_lifecycle_test.rb",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
       ],
-      note: "Dispatcher forwards verified launches to Broker, tracks separate identities and narrower template grants for additional/standalone sandboxes, closes individual sandbox identities on suspend/end/start-failure and session + all sandbox identities on session suspend/end/launch-failure, and refuses to open wake/replacement identities until Broker confirms old identity closure."
+      note: "CONTRADICTION: HostedPlacement and SessionLifecycleService fabricate local SecureRandom.hex(16) IDs without calling Broker, handoff skips Broker closure by default, and archive skips Broker identity revocation."
     ),
     Rule.new(
       id: "DISP-INTERCOM-SCOPING",
@@ -167,9 +168,14 @@ module DispatcherSteps
         "It requests [capability operations](6_capabilities.md#capability-providers) through the broker, records their results and coordinates cleanup.",
         "It never hands a provider a whole launch."
       ],
-      status: :implemented,
-      files: ["apps/dispatcher/app/services/broker_client.rb", "apps/dispatcher/app/services/hosted_launch.rb", "apps/dispatcher/app/services/sandbox_launch.rb"],
-      note: "Dispatcher submits scoped capability operations through apps/broker and never hands launches directly to Provisioner."
+      status: :failing,
+      files: [
+        "apps/dispatcher/app/services/broker_client.rb",
+        "apps/dispatcher/app/services/hosted_launch.rb",
+        "apps/dispatcher/app/services/sandbox_launch.rb",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Dispatcher SessionLifecycleService and SessionsController POST directly to DISPATCHER_PROVISIONER_URL on lifecycle operations instead of mediating through Broker."
     ),
     Rule.new(
       id: "DISP-PANE-TUNNEL",

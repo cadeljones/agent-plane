@@ -71,15 +71,16 @@ module LifecycleSteps
       sentences: [
         "If startup fails, close the identities opened and release the resources acquired, including any sandbox started before the harness failed."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/dispatcher/app/services/hosted_launch.rb",
         "apps/dispatcher/app/services/session_lifecycle_service.rb",
         "apps/dispatcher/app/services/broker_client.rb",
         "apps/dispatcher/app/controllers/sessions_controller.rb",
-        "apps/dispatcher/test/integration/lifecycle_recovery_suspend_cleanup_test.rb"
+        "apps/dispatcher/test/integration/lifecycle_recovery_suspend_cleanup_test.rb",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
       ],
-      note: "HostedLaunch.start_with_rollback! and SessionLifecycleService.rollback_startup! close opened session and sandbox identities via Broker and notify Provisioner to release any eager sandbox when harness startup fails."
+      note: "CONTRADICTION: HostedLaunch skips Broker identity rollback on startup failure when no sandbox was opened."
     ),
     Rule.new(
       id: "LIFECYCLE-STATE-HOOK-UPDATES",
@@ -105,16 +106,17 @@ module LifecycleSteps
       sentences: [
         "The transcript is saved encrypted at rest outside the harness host after every invocation at the latest."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/dispatcher/app/models/session_transcript.rb",
         "apps/dispatcher/app/services/transcript_cipher.rb",
         "apps/dispatcher/app/models/session_event.rb",
         "apps/dispatcher/app/services/invocation_bridge.rb",
         "apps/dispatcher/app/controllers/session_invocations_controller.rb",
-        "apps/dispatcher/test/integration/lifecycle_recovery_suspend_cleanup_test.rb"
+        "apps/dispatcher/test/integration/lifecycle_recovery_suspend_cleanup_test.rb",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
       ],
-      note: "SessionTranscript encrypts entries with AES-256-GCM in off-host Dispatcher storage on invocation submission and automatically persists completion, failure, and cancellation entries after every invocation."
+      note: "CONTRADICTION: Provisioner SandboxLifecycleService copies transcripts as plaintext JSON to unencrypted disk (defaulting to /tmp)."
     ),
     Rule.new(
       id: "LIFECYCLE-CLIENT-ATTACH-AND-WATCH",
@@ -168,16 +170,17 @@ module LifecycleSteps
       sentences: [
         "If a hosted harness is lost, restarts, or is handed off in place to another harness, the dispatcher closes the old session identity, waits for closure confirmation, validates `allowed_harnesses` and the project's inference policy, opens a fresh session identity on the same session, and places the new harness resuming from the transcript and existing sandbox endpoint."
       ],
-      status: :implemented,
+      status: :failing,
       tags: [:every_harness],
       files: [
         "apps/dispatcher/app/services/session_lifecycle_service.rb",
         "apps/dispatcher/app/controllers/sessions_controller.rb",
         "apps/dispatcher/app/models/hosted_placement.rb",
         "apps/dispatcher/test/integration/lifecycle_recovery_suspend_cleanup_test.rb",
-        "apps/dispatcher/test/integration/handoff_fork_and_transcripts_test.rb"
+        "apps/dispatcher/test/integration/handoff_fork_and_transcripts_test.rb",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
       ],
-      note: "SessionLifecycleService.recover_or_handoff_harness! (POST /v1/sessions/:id/recover and /handoff) validates allowed_harnesses and inference policy, closes the old session identity waiting for closure confirmation, opens a fresh session identity on the same session, and resumes from the encrypted transcript and existing sandbox endpoint."
+      note: "CONTRADICTION: Dispatcher SessionsController#handoff skips Broker closure by default unless confirm_broker_closure: true is passed."
     ),
     Rule.new(
       id: "LIFECYCLE-SANDBOX-SUSPEND-AND-WAKE",
@@ -223,7 +226,7 @@ module LifecycleSteps
         "**Archive and disk reclamation:** A suspended sandbox (and its session's harness state) is archived when it stays suspended past its configured archive threshold, when its compute surface crosses its configured disk-usage threshold (evicting the least-recently-used suspended sandboxes first without touching running sandboxes), or when a client archives the session explicitly.",
         "Archiving deletes the sandbox's disk and saved harness state (releasing any snapshot the sandbox pinned for garbage collection) while keeping the session record and durable transcript readable."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/provisioner/app/services/sandbox_lifecycle_service.rb",
         "apps/provisioner/app/controllers/managed_sandboxes_controller.rb",
@@ -231,9 +234,10 @@ module LifecycleSteps
         "apps/provisioner/test/integration/archive_lru_and_thresholds_test.rb",
         "apps/dispatcher/app/models/hosted_placement.rb",
         "apps/dispatcher/app/controllers/sessions_controller.rb",
-        "apps/dispatcher/test/integration/archive_and_reinvocation_policy_test.rb"
+        "apps/dispatcher/test/integration/archive_and_reinvocation_policy_test.rb",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
       ],
-      note: "SandboxLifecycleService implements idle-archive sweep (reap_archive!), LRU disk-pressure eviction of suspended sandboxes only (evict_for_disk_pressure!), disk/harness-state cleanup, and pinned snapshot release; Dispatcher POST /v1/sessions/:id/archive archives explicitly while keeping session and encrypted transcript readable."
+      note: "CONTRADICTION: Dispatcher SessionsController#archive archives a running session without revoking its Broker session or sandbox identities."
     ),
     Rule.new(
       id: "LIFECYCLE-ARCHIVED-SESSION-REINVOCATION",

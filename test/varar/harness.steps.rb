@@ -65,14 +65,15 @@ module HarnessSteps
         "A harness host runs harnesses and nothing a session asks it to run.",
         "It holds no repository checkout, never mounts a host or container control socket (such as a Docker socket) or infrastructure credentials into a harness, and no command the agent chooses runs on it."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "harnesses/guest/src/main.rs",
         "harnesses/guest/src/container.rs",
         "harnesses/claude/restrictions.py",
-        "harnesses/pi/launch.mjs"
+        "harnesses/pi/launch.mjs",
+        "harnesses/adapter/test/spec_contradictions.integration.test.mjs"
       ],
-      note: "Harnesses hold no repo checkout and confine /data with noexec + Landlock / Node --permission."
+      note: "CONTRADICTION: harnesses/codex/launch.mjs runs with --dangerously-bypass-approvals-and-sandbox without disabling non-shell local file tools."
     ),
     Rule.new(
       id: "HARNESS-MODEL-GATEWAY",
@@ -81,9 +82,14 @@ module HarnessSteps
         "The harness uses its session identity for inference.",
         "**The model gateway,** for inference."
       ],
-      status: :implemented,
-      files: ["gateways/model/main.go", "harnesses/guest/src/main.rs", "apps/broker/app/controllers/inference_controller.rb"],
-      note: "Hosted harnesses authenticate inference via their session identity through gateways/model and apps/broker."
+      status: :failing,
+      files: [
+        "gateways/model/main.go",
+        "harnesses/guest/src/main.rs",
+        "apps/broker/app/controllers/inference_controller.rb",
+        "harnesses/adapter/test/spec_contradictions.integration.test.mjs"
+      ],
+      note: "CONTRADICTION: harnesses/agy/launch.mjs ignores model_url instead of routing inference through the model gateway."
     ),
     Rule.new(
       id: "HARNESS-OPTIONAL-INDEPENDENT-TOOLS",

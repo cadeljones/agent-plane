@@ -15,9 +15,16 @@ module SecuritySteps
         "Credentials live only in the access broker, apart from the dynamic secrets in promise 3.",
         "None is stored in a template, the template catalog, a repository, a sandbox, a harness host, a harness's context, a gateway, the dispatcher or the provisioner."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/services/inference_route.rb#L1-L40", "apps/broker/app/services/broker_settings.rb#L1-L40"],
-      note: "Inference API keys live only in apps/broker (BROKER_*_UPSTREAM_API_KEY_FILE)."
+      status: :failing,
+      files: [
+        "apps/broker/app/services/inference_route.rb#L1-L40",
+        "apps/broker/app/services/broker_settings.rb#L1-L40",
+        "apps/broker/test/integration/spec_contradictions_test.rb",
+        "gateways/model/routing/spec_contradictions_test.go",
+        "gateways/mcp/spec_contradictions_test.go",
+        "gateways/egress/spec_contradictions_test.go"
+      ],
+      note: "CONTRADICTION: Broker returns raw upstream credentials (auth_header / authorization) to Model, MCP, and Egress gateways, which call upstream providers directly."
     ),
     Rule.new(
       id: "SEC-P02-IDENTITY-ONLY-SECRET",
@@ -36,9 +43,16 @@ module SecuritySteps
       sentences: [
         "A brokered credential is injected into the upstream request and never returned to the caller."
       ],
-      status: :implemented,
-      files: ["apps/broker/app/services/inference_route.rb", "apps/broker/app/services/inference_stream.rb"],
-      note: "InferenceRoute injects API keys on egress and redacts accidental disclosure."
+      status: :failing,
+      files: [
+        "apps/broker/app/services/inference_route.rb",
+        "apps/broker/app/services/inference_stream.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb",
+        "gateways/model/routing/spec_contradictions_test.go",
+        "gateways/mcp/spec_contradictions_test.go",
+        "gateways/egress/spec_contradictions_test.go"
+      ],
+      note: "CONTRADICTION: Broker's ModelRouteResolver, McpController#authorize, and StandInsController#egress return raw upstream credentials to gateways instead of injecting them in the broker."
     ),
     Rule.new(
       id: "SEC-P04-IDENTITY-LIFECYCLE",
@@ -46,14 +60,15 @@ module SecuritySteps
       sentences: [
         "A closed identity is refused within one minute."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/services/identity_token_service.rb",
         "apps/broker/app/services/session_identity_revocation.rb",
         "apps/broker/app/controllers/tokens_controller.rb",
-        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb"
+        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
       ],
-      note: "Closed identities are immediately refused at the broker (tokens, renewal, exchange, leases) with <=60s max token TTL guaranteeing <=1 minute propagation."
+      note: "CONTRADICTION: SandboxCapabilityToken::DEFAULT_TTL_SECONDS is 300s (5 minutes) and CatalogMcpController does not check identity revocation, violating the <=1 minute SLA."
     ),
     Rule.new(
       id: "SEC-P05-SCOPED-GRANTS",
@@ -61,15 +76,16 @@ module SecuritySteps
       sentences: [
         "A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/models/capability_grant.rb",
         "apps/broker/app/services/capability_grant_service.rb",
         "apps/broker/app/services/native_scope_validator.rb",
         "apps/broker/app/controllers/grants_controller.rb",
-        "apps/broker/test/integration/scoped_grants_and_transfer_test.rb"
+        "apps/broker/test/integration/scoped_grants_and_transfer_test.rb",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
       ],
-      note: "CapabilityGrant and POST /v1/grants/authorize enforce exact narrow scope matching across repositories, channels, inference providers, MCP tools, database roles, and upstream APIs, refusing and auditing any out-of-scope access with 403."
+      note: "CONTRADICTION: Provisioner SandboxMcpService#enforce_features! fails open when allowed_features is empty, allowing requested features to bypass grant checks."
     ),
     Rule.new(
       id: "SEC-P06-INDEPENDENT-LAUNCH-VERIFICATION",
@@ -191,13 +207,14 @@ module SecuritySteps
       sentences: [
         "If a compromised gateway forwards the call anyway, the access broker refuses it, because no grant covers it."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/app/services/mcp_gateway_authorization_service.rb",
         "apps/broker/app/controllers/mcp_controller.rb",
-        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb"
+        "apps/broker/test/integration/identity_tokens_and_gateway_exchange_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
       ],
-      note: "McpGatewayAuthorizationService enforces dual-principal exchanged tokens and pinned session grants on POST /v1/mcp/authorize, refusing ungranted or spoofed calls with 403 and logging refusals in AuditEntry."
+      note: "CONTRADICTION: Broker hands raw upstream credentials to Model, MCP, and Egress gateways, so a compromised gateway can call upstream APIs directly without Broker refusal."
     ),
     Rule.new(
       id: "SEC-P16-RATE-LIMIT-AND-EXPIRY",
@@ -220,9 +237,14 @@ module SecuritySteps
       sentences: [
         "A session's inference grants reach a model only through the model gateway, under a grant that names the inference provider."
       ],
-      status: :implemented,
-      files: ["gateways/model/main.go", "harnesses/guest/src/main.rs", "apps/broker/app/controllers/inference_controller.rb"],
-      note: "Hosted harnesses reach inference only via loopback -> model.sock -> gateways/model -> apps/broker."
+      status: :failing,
+      files: [
+        "gateways/model/main.go",
+        "harnesses/guest/src/main.rs",
+        "apps/broker/app/controllers/inference_controller.rb",
+        "harnesses/adapter/test/spec_contradictions.integration.test.mjs"
+      ],
+      note: "CONTRADICTION: harnesses/agy/launch.mjs ignores model_url and never routes agy inference through the model gateway."
     ),
     Rule.new(
       id: "SEC-P18-INFERENCE-POLICY",
@@ -240,14 +262,15 @@ module SecuritySteps
       sentences: [
         "Storage that holds confidential information is encrypted at rest, and transcripts are copied only to such storage."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/dispatcher/app/services/transcript_cipher.rb",
         "apps/dispatcher/app/models/session_transcript.rb",
         "apps/dispatcher/app/controllers/session_transcripts_controller.rb",
-        "apps/dispatcher/test/integration/handoff_fork_and_transcripts_test.rb"
+        "apps/dispatcher/test/integration/handoff_fork_and_transcripts_test.rb",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
       ],
-      note: "Dispatcher persists durable session transcripts encrypted at rest with AES-256-GCM (TranscriptCipher) outside harness hosts."
+      note: "CONTRADICTION: Provisioner SandboxLifecycleService copies transcripts as plaintext JSON to unencrypted disk (defaulting to /tmp)."
     ),
     Rule.new(
       id: "SEC-P20-INTERCOM-COMPARTMENT",
@@ -264,9 +287,14 @@ module SecuritySteps
       sentences: [
         "A sandbox cannot read or change another session's filesystem, cannot launch, inspect or steer another sandbox or any harness, and cannot reach a harness host or the compute surface's own files or credentials."
       ],
-      status: :implemented,
-      files: ["runtime/src/machine.rs", "runtime/src/harness/docker.rs", "harnesses/guest/src/container.rs"],
-      note: "Every sandbox runs in its own smolvm microVM; hosted harnesses run in separate microVMs or loopback-only Docker containers."
+      status: :failing,
+      files: [
+        "runtime/src/machine.rs",
+        "runtime/src/harness/docker.rs",
+        "harnesses/guest/src/container.rs",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Provisioner SandboxMcpService, SandboxServiceManager, and SandboxLifecycleService execute untrusted sandbox commands and scripts directly via /bin/sh -c on the Provisioner host with no VM/container isolation."
     ),
     Rule.new(
       id: "SEC-P22-UNTRUSTED-CODE-ONLY-IN-SANDBOX",
@@ -274,9 +302,14 @@ module SecuritySteps
       sentences: [
         "Untrusted code runs only in sandboxes."
       ],
-      status: :implemented,
-      files: ["harnesses/claude/restrictions.py", "harnesses/pi/launch.mjs", "harnesses/guest/src/main.rs"],
-      note: "Harnesses disable local execution tools and confine /data with noexec + Landlock / Node --permission."
+      status: :failing,
+      files: [
+        "harnesses/claude/restrictions.py",
+        "harnesses/pi/launch.mjs",
+        "harnesses/guest/src/main.rs",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Provisioner MCP sandbox tools run exec, one-shot commands, .agents/setup, .agents/resume, and .agents/services.yaml directly on the Provisioner host via /bin/sh -c."
     ),
     Rule.new(
       id: "SEC-P23-AUTHENTICATED-CONTROL-PLANE",
@@ -284,9 +317,14 @@ module SecuritySteps
       sentences: [
         "Every service that controls agent-plane, including the dispatcher, the gateways, the access broker and the provisioner, is reachable only from clients, through their sign-in, and the components that need it, and each requires authentication."
       ],
-      status: :implemented,
-      files: ["apps/dispatcher/app/controllers/operator_controller.rb", "apps/broker/app/services/launch_authorization.rb", "apps/provisioner/app/services/signed_lease.rb"],
-      note: "All inter-service HTTP/Unix endpoints require distinct bearer tokens, Ed25519 JWS, or mTLS."
+      status: :failing,
+      files: [
+        "apps/dispatcher/app/controllers/operator_controller.rb",
+        "apps/broker/app/services/launch_authorization.rb",
+        "apps/provisioner/app/services/signed_lease.rb",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Provisioner SandboxCapabilityToken falls back to hardcoded 'dev-sandbox-capability-secret' when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset."
     ),
     Rule.new(
       id: "SEC-P24-NETWORK-BOUNDARIES",
@@ -306,15 +344,16 @@ module SecuritySteps
         "Every brokered request, refusal, access request and approval is logged with the session that made it.",
         "No session, gateway or dispatcher can change or delete that log."
       ],
-      status: :implemented,
+      status: :failing,
       files: [
         "apps/broker/db/migrate/20261215080000_create_audit_entries.rb",
         "apps/broker/app/models/audit_entry.rb",
         "apps/broker/app/services/audit_log.rb",
         "apps/broker/app/controllers/audit_controller.rb",
-        "apps/broker/test/integration/audit_log_and_policy_pinning_test.rb"
+        "apps/broker/test/integration/audit_log_and_policy_pinning_test.rb",
+        "apps/broker/test/integration/spec_contradictions_test.rb"
       ],
-      note: "SQLite BEFORE UPDATE/DELETE triggers and read-only /v1/audit API prevent any session, gateway, or dispatcher from modifying or deleting hash-chained audit entries."
+      note: "CONTRADICTION: Broker StandInsController#egress never calls AuditLog.record!, leaving brokered stand-in requests unaudited."
     ),
     Rule.new(
       id: "SEC-P26-DURABLE-BACKUPS",
