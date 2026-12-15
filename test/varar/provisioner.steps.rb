@@ -283,28 +283,15 @@ module ProvisionerSteps
       note: "Deferred (Someday/Maybe): multi-surface overflow, spilling, and priority queueing."
     ),
     Rule.new(
-      id: "PROV-SURFACE-PLUGINS",
-      spec: "spec/3_provisioner.md#compute-surface-plugins",
+      id: "PROV-SURFACE-CONTRACT",
+      spec: "spec/3_provisioner.md#compute-surface-contract",
       sentences: [
-        "External compute surfaces (such as Modal, Fly, Daytona, or cloud microVM providers) plug into the provisioner as out-of-process binaries over framed JSON-RPC rather than being compiled into core.",
-        "A compute surface plugin implements a minimal mandatory core (`create`, `exec_bounded`, `read_file`, `write_file`, and `terminate`) and statically advertises optional capabilities (`suspend_wake`, `snapshots`, `hosted_harness`, `egress_policy`, `custom_resources`, `oci_base_image`, and `preview_tunnel`).",
-        "Per-request placement filters surfaces by the capabilities a launch requires and treats unadvertised operations as unsupported.",
-        "Surfaces that advertise `oci_base_image` accept a multi-platform OCI image layout via `prepare_image` as their portable base image before `.agents/setup` builds per-runtime snapshots."
+        "Every compute surface—whether built-in (local, Nomad, Kubernetes) or an out-of-process JSON-RPC plugin (such as Modal, Fly, or Daytona)—implements the same compute surface API and statically advertises which optional operations it supports.",
+        "Per-request placement filters surfaces by the operations a launch requires and treats unadvertised operations as unsupported.",
+        "Every compute surface reports failures as structured errors carrying a reason code, safe message, corrective action, and optional retry delay—never credentials, prompts, or raw upstream bodies."
       ],
       status: :todo,
-      note: "Out-of-process compute surface plugin protocol, static capability advertisement, and OCI base image handoff."
-    ),
-    Rule.new(
-      id: "PROV-SURFACE-PLUGIN-INVARIANTS",
-      spec: "spec/3_provisioner.md#compute-surface-plugins",
-      sentences: [
-        "**Authoritative state:** `state` reports `running`, `stopped`, or `missing` only from an authoritative provider observation, never inferred from a transport error.",
-        "**Idempotent teardown:** `terminate` succeeds when the target sandbox is already absent.",
-        "**Bounded execution:** `exec_bounded` enforces `timeout_ms` and `max_output_bytes`, reporting `timed_out` and `truncated` rather than unbounded output.",
-        "**Secret-safe failures:** Structured errors carry a reason code, safe message, corrective action, and optional retry delay, never credentials, prompts, or raw upstream bodies."
-      ],
-      status: :todo,
-      note: "Authoritative state, idempotent teardown, bounded exec, and secret-safe structured failures for compute surface plugins."
+      note: "Uniform compute surface contract (mandatory core + statically advertised optional operations) for built-in surfaces and out-of-process JSON-RPC plugins."
     )
   ])
 end

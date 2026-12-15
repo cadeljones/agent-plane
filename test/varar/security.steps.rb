@@ -364,7 +364,7 @@ module SecuritySteps
       id: "SEC-SURFACE-PLUGIN-BOUNDARY",
       spec: "SECURITY.md#trust",
       sentences: [
-        "Compute surface plugins run inside the untrusted provisioner boundary; they never access the access broker's store and receive only per-operation credentials sealed to that operation."
+        "Out-of-process compute surface plugins run inside the untrusted provisioner boundary; they never access the access broker's store and receive only per-operation credentials sealed to that operation."
       ],
       status: :todo,
       note: "Compute surface plugins remain inside the untrusted provisioner boundary without broker store access."

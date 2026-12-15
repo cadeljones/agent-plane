@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "SECURITY.md",
-  "sourceHash": "fnv1a:59d9934f",
+  "sourceHash": "fnv1a:43b1d5b9",
   "examples": [
     {
       "name": "Trust",
