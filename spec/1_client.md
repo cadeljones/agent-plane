@@ -4,7 +4,7 @@ A client starts, watches and steers sessions. It owns no session state and talks
 
 Each client signs in as one operator. A message client is linked to the operator's account on its message service, and its channel adapter acts only on messages from that account. A client acts with its operator's authority until its sign-in expires or is revoked. Revoking an operator, a device, or a message link makes the dispatcher end every session it started, closing all session and sandbox identities within one minute and opening no new ones.
 
-A person decides access requests in the [access broker's operator interface](6_capabilities.md#access-requests), which is not a client.
+A person decides access requests through the [access broker's configured approval provider](6_capabilities.md#access-requests), never inside a client's UI; a client may surface the approval URL to the operator.
 
 ## Kinds
 
