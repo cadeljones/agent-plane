@@ -18,6 +18,16 @@ An operator adds a first-party subscription model route (for example, `ap route 
 
 An operator adds a scoped capability credential by piping it on stdin with its capability and scope (for example, `ap credential add github-acme-pr --capability github --repo acme/web-app --stdin`). `ap credentials` lists registered credentials and their scopes without printing secret values, and the access broker refuses to inject a repo-scoped credential for any other repository.
 
+### Adding elastic compute surfaces
+
+An operator enrolls an elastic cloud compute surface without Nomad or Kubernetes by running `ap surface add <provider> --stdin` (for example, `ap surface add modal --stdin`). `ap` installs and verifies the compute surface plugin, stores its provider credentials in the access broker's private store without writing them to the catalog or provisioner config, and registers the surface as `elastic` so templates can place or overflow workloads onto it.
+
+## Single-VPS remote installation
+
+An operator who wants always-on hosted harnesses and cloud KVM sandboxes without running Nomad or Kubernetes runs `ap install --vps <ssh-host>` against a single Linux (`x86_64` or `aarch64`) host with KVM access over SSH or a tailnet.
+
+`ap` installs the same `ap daemon` control-plane bundle and pinned sandbox runtime under a dedicated unprivileged account, binds client and operator listeners to the private network (never `0.0.0.0` on the public internet), and registers the remote plane in the operator's local `ap` config. Upgrades follow the same zero-downtime `ap upgrade` path as a single-machine installation without killing running sandboxes or sessions.
+
 ## Existing Nomad cluster installation
 
 An operator with an existing Nomad cluster runs `ap install --nomad <nomad-config.json>` using a temporary operator ACL token.
