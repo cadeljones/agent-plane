@@ -1,0 +1,13 @@
+{
+  "harness": "claude",
+  "display_name": "Claude Code",
+  "adapter_protocol": "ap-adapter-v1",
+  "runs_outside_sandbox": true,
+  "local_execution_disabled": true,
+  "sandbox_optional": true,
+  "dockerfile": "Dockerfile",
+  "launcher": "launch.py",
+  "guest_entrypoint": "/opt/agent-plane/launch.py",
+  "supported_interfaces": ["tui", "stream-json"],
+  "default_model_path": ""
+}

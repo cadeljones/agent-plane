@@ -57,6 +57,18 @@ pub struct ServiceSpec {
     pub working_dir: PathBuf,
     pub env: BTreeMap<String, String>,
     pub restart: RestartPolicy,
+    pub ready_cmd: Option<String>,
+    pub ready_until: Option<String>,
+}
+
+/// Returns `true` when setup must run (either there is no warm snapshot commit,
+/// no target commit was resolved, or the checked-out commit differs from the
+/// snapshot's recorded commit). Returns `false` on an exact commit match.
+pub fn should_rerun_setup(snapshot_commit: Option<&str>, target_commit: Option<&str>) -> bool {
+    match (snapshot_commit, target_commit) {
+        (Some(snap), Some(target)) if !snap.is_empty() && snap == target => false,
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +150,10 @@ struct RawServiceSpec {
     env: BTreeMap<String, String>,
     #[serde(default)]
     restart: RestartPolicy,
+    #[serde(default)]
+    ready_cmd: Option<String>,
+    #[serde(default, alias = "until")]
+    ready_until: Option<String>,
 }
 
 impl ScriptPlan {
@@ -290,6 +306,8 @@ fn parse_services_file(root: &Path, relative: &str) -> Result<Vec<ServiceSpec>> 
             working_dir,
             env: spec.env,
             restart: spec.restart,
+            ready_cmd: spec.ready_cmd,
+            ready_until: spec.ready_until,
         });
     }
     Ok(services)
@@ -571,7 +589,7 @@ impl ServiceSupervisor {
         };
 
         for spec in services {
-            if let Err(err) = supervisor.spawn_one(&root, spec) {
+            if let Err(err) = supervisor.spawn_one(&root, spec).await {
                 let _ = supervisor.stop_all().await;
                 return Err(err);
             }
@@ -579,7 +597,7 @@ impl ServiceSupervisor {
         Ok(supervisor)
     }
 
-    fn spawn_one(&mut self, root: &Path, spec: &ServiceSpec) -> Result<()> {
+    async fn spawn_one(&mut self, root: &Path, spec: &ServiceSpec) -> Result<()> {
         validate_service_name(&spec.name)?;
         validate_service_command(&spec.name, &spec.command)?;
         let dir = fs::canonicalize(&spec.working_dir).with_context(|| {
@@ -595,13 +613,25 @@ impl ServiceSupervisor {
             spec.name
         );
 
+        let log_file = if spec.ready_until.is_some() {
+            Some(tempfile::NamedTempFile::new().context("creating service readiness log")?)
+        } else {
+            None
+        };
+
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", &spec.command])
             .current_dir(&dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .process_group(0);
+        if let Some(ref temp_log) = log_file {
+            let out_handle = temp_log.as_file().try_clone()?;
+            let err_handle = temp_log.as_file().try_clone()?;
+            cmd.stdout(Stdio::from(out_handle))
+                .stderr(Stdio::from(err_handle));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         for (key, value) in &spec.env {
             validate_env_entry(&spec.name, key, value)?;
             cmd.env(key, value);
@@ -615,6 +645,46 @@ impl ServiceSupervisor {
             pgid: pid as i32,
             child,
         });
+
+        if spec.ready_until.is_some() || spec.ready_cmd.is_some() {
+            let idx = self.services.len() - 1;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.services[idx].child.try_wait()? {
+                    bail!(
+                        "service {} exited early ({status}) before becoming ready",
+                        spec.name
+                    );
+                }
+                let mut ready = true;
+                if let (Some(pattern), Some(temp_log)) = (spec.ready_until.as_deref(), &log_file) {
+                    let content = fs::read_to_string(temp_log.path()).unwrap_or_default();
+                    if !content.contains(pattern) {
+                        ready = false;
+                    }
+                }
+                if ready && let Some(ready_cmd) = spec.ready_cmd.as_deref() {
+                    let status = Command::new("/bin/sh")
+                        .args(["-c", ready_cmd])
+                        .current_dir(&dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await?;
+                    if !status.success() {
+                        ready = false;
+                    }
+                }
+                if ready {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    bail!("service {} did not become ready within 10s", spec.name);
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
         Ok(())
     }
 
@@ -676,6 +746,48 @@ impl Drop for ServiceSupervisor {
             let _ = svc.child.start_kill();
         }
     }
+}
+
+pub struct WorkspaceLifecycleOutcome {
+    pub setup_ran: bool,
+    pub setup_output: Option<ScriptOutput>,
+    pub resume_output: Option<ScriptOutput>,
+    pub supervisor: ServiceSupervisor,
+}
+
+/// Runs the workspace startup lifecycle:
+/// 1. Reruns `.agents/setup` only when `should_rerun_setup(snapshot_commit, target_commit)` is true.
+/// 2. Starts declared background services from `.agents/services.yaml`.
+/// 3. Runs `.agents/resume`.
+pub async fn prepare_workspace_lifecycle(
+    repo_root: &Path,
+    snapshot_commit: Option<&str>,
+    target_commit: Option<&str>,
+    setup_override: Option<&str>,
+    resume_override: Option<&str>,
+    timeout: Duration,
+) -> Result<WorkspaceLifecycleOutcome> {
+    let plan = ScriptPlan::discover(repo_root, setup_override, resume_override)?;
+    let setup_ran = should_rerun_setup(snapshot_commit, target_commit) && plan.setup.is_some();
+    let setup_output = if setup_ran {
+        run_setup(repo_root, &plan, timeout).await?
+    } else {
+        None
+    };
+    let mut supervisor = ServiceSupervisor::start(repo_root, &plan.services).await?;
+    let resume_output = match run_resume(repo_root, &plan, timeout).await {
+        Ok(output) => output,
+        Err(err) => {
+            let _ = supervisor.stop_all().await;
+            return Err(err);
+        }
+    };
+    Ok(WorkspaceLifecycleOutcome {
+        setup_ran,
+        setup_output,
+        resume_output,
+        supervisor,
+    })
 }
 
 pub const DEFAULT_GIT_HOOKS_DIR: &str = "/etc/agent-plane/git-hooks";

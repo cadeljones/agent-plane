@@ -1,6 +1,7 @@
 mod base;
 mod engine;
 mod harness;
+mod harness_adapter;
 mod lease;
 mod machine;
 mod nomad;

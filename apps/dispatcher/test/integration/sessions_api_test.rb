@@ -226,12 +226,16 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
         invalid = [claims.except("sandbox_id"), claims.merge("command" => "unused"), claims.merge("iat" => now + 1),
           claims.merge("iat" => now - 60, "exp" => now), claims.merge("iat" => now, "exp" => now + 301),
           claims.merge("lease_seconds" => 3601), claims.merge("lease_seconds" => 1.0), claims.merge("interface" => "stream-json"),
-          claims.merge("model_id" => 1), claims.merge("harness" => "other")]
+          claims.merge("model_id" => 1)]
         %w[jti session_id sandbox_id resume_from].each { |field| invalid << claims.merge(field => "A" * 32) }
         (invalid.map { |claim| sign_hosted(claim) } + [sign(claims), sign_hosted(claims, key: OpenSSL::PKey.generate_key("ED25519"))]).each do |token|
           submit(token)
           assert_response :forbidden
         end
+
+        submit(sign_hosted(claims.merge("harness" => "other")))
+        assert_response :unprocessable_entity
+        assert_equal "unsupported_harness", response.parsed_body["error"]
       end
       assert_empty HostedPlacement.all
       assert @broker_requests.empty?

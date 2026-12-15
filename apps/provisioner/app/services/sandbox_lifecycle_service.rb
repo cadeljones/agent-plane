@@ -18,6 +18,7 @@ class SandboxLifecycleService
     return sandbox if sandbox.suspended?
 
     SandboxMcpService.cancel_process(sandbox.sandbox_id)
+    SandboxServiceManager.stop_services!(sandbox.sandbox_id)
     clear_live_identity_files!(sandbox.workspace_dir)
 
     sandbox.update!(
@@ -45,12 +46,18 @@ class SandboxLifecycleService
       endpoint_url: fresh_endpoint
     )
 
+    SandboxServiceManager.start_services!(
+      sandbox_id: sandbox.sandbox_id,
+      workspace_dir: sandbox.workspace_dir,
+      declared_services: sandbox.services
+    )
     run_resume_hook_if_present(sandbox.workspace_dir)
     sandbox
   end
 
   def self.archive!(sandbox)
     SandboxMcpService.cancel_process(sandbox.sandbox_id)
+    SandboxServiceManager.stop_services!(sandbox.sandbox_id)
 
     if sandbox.workspace_dir.present? && Dir.exist?(sandbox.workspace_dir)
       FileUtils.rm_rf(sandbox.workspace_dir)

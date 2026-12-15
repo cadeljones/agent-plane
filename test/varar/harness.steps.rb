@@ -14,9 +14,22 @@ module HarnessSteps
       sentences: [
         "It is trusted code, the release of a supported harness such as Pi, Claude Code, Codex, or agy, and it runs outside the sandbox on a harness host."
       ],
-      status: :someday,
+      status: :implemented,
+      files: [
+        "harnesses/pi/adapter.json",
+        "harnesses/pi/launch.mjs",
+        "harnesses/claude/adapter.json",
+        "harnesses/claude/launch.py",
+        "harnesses/codex/adapter.json",
+        "harnesses/codex/launch.mjs",
+        "harnesses/agy/adapter.json",
+        "harnesses/agy/launch.mjs",
+        "harnesses/adapter/registry.mjs",
+        "harnesses/adapter/test/adapter.integration.test.mjs",
+        "runtime/src/harness_adapter.rs"
+      ],
       tags: [:every_harness],
-      note: "Hosted Pi and Claude Code run outside sandboxes (harnesses/pi/, harnesses/claude/); Codex and agy support are todo."
+      note: "Pi, Claude Code, Codex, and agy all ship uniform outside-sandbox adapter manifests and launchers under harnesses/ and are validated by harnesses/adapter/registry.mjs and runtime/src/harness_adapter.rs."
     ),
     Rule.new(
       id: "HARNESS-AGENT-OUTPUT-TOOL-CALLS-ONLY",

@@ -29,14 +29,19 @@ module ProvisionerSteps
         "Before teardown on exit or failure, collect any declared `artifacts` globs (within a size cap) into durable plane storage.",
         "Return a sandbox endpoint when interactive access is needed, and release the sandbox according to the requested lifetime rather than on every command exit."
       ],
-      status: :todo,
+      status: :implemented,
       files: [
         "apps/provisioner/app/services/sandbox_mcp_service.rb",
+        "apps/provisioner/app/services/sandbox_service_manager.rb",
+        "apps/provisioner/app/services/surface_placement_service.rb",
         "apps/provisioner/app/services/scratch_git_store.rb",
         "apps/provisioner/app/services/artifact_store.rb",
-        "runtime/src/workspace.rs"
+        "runtime/src/workspace.rs",
+        "runtime/src/scripts.rs",
+        "apps/provisioner/test/integration/compute_surfaces_and_services_test.rb",
+        "runtime/tests/surfaces_services_and_harness_adapter_test.rs"
       ],
-      note: "Unified sandbox MCP tools, scratch Git checkout, live log streaming with until, and pre-teardown artifact capture are implemented; still needs multi-surface selection and declared services/setup rerun."
+      note: "Unified sandbox MCP tools, multi-surface placement, snapshot commit diff setup rerun, declared background services with readiness/suspend/wake lifecycle, scratch Git checkout, live log streaming with until, and pre-teardown artifact capture are implemented."
     ),
     Rule.new(
       id: "PROV-HOSTED-HARNESS-PLACEMENT",
@@ -46,9 +51,19 @@ module ProvisionerSteps
         "Start it through the adapter with the session's identity and only the configured endpoints.",
         "This operation neither creates nor requires a sandbox."
       ],
-      status: :someday,
+      status: :implemented,
+      files: [
+        "apps/provisioner/app/services/hosted_harness_placement_service.rb",
+        "apps/provisioner/app/controllers/surfaces_controller.rb",
+        "apps/provisioner/app/controllers/harnesses_controller.rb",
+        "apps/provisioner/app/services/harness_lease.rb",
+        "runtime/src/harness.rs",
+        "runtime/src/harness_adapter.rs",
+        "apps/provisioner/test/integration/compute_surfaces_and_services_test.rb",
+        "runtime/tests/surfaces_services_and_harness_adapter_test.rs"
+      ],
       tags: [:every_harness],
-      note: "Hosted harness placement exists in apps/provisioner and runtime/src/harness.rs; needs uniform adapter startup and sandbox-optional mode."
+      note: "HostedHarnessPlacementService and runtime/src/harness_adapter.rs place hosted harnesses on allowed compute surfaces through uniform adapters with session identity and only configured endpoints, without creating or requiring a sandbox."
     ),
     Rule.new(
       id: "PROV-LEASE-ENFORCEMENT",
@@ -175,8 +190,15 @@ module ProvisionerSteps
         "A compute surface may be a local single-machine host (such as an Apple Silicon MacBook running `smolvm` with zero cluster, namespace, or node-pool configuration), an existing external cluster scheduler (such as Nomad or Kubernetes) that also runs non-agent workloads, or an elastic cloud provider.",
         "A compute surface can run both sandboxes and hosted harnesses."
       ],
-      status: :someday,
-      note: "Local smolvm and Nomad exist; needs unified compute surface abstraction across local MacBook, Nomad/K8s, and elastic cloud."
+      status: :implemented,
+      files: [
+        "apps/provisioner/app/services/compute_surface.rb",
+        "apps/provisioner/app/services/compute_surface_registry.rb",
+        "apps/provisioner/app/services/surface_placement_service.rb",
+        "apps/provisioner/app/controllers/surfaces_controller.rb",
+        "apps/provisioner/test/integration/compute_surfaces_and_services_test.rb"
+      ],
+      note: "Unified ComputeSurface / ComputeSurfaceRegistry / SurfacePlacementService abstraction supporting local smolvm, external cluster schedulers (Nomad, Kubernetes), and elastic cloud surfaces for both sandboxes and hosted harnesses."
     ),
     Rule.new(
       id: "PROV-HARNESS-SANDBOX-VM-SEPARATION",
@@ -233,8 +255,15 @@ module ProvisionerSteps
         "A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them.",
         "To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows."
       ],
-      status: :someday,
-      note: "Needs declared compute surface capabilities, per-request filtering/ordering, and compartment hardware pinning."
+      status: :implemented,
+      files: [
+        "apps/provisioner/app/services/compute_surface.rb",
+        "apps/provisioner/app/services/surface_placement_service.rb",
+        "apps/provisioner/app/services/hosted_harness_placement_service.rb",
+        "apps/provisioner/app/controllers/surfaces_controller.rb",
+        "apps/provisioner/test/integration/compute_surfaces_and_services_test.rb"
+      ],
+      note: "Compute surfaces declare static capabilities (runtimes, os, arch, features, tier); SurfacePlacementService filters by hard requirements, orders by template preference, tries candidates in order, and enforces required_surfaces pinning for both sandboxes and hosted harnesses."
     ),
     Rule.new(
       id: "PROV-OVERFLOW-AND-QUEUEING",
