@@ -139,7 +139,7 @@ module ProvisionerSteps
       id: "PROV-SNAPSHOT-CATALOG-OVERRIDE",
       spec: "spec/3_provisioner.md#snapshots",
       sentences: [
-        "Checked-in `.agents/setup` and `.agents/resume` in the repository are preferred; for external repositories an operator cannot commit to, `setup` and `resume` may be declared on the project in the template catalog (`projects.yml`) instead, using simple override (repo script when present, otherwise catalog script) with no hidden mutable setup state stored in the provisioner."
+        "Checked-in `.agents/setup` and `.agents/resume` in the repository are preferred; for external repositories an operator cannot commit to, `setup` and `resume` may be declared in the project's catalog directory (`projects/<slug>/setup`, `projects/<slug>/resume`, or inline in `projects/<slug>/project.yml`) instead, using simple override (repo script when present, otherwise catalog script) with no hidden mutable setup state stored in the provisioner."
       ],
       status: :implemented,
       files: [
