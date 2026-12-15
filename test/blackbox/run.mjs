@@ -3,7 +3,7 @@
 // Usage:
 //   node test/blackbox/run.mjs
 //   AP_E2E_TARGET=live AP_DISPATCHER_URL=https://... AP_OPERATOR_TOKEN=... node test/blackbox/run.mjs
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,16 @@ function listScenarioFiles() {
     .filter((f) => f.endsWith(".test.mjs"))
     .sort()
     .map((f) => path.join(SCENARIOS_DIR, f));
+}
+
+function runAsync(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: "inherit", ...options });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      resolve({ status: code ?? (signal ? 1 : 0) });
+    });
+  });
 }
 
 async function waitForUrl(url, timeoutMs = 60_000) {
@@ -182,13 +192,12 @@ async function main() {
     const kvmScenarios = scenarios.filter((s) => path.basename(s).startsWith("08_"));
     const chaosScenarios = scenarios.filter((s) => path.basename(s).startsWith("07_"));
 
-    const testRun = spawnSync(
+    const testRun = await runAsync(
       process.execPath,
       ["--test", `--test-concurrency=${concurrency}`, ...parallelScenarios],
       {
         cwd: REPO_ROOT,
         env: { ...process.env, ...extraEnv },
-        stdio: "inherit",
       }
     );
 
@@ -197,26 +206,24 @@ async function main() {
       console.log(
         `[blackbox] parallel scenarios passed; running KVM/smolvm scenario${kvmEnabled ? " (real microVMs)" : " (skipping - AP_E2E_KVM!=1)"}...`
       );
-      const kvmRun = spawnSync(
+      const kvmRun = await runAsync(
         process.execPath,
         ["--test", ...kvmScenarios],
         {
           cwd: REPO_ROOT,
           env: { ...process.env, ...extraEnv },
-          stdio: "inherit",
         }
       );
       finalStatus = kvmRun.status ?? 1;
     }
     if (finalStatus === 0 && chaosScenarios.length > 0) {
       console.log("[blackbox] running deploy chaos scenario...");
-      const chaosRun = spawnSync(
+      const chaosRun = await runAsync(
         process.execPath,
         ["--test", ...chaosScenarios],
         {
           cwd: REPO_ROOT,
           env: { ...process.env, ...extraEnv },
-          stdio: "inherit",
         }
       );
       finalStatus = chaosRun.status ?? 1;
