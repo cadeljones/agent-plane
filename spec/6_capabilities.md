@@ -109,7 +109,7 @@ The broker pins the resolved policy revision to the session, issues its `granted
 
 ### Catalog change proposals
 
-With the `propose_catalog_change` capability granted, a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template's `grants.sandbox` (such as `network` or compute bounds). A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`). On operator approval, the plane commits the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision.
+With the `propose_catalog_change` capability granted, a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template file (`templates/<template>.yml`, validated against schema and Starlark policy rules, without renaming the template). A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`). On operator approval, the plane commits and pushes the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision.
 
 ### Leases
 
