@@ -114,7 +114,7 @@ class HandoffForkAndTranscriptsTest < ActionDispatch::IntegrationTest
       @catalog_dir = Dir.mktmpdir("ap-disp-handoff-catalog-")
       write_catalog(@catalog_dir, allowed_harnesses: %w[claude codex])
       configure(
-        "http://127.0.0.1:4567",
+        @broker_url,
         "DISPATCHER_CATALOG_PATH" => @catalog_dir,
         "DISPATCHER_POLICY_REVISION" => "rev-1"
       )
@@ -149,7 +149,8 @@ class HandoffForkAndTranscriptsTest < ActionDispatch::IntegrationTest
       assert_response :unprocessable_entity
       assert_equal "harness_not_in_template", response.parsed_body["error"]
 
-      # Valid cross-harness handoff: claude -> codex
+      # Valid cross-harness handoff: claude -> codex (confirms Broker identity closure by default)
+      reply 200, {"status" => "revoked"}
       post "/v1/sessions/#{SOURCE_SESSION_ID}/handoff",
         params: {target_harness: "codex", model: "openai/gpt-5.4"},
         headers: AUTH,

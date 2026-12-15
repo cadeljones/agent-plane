@@ -71,7 +71,7 @@ module LifecycleSteps
       sentences: [
         "If startup fails, close the identities opened and release the resources acquired, including any sandbox started before the harness failed."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/dispatcher/app/services/hosted_launch.rb",
         "apps/dispatcher/app/services/session_lifecycle_service.rb",
@@ -170,7 +170,7 @@ module LifecycleSteps
       sentences: [
         "If a hosted harness is lost, restarts, or is handed off in place to another harness, the dispatcher closes the old session identity, waits for closure confirmation, validates `allowed_harnesses` and the project's inference policy, opens a fresh session identity on the same session, and places the new harness resuming from the transcript and existing sandbox endpoint."
       ],
-      status: :failing,
+      status: :implemented,
       tags: [:every_harness],
       files: [
         "apps/dispatcher/app/services/session_lifecycle_service.rb",
@@ -226,7 +226,7 @@ module LifecycleSteps
         "**Archive and disk reclamation:** A suspended sandbox (and its session's harness state) is archived when it stays suspended past its configured archive threshold, when its compute surface crosses its configured disk-usage threshold (evicting the least-recently-used suspended sandboxes first without touching running sandboxes), or when a client archives the session explicitly.",
         "Archiving deletes the sandbox's disk and saved harness state (releasing any snapshot the sandbox pinned for garbage collection) while keeping the session record and durable transcript readable."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/provisioner/app/services/sandbox_lifecycle_service.rb",
         "apps/provisioner/app/controllers/managed_sandboxes_controller.rb",

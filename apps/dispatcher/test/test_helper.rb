@@ -49,7 +49,8 @@ module SandboxFixtures
     Dir.mktmpdir("ap-d-", "/tmp") do |dir|
       path = File.join(dir, "broker.sock")
       server = unix ? UNIXServer.new(path) : TCPServer.new("127.0.0.1", 0)
-      configure(unix ? "unix://#{path}" : "http://127.0.0.1:#{server.addr[1]}")
+      @broker_url = unix ? "unix://#{path}" : "http://127.0.0.1:#{server.addr[1]}"
+      configure(@broker_url)
       @broker_requests = Queue.new
       @broker_replies = Queue.new
       server_error = nil

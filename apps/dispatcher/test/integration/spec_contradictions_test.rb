@@ -58,8 +58,6 @@ class DispatcherSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # CAP-BROKER-MEDIATED-PROVIDERS, DISP-CAPABILITY-OPERATIONS
   test "dispatcher routes lifecycle operations through the broker rather than calling provisioner directly" do
-    skip "TRACKED IN VARAR (CAP-BROKER-MEDIATED-PROVIDERS, DISP-CAPABILITY-OPERATIONS): SessionLifecycleService and SessionsController POST directly to DISPATCHER_PROVISIONER_URL instead of mediating through the broker" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     lifecycle_src = File.read(Rails.root.join("app/services/session_lifecycle_service.rb"))
     refute_includes lifecycle_src, "DISPATCHER_PROVISIONER_URL",
       "dispatcher must request capability operations through the broker, not directly from the provisioner"
@@ -67,10 +65,8 @@ class DispatcherSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # DISP-IDENTITY-LIFECYCLE
   test "dispatcher obtains sandbox IDs from the broker rather than fabricating local DB-only IDs" do
-    skip "TRACKED IN VARAR (DISP-IDENTITY-LIFECYCLE): HostedPlacement and SessionLifecycleService fabricate SecureRandom.hex(16) IDs locally when broker is absent instead of failing closed" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     placement = create_running_placement
-    assert_raises(StandardError, "opening an additional sandbox without broker issuance must fail rather than fabricating a local ID") do
+    assert_raises(BrokerClient::Unconfirmed, "opening an additional sandbox without broker issuance must fail rather than fabricating a local ID") do
       SessionLifecycleService.open_additional_sandbox!(
         placement: placement,
         broker: nil,
@@ -81,22 +77,18 @@ class DispatcherSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # LIFECYCLE-HARNESS-RECOVERY-AND-HANDOFF
   test "in-place handoff closes the previous harness identity in the broker by default" do
-    skip "TRACKED IN VARAR (LIFECYCLE-HARNESS-RECOVERY-AND-HANDOFF): SessionsController#handoff skips broker closure by default unless confirm_broker_closure: true is explicitly passed" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     placement = create_running_placement
-    result = SessionLifecycleService.recover_or_handoff_harness!(
-      placement: placement,
-      broker: nil,
-      target_harness: "claude"
-    )
-    assert_equal true, result.dig("response", "closure_confirmed"),
-      "handoff must require confirmed broker closure of the previous harness identity by default"
+    assert_raises(BrokerClient::Unconfirmed, "handoff must require confirmed broker closure of the previous harness identity by default") do
+      SessionLifecycleService.recover_or_handoff_harness!(
+        placement: placement,
+        broker: nil,
+        target_harness: "claude"
+      )
+    end
   end
 
   # LIFECYCLE-ARCHIVE-AND-LRU-EVICTION
   test "archiving a running session revokes its broker identities" do
-    skip "TRACKED IN VARAR (LIFECYCLE-ARCHIVE-AND-LRU-EVICTION): SessionsController#archive archives a running session without revoking its broker session or sandbox identities" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     placement = create_running_placement
     placement.archive!(reason: "explicit_archive")
     assert placement.reload.identity_closed_at.present?,
@@ -105,8 +97,6 @@ class DispatcherSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # LIFECYCLE-STARTUP-FAILURE-CLEANUP
   test "startup failure closes opened session identity even when no sandbox was opened" do
-    skip "TRACKED IN VARAR (LIFECYCLE-STARTUP-FAILURE-CLEANUP): HostedLaunch skips broker identity rollback when startup fails without an open sandbox" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     src = File.read(Rails.root.join("app/services/hosted_launch.rb"))
     refute_includes src, "if has_open_sandboxes",
       "HostedLaunch.start_with_rollback! must close opened session identity on startup failure even when no sandbox was opened"

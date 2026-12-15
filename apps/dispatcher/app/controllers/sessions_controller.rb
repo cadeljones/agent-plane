@@ -106,7 +106,13 @@ class SessionsController < OperatorController
     end
 
     previous_sandbox_id = @placement.sandbox_id
-    notify_provisioner_archive!(previous_sandbox_id, reason: reason) if previous_sandbox_id.present?
+    unless @placement.archived?
+      begin
+        broker.revoke_session(@placement.session_id)
+      rescue BrokerClient::Unconfirmed, BrokerClient::RequestRejected
+        nil
+      end
+    end
 
     was_archived = @placement.archived?
     @placement.archive!(reason: reason)
@@ -205,13 +211,14 @@ class SessionsController < OperatorController
       thinking_level: body["thinking_level"]
     )
 
+    confirm_closure = body.key?("confirm_broker_closure") ? (body["confirm_broker_closure"] == true) : true
     result = SessionLifecycleService.recover_or_handoff_harness!(
       placement: @placement,
-      broker: body["confirm_broker_closure"] ? broker : nil,
+      broker: confirm_closure ? broker : nil,
       target_harness: target_harness,
       model_id: resolved_model_id,
       mode: :handoff,
-      require_broker_confirmation: body["confirm_broker_closure"] == true
+      require_broker_confirmation: confirm_closure
     )
 
     render json: result.fetch("response")
@@ -546,27 +553,6 @@ class SessionsController < OperatorController
       end
       requested_model || @placement.model_id
     end
-  end
-
-  def notify_provisioner_archive!(sandbox_id, reason:)
-    base_url = ENV["DISPATCHER_PROVISIONER_URL"]
-    token = ENV["DISPATCHER_PROVISIONER_TOKEN"]
-    return if base_url.blank? || token.blank?
-
-    uri = URI.parse("#{base_url.chomp("/")}/v1/managed_sandboxes/#{sandbox_id}/archive")
-    session = HTTPX.with(
-      timeout: {connect_timeout: 2, total_request_timeout: 5},
-      headers: {
-        "Authorization" => "Bearer #{token}",
-        "Content-Type" => "application/json",
-        "Accept" => "application/json"
-      }
-    )
-    session.post(uri, json: {"reason" => reason})
-  rescue StandardError => e
-    Rails.logger.warn("Provisioner archive notification failed for #{sandbox_id}: #{e.class}: #{e.message}")
-  ensure
-    session&.close
   end
 
   def load_placement
