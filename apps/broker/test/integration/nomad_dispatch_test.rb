@@ -16,8 +16,14 @@ class NomadDispatchTest < PlacementsTest
     context.verify_mode = OpenSSL::SSL::VERIFY_PEER | OpenSSL::SSL::VERIFY_FAIL_IF_NO_PEER_CERT
     @nomad_token = SecureRandom.uuid
     @nomad = LoopbackProvisioner.new(ssl_context: context) do |request|
-      parent = request.path.split("/").fetch(3)
-      ["200 OK", JSON.generate(DispatchedJobID: "#{parent}/dispatch-123-abcd", EvalID: SecureRandom.uuid)]
+      if request.method == "GET" && request.path.start_with?("/v1/job/ap-sandbox")
+        ["200 OK", JSON.generate(sandbox_job_template)]
+      elsif request.method == "POST" && request.path.start_with?("/v1/jobs")
+        ["200 OK", JSON.generate(EvalID: SecureRandom.uuid)]
+      else
+        parent = request.path.split("/").fetch(3)
+        ["200 OK", JSON.generate(DispatchedJobID: "#{parent}/dispatch-123-abcd", EvalID: SecureRandom.uuid)]
+      end
     end
     @nomad_config = {
       "address" => @nomad.origin, "namespace" => "agent-plane", "sandbox_job" => "ap-sandbox", "harness_job" => "ap-harness",
@@ -120,6 +126,7 @@ class NomadDispatchTest < PlacementsTest
     get "/v1/harnesses/#{harness.harness_id}", headers: headers
     assert_response :ok
     @provider.requests.pop(true)
+    @nomad.replies << ->(_) { ["200 OK", JSON.generate(sandbox_job_template)] }
     @nomad.replies << ->(_) { ["502 Bad Gateway", "{}"] }
     queue_placement("sandbox_id")
     demand(harness, key)
@@ -161,10 +168,10 @@ class NomadDispatchTest < PlacementsTest
     assert @nomad.requests.empty?
   end
 
-  test "sandbox profiles are enforced for command, snapshot and workspace before reservation" do
+  test "sandbox profiles honor requested resources up to broker limits and reject out-of-range before reservation" do
     command = payload(launch)
     [command, snapshot_claims, command.except("command").merge("workspace" => {"session_id" => SecureRandom.hex(16), "resume_from" => nil})].each do |claims|
-      [{"cpus" => 2}, {"memory_mib" => 1024}].each do |profile|
+      [{"cpus" => 5}, {"memory_mib" => 4096}].each do |profile|
         submit(CompactJws.sign(claims.merge(profile), @operator))
         assert_error 403, "launch_not_authorized"
       end
@@ -172,6 +179,38 @@ class NomadDispatchTest < PlacementsTest
     assert_empty SandboxLease.all
     assert @provider.requests.empty?
     assert @nomad.requests.empty?
+
+    custom = CompactJws.sign(command.merge("cpus" => 2, "memory_mib" => 2048), @operator)
+    queue_placement("sandbox_id")
+    submit(custom)
+    assert_response :ok
+    lease = SandboxLease.sole
+    assert_equal [2, 2048], [lease.cpus, lease.memory_mib]
+    assert_scoped_dispatch("ap-sandbox", lease.sandbox_id, @provider.requests.pop(true), cpus: 2, memory_mib: 2048)
+  end
+
+  test "on-demand workspace fails fast with 422 and logs when provisioner returns 4xx" do
+    io = StringIO.new
+    logger = Rails.logger
+    Rails.logger = Logger.new(io)
+
+    token = CompactJws.sign(payload(harness_launch).merge("workspace_seconds" => 120), @operator, type: "ap-host+jwt")
+    @provider.replies << ->(req) { ["200 OK", JSON.generate(harness_id: placement_id(req), status: "running")] }
+    place_harness(token)
+    assert_response :ok
+    @provider.requests.pop(true)
+
+    harness = HarnessLease.sole
+    key = harness.token(BrokerSettings.current, "demand")
+    @provider.replies << ->(_) { ["403 Forbidden", JSON.generate(error: "invalid_lease")] }
+    demand(harness, key)
+    assert_response :unprocessable_entity
+    assert_equal "workspace_startup_failed", response.parsed_body.fetch("error")
+    assert_includes response.parsed_body.fetch("detail"), "HTTP 403: invalid_lease"
+    assert_includes io.string, "provisioner request failed method=post status=403 error=invalid_lease"
+    assert @nomad.requests.empty?
+  ensure
+    Rails.logger = logger
   end
 
   test "wrong kind, ID, extra fields, invalid JSON and expiry never authorize dispatch" do
@@ -257,6 +296,7 @@ class NomadDispatchTest < PlacementsTest
 
   test "an unconfirmed command cannot be confirmed by queued GET or retried on a different runtime" do
     token = launch
+    @nomad.replies << ->(_) { ["200 OK", JSON.generate(sandbox_job_template)] }
     @nomad.replies << ->(_) { ["503 Unavailable", ""] }
     queue_placement("sandbox_id")
     submit(token)
@@ -284,8 +324,9 @@ class NomadDispatchTest < PlacementsTest
     logger = Rails.logger
     Rails.logger = Logger.new(io)
     token = launch
+    @nomad.replies << ->(_) { ["200 OK", JSON.generate(sandbox_job_template)] }
     @nomad.replies << lambda do |_|
-      ["200 OK", JSON.generate(DispatchedJobID: "ap-sandbox/dispatch-#{@nomad_token}"), {"Alt-Svc" => 'h2=":1"'}]
+      ["200 OK", JSON.generate(EvalID: "eval-#{@nomad_token}"), {"Alt-Svc" => 'h2=":1"'}]
     end
     queue_placement("sandbox_id")
     stdout, stderr = capture_io { submit(token) }
@@ -347,14 +388,59 @@ class NomadDispatchTest < PlacementsTest
 
   private
 
-  def assert_scoped_dispatch(parent, id, provisioner)
+  def assert_scoped_dispatch(parent, id, provisioner, cpus: 1, memory_mib: 512)
     assert_equal "Bearer #{@env.fetch('BROKER_PROVISIONER_TOKEN')}", provisioner.headers.fetch("authorization")
     refute provisioner.headers.key?("x-nomad-token")
-    request = @nomad.requests.pop(true)
-    assert_equal ["POST", "/v1/job/#{parent}/dispatch?namespace=agent-plane&idempotency_token=#{id}"], [request.method, request.path]
-    assert_equal({"Meta" => {"placement" => id}}, request.body)
-    assert_equal @nomad_token, request.headers.fetch("x-nomad-token")
-    refute request.headers.key?("authorization")
+    if parent == "ap-sandbox"
+      template_req = @nomad.requests.pop(true)
+      assert_equal ["GET", "/v1/job/#{parent}?namespace=agent-plane"], [template_req.method, template_req.path]
+      assert_equal @nomad_token, template_req.headers.fetch("x-nomad-token")
+      refute template_req.headers.key?("authorization")
+
+      submit_req = @nomad.requests.pop(true)
+      assert_equal ["POST", "/v1/jobs?namespace=agent-plane"], [submit_req.method, submit_req.path]
+      assert_equal @nomad_token, submit_req.headers.fetch("x-nomad-token")
+      refute submit_req.headers.key?("authorization")
+      job = submit_req.body.fetch("Job")
+      assert_equal "#{parent}-#{id}", job.fetch("ID")
+      assert_equal "batch", job.fetch("Type")
+      assert_equal "agent-plane", job.fetch("Namespace")
+      assert_nil job["ParameterizedJob"]
+      assert_equal id, job.fetch("Meta").fetch("placement")
+      resources = job.fetch("TaskGroups").first.fetch("Tasks").first.fetch("Resources")
+      assert_equal({"CPU" => cpus * 1000, "MemoryMB" => memory_mib, "MemoryMaxMB" => 0}, resources)
+    else
+      request = @nomad.requests.pop(true)
+      assert_equal ["POST", "/v1/job/#{parent}/dispatch?namespace=agent-plane&idempotency_token=#{id}"], [request.method, request.path]
+      assert_equal({"Meta" => {"placement" => id}}, request.body)
+      assert_equal @nomad_token, request.headers.fetch("x-nomad-token")
+      refute request.headers.key?("authorization")
+    end
+  end
+
+  def sandbox_job_template
+    {
+      "ID" => "ap-sandbox",
+      "Name" => "ap-sandbox",
+      "Namespace" => "agent-plane",
+      "Type" => "batch",
+      "Datacenters" => ["homelab"],
+      "ParameterizedJob" => {"Payload" => "forbidden", "MetaRequired" => ["placement"]},
+      "TaskGroups" => [
+        {
+          "Name" => "sandbox",
+          "Count" => 1,
+          "Tasks" => [
+            {
+              "Name" => "ap-runtime",
+              "Driver" => "raw_exec",
+              "Config" => {"command" => "/var/lib/agent-plane/bin/ap-runtime"},
+              "Resources" => {"CPU" => 1000, "MemoryMB" => 512, "MemoryMaxMB" => 1024}
+            }
+          ]
+        }
+      ]
+    }
   end
 
   def queue_placement(key)

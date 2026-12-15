@@ -165,12 +165,18 @@ class ArchiveLruAndThresholdsTest < ActionDispatch::IntegrationTest
     assert_equal "resume", with_both[:archived_session_reinvocation_policy]
 
     # Surfaces API exposes configured surface thresholds
+    prev_config = Rails.application.config.x.provisioner
+    unless prev_config.respond_to?(:broker_authorization) && prev_config.broker_authorization.present?
+      Rails.application.config.x.provisioner = Data.define(:broker_authorization).new("Bearer #{PROVISIONER_TOKEN}")
+    end
     broker_auth = Rails.application.config.x.provisioner.broker_authorization
     get "/v1/surfaces", headers: {"Authorization" => broker_auth}
     assert_response :ok
     surfaces = JSON.parse(response.body).fetch("surfaces")
     assert_equal 70, surfaces.first["disk_high_water_percent"]
     assert_equal 3600, surfaces.first["archive_after_seconds"]
+  ensure
+    Rails.application.config.x.provisioner = prev_config
   end
 
   test "reap_archive archives suspended sandboxes past archive threshold, preserves hosted transcript, deletes disk and harness state, and releases pinned snapshot" do

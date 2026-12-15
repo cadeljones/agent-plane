@@ -20,6 +20,8 @@ use tempfile::{NamedTempFile, TempDir};
 
 pub const MAX_CPUS: u32 = 8;
 pub const MAX_MEMORY_MIB: u32 = 16 * 1024;
+const PROTOCOL_MAX_CPUS: u32 = 64;
+const PROTOCOL_MAX_MEMORY_MIB: u32 = 128 * 1024;
 const PENDING_RESULT: &str = "pending-result";
 const RESULT: &str = "result";
 const SMOLVM_OWNER_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
@@ -48,8 +50,8 @@ impl Claim {
         ensure!(
             valid_id(&claim.jti)
                 && engine::valid_uuid(&claim.boot)
-                && (1..=MAX_CPUS).contains(&claim.cpus)
-                && (256..=MAX_MEMORY_MIB).contains(&claim.memory_mib),
+                && (1..=PROTOCOL_MAX_CPUS).contains(&claim.cpus)
+                && (256..=PROTOCOL_MAX_MEMORY_MIB).contains(&claim.memory_mib),
             "invalid runtime claim"
         );
         Ok(claim)

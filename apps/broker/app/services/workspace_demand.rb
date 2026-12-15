@@ -36,6 +36,10 @@ class WorkspaceDemand
     if lease.status == "reserved"
       begin
         SandboxLaunch.new(@settings).start(lease)
+      rescue ProvisionerClient::Rejected => error
+        lease.reload
+        return lease if lease.confirmed_at && %w[starting running].include?(lease.status) && lease.expires_at > Time.now.to_i
+        raise StartupFailed, "provisioner rejected workspace placement (HTTP #{error.status}: #{error.error_code || "rejected"})"
       rescue ProvisionerClient::Unconfirmed
         lease.reload
         raise unless lease.confirmed_at && %w[starting running].include?(lease.status) && lease.expires_at > Time.now.to_i
