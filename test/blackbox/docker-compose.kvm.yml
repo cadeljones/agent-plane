@@ -1,0 +1,6 @@
+services:
+  provisioner:
+    environment:
+      PROVISIONER_RUNTIME_SOCKET: "/run/ap-kvm/runtime.sock"
+    volumes:
+      - "${AP_BLACKBOX_KVM_SOCKETS_DIR}:/run/ap-kvm"

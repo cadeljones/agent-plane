@@ -1,0 +1,20 @@
+name: kvm-allowlist
+scope: reusable
+description: KVM microVM template with GitHub-only allowlist network and 2 vCPU / 1GiB compute
+harnesses: [pi, claude]
+grants:
+  sandbox:
+    granted:
+      cpu: 2
+      memory: 1GiB
+      network:
+        - github.com
+  inference:
+    default:
+      model: claude-sonnet-4-5
+      thinking: medium
+    models: ["*"]
+    routes: [anthropic-direct]
+    policy: unrestricted
+    budgets:
+      request_limit: 50
