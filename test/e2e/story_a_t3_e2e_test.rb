@@ -116,7 +116,8 @@ class StoryAT3E2ETest < Minitest::Test
       "BROKER_PROVISIONER_URL" => "unix://#{@provisioner_sock}",
       "BROKER_MAX_CPUS" => "4",
       "BROKER_MAX_MEMORY_MIB" => "4096",
-      "BROKER_MAX_LEASE_SECONDS" => "600"
+      "BROKER_MAX_LEASE_SECONDS" => "600",
+      "MODELS_DEV_API_URL" => "disabled"
     })
 
     start_rails_service!("apps/dispatcher", @dispatcher_sock, {
