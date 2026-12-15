@@ -127,10 +127,17 @@ class SandboxLaunch
         now,
         launch.command,
         network: resolve_network_policy(launch),
-        setup_script: launch.resolved&.setup_script,
-        resume_script: launch.resolved&.resume_script
+        setup_script: resolve_project_script(launch, :setup_script),
+        resume_script: resolve_project_script(launch, :resume_script)
       )
     end
+  end
+
+  def resolve_project_script(launch, field)
+    return launch.resolved.public_send(field) if launch.resolved
+    return nil unless launch.pinned_policy
+
+    @settings.catalog&.projects&.[](launch.project)&.public_send(field)
   end
 
   def resolve_network_policy(launch)
