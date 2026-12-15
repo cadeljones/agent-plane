@@ -246,9 +246,11 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
     with_broker do
       token = sign_hosted
       reply nil
+      reply 200, {"revoked" => true}
       submit(token)
       assert_response :bad_gateway
       assert_forwarded("POST", BROKER_PATH, token)
+      assert_equal ["POST", "/v1/sessions/#{SESSION_ID}/revoke"], @broker_requests.pop(true).first(2)
       assert_nil HostedPlacement.sole.harness_id
       get PATH, headers: AUTH
       assert_equal({"sessions" => [], "next_after" => nil}, response.parsed_body)
@@ -439,16 +441,20 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
       [receipt("reserved"), receipt("running", id: "B" * 32), {"status" => "running"},
        '{"harness_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":"running","status":"exited"}'].each do |invalid|
         reply 200, invalid
+        reply 200, {"revoked" => true}
         submit(token)
         assert_response :bad_gateway
         assert_nil HostedPlacement.sole.harness_id
         assert_forwarded("POST", BROKER_PATH, token)
+        assert_equal ["POST", "/v1/sessions/#{SESSION_ID}/revoke"], @broker_requests.pop(true).first(2)
       end
       reply 409, {"error" => "capacity_exhausted", "pane_token" => PANE_TOKEN}
+      reply 200, {"revoked" => true}
       submit(token)
       assert_response :conflict
       assert_equal({"error" => "capacity_exhausted"}, response.parsed_body)
       assert_forwarded("POST", BROKER_PATH, token)
+      assert_equal ["POST", "/v1/sessions/#{SESSION_ID}/revoke"], @broker_requests.pop(true).first(2)
 
       fresh = sign_hosted(hosted_claims.merge("jti" => NEXT_OPERATION_ID))
       reply 200, receipt("running")

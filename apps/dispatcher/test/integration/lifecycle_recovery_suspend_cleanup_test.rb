@@ -79,10 +79,8 @@ class LifecycleRecoverySuspendCleanupTest < ActionDispatch::IntegrationTest
         assert_equal ["POST", "/v1/sessions/#{SESSION_ID}/revoke"], req2.first(2)
         assert_equal ["POST", "/v1/stand_ins/#{SANDBOX_ID}/revoke"], req3.first(2)
 
-        # Verify provisioner was notified to archive/release the eager sandbox and revoke the session
-        prov_paths = prov_requests.map { |r| r[:request_line] }
-        assert prov_paths.any? { |line| line.include?("POST /v1/managed_sandboxes/#{SANDBOX_ID}/archive") }
-        assert prov_paths.any? { |line| line.include?("POST /v1/sessions/#{SESSION_ID}/revoke") }
+        # Verify Dispatcher did not bypass Broker to post directly to Provisioner
+        assert_empty prov_requests
 
         # Verify local state reflects released sandbox and closed identities
         assert_equal "archived", SandboxOperation.find_by!(sandbox_id: SANDBOX_ID).status
@@ -337,7 +335,7 @@ class LifecycleRecoverySuspendCleanupTest < ActionDispatch::IntegrationTest
         assert_equal [], response.parsed_body["suspended_harnesses"]
 
         assert_equal ["POST", "/v1/stand_ins/#{SANDBOX_ID}/revoke"], @broker_requests.pop(true).first(2)
-        assert prov_requests.any? { |r| r[:request_line].include?("POST /v1/managed_sandboxes/#{SANDBOX_ID}/suspend") }
+        assert_empty prov_requests
 
         placement.reload
         assert_equal "suspended", placement.sandbox_state
@@ -345,13 +343,13 @@ class LifecycleRecoverySuspendCleanupTest < ActionDispatch::IntegrationTest
         assert_equal "running", placement.status
         assert_equal 1, placement.attached_clients_count
 
-        # Next invocation wakes the suspended sandbox (requesting provisioner wake + resume script) while harness kept running
+        # Next invocation wakes the suspended sandbox while harness kept running
         post "/v1/sessions/#{SESSION_ID}/invocations", params: {prompt: "wake my sandbox"}, headers: AUTH, as: :json
         assert_response :created
         inv = response.parsed_body
         assert_equal true, inv["sandbox_woken"]
         assert inv["sandbox_endpoint_id"].present?
-        assert prov_requests.any? { |r| r[:request_line].include?("POST /v1/managed_sandboxes/#{SANDBOX_ID}/wake") }
+        assert_empty prov_requests
 
         # Complete the invocation so the session is idle again
         post "/v1/sessions/#{SESSION_ID}/events",
@@ -418,8 +416,7 @@ class LifecycleRecoverySuspendCleanupTest < ActionDispatch::IntegrationTest
         assert_nil ended["sandbox_endpoint_id"]
 
         assert_equal ["POST", "/v1/sessions/#{SESSION_ID}/revoke"], @broker_requests.pop(true).first(2)
-        assert prov_requests.any? { |r| r[:request_line].include?("POST /v1/managed_sandboxes/#{SANDBOX_ID}/archive") }
-        assert prov_requests.any? { |r| r[:request_line].include?("POST /v1/sessions/#{SESSION_ID}/revoke") }
+        assert_empty prov_requests
 
         # Durable encrypted transcript remains readable after session end
         get "/v1/sessions/#{SESSION_ID}/transcript", headers: AUTH

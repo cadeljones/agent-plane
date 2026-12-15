@@ -17,7 +17,7 @@ module CapabilitiesSteps
         "Results and resource handles return to the dispatcher.",
         "A handle identifies a resource; it is not authority to operate on it."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/services/sandbox_launch.rb",
         "apps/broker/app/services/harness_launch.rb",

@@ -237,7 +237,7 @@ class SessionLifecycleService
       model_id: nil,
       mode: :handoff,
       reason: nil,
-      require_broker_confirmation: false
+      require_broker_confirmation: true
     )
       raise HostedPlacement::Conflict, "Session is ended or archived" if placement.ended? || placement.archived?
 
@@ -658,6 +658,7 @@ class SessionLifecycleService
       reason: nil
     )
       raise HostedPlacement::Conflict, "Session is ended or archived" if placement.ended? || placement.archived?
+      raise BrokerClient::Unconfirmed, "Broker client is required to open an additional sandbox" if broker.nil?
 
       allowed_grants = resolve_template_sandbox_grants(placement, configuration)
       effective_grants = if requested_grants.nil?
@@ -937,6 +938,8 @@ class SessionLifecycleService
     end
 
     def close_session_identity!(broker, session_id, require_confirmation:)
+      raise BrokerClient::Unconfirmed, "Broker client is required to close session identity" if require_confirmation && broker.nil?
+
       !revoke_session_with_body!(broker, session_id, require_confirmation: require_confirmation).nil?
     end
 
@@ -959,29 +962,10 @@ class SessionLifecycleService
       close_sandbox_identity!(broker, sandbox_id, require_confirmation: false)
     end
 
-    def notify_provisioner_post!(path, payload)
-      base_url = ENV["DISPATCHER_PROVISIONER_URL"]
-      token = ENV["DISPATCHER_PROVISIONER_TOKEN"]
-      return nil if base_url.blank? || token.blank?
-
-      uri = URI.parse("#{base_url.chomp("/")}#{path}")
-      session = HTTPX.with(
-        timeout: {connect_timeout: 2, total_request_timeout: 5},
-        headers: {
-          "Authorization" => "Bearer #{token}",
-          "Content-Type" => "application/json",
-          "Accept" => "application/json"
-        }
-      )
-      response = session.post(uri, json: payload)
-      if response.respond_to?(:status) && response.status == 200
-        JSON.parse(response.body.to_s)
-      end
-    rescue StandardError => e
-      Rails.logger.warn("Provisioner request #{path} failed: #{e.class}: #{e.message}")
+    def notify_provisioner_post!(_path, _payload)
+      # Dispatcher mediates lifecycle operations through the Access Broker, never
+      # by posting directly to Provisioner.
       nil
-    ensure
-      session&.close
     end
   end
 end

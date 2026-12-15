@@ -139,7 +139,7 @@ module DispatcherSteps
         "It closes each sandbox's identity when that sandbox suspends, ends, or fails to start, and closes the session's identity and all of its sandboxes' identities when the session suspends, ends, or fails to launch.",
         "When a harness or sandbox wakes or is replaced, it opens a new identity only after the access broker confirms the old one is closed."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/dispatcher/app/services/hosted_launch.rb",
         "apps/dispatcher/app/services/session_lifecycle_service.rb",
@@ -168,7 +168,7 @@ module DispatcherSteps
         "It requests [capability operations](6_capabilities.md#capability-providers) through the broker, records their results and coordinates cleanup.",
         "It never hands a provider a whole launch."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/dispatcher/app/services/broker_client.rb",
         "apps/dispatcher/app/services/hosted_launch.rb",

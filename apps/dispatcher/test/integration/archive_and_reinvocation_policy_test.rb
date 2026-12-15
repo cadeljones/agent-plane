@@ -185,7 +185,8 @@ class ArchiveAndReinvocationPolicyTest < ActionDispatch::IntegrationTest
           content: "initial task before archiving"
         )
 
-        # Explicit client archive with final transcript entry flush
+        # Explicit client archive revokes Broker session identity without calling Provisioner directly
+        reply 200, {"status" => "revoked"}
         post "/v1/sessions/#{SESSION_ID}/archive",
           params: {
             reason: "client_requested",
@@ -205,11 +206,9 @@ class ArchiveAndReinvocationPolicyTest < ActionDispatch::IntegrationTest
         assert_nil archived["sandbox_endpoint_id"]
         assert_equal 2, archived["transcript_entries"]
 
-        # Provisioner was notified to clean up disk & harness state
-        assert_equal 1, archive_requests.size
-        assert_includes archive_requests.first[:request_line], "POST /v1/managed_sandboxes/#{SANDBOX_ID}/archive"
-        assert_equal "Bearer prov-archive-notify-token-1234567890", archive_requests.first[:auth]
-        assert_equal({"reason" => "client_requested"}, archive_requests.first[:body])
+        # Broker received session revocation; Dispatcher never posted directly to Provisioner
+        assert_equal ["POST", "/v1/sessions/#{SESSION_ID}/revoke"], @broker_requests.pop(true).first(2)
+        assert_equal 0, archive_requests.size
 
         # Session record remains readable via GET /v1/sessions/:id
         get "/v1/sessions/#{SESSION_ID}", headers: AUTH

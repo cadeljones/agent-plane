@@ -65,6 +65,7 @@ class HostedPlacement < ActiveRecord::Base
 
       self.harness_id = returned_id
       self.status = returned_status if STATUS_ADVANCES.fetch(status, []).include?(returned_status)
+      self.harness_state = nil if harness_state == "failed"
       save!
       metadata
     end
@@ -222,10 +223,15 @@ class HostedPlacement < ActiveRecord::Base
       raise Conflict unless latest_confirmed == self
       return self if archived?
 
+      now = Time.current
       update!(
         status: ARCHIVED,
-        archived_at: Time.current,
+        harness_state: ARCHIVED,
+        sandbox_state: sandbox_id.present? ? "released" : sandbox_state,
+        archived_at: now,
         archive_reason: reason.to_s,
+        identity_closed_at: identity_closed_at || now,
+        sandbox_identity_closed_at: sandbox_id.present? ? (sandbox_identity_closed_at || now) : sandbox_identity_closed_at,
         sandbox_id: nil,
         sandbox_endpoint_id: nil
       )

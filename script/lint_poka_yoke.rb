@@ -62,6 +62,23 @@ Dir.glob("apps/{broker,dispatcher}/app/**/*.rb").sort.each do |file|
   end
 end
 
+# 5. Ban direct Dispatcher -> Provisioner HTTP bypasses in session lifecycle code.
+%w[
+  apps/dispatcher/app/services/session_lifecycle_service.rb
+  apps/dispatcher/app/controllers/sessions_controller.rb
+].each do |file|
+  next unless File.file?(file)
+
+  File.readlines(file, chomp: true).each_with_index do |line, idx|
+    lineno = idx + 1
+    next if line.lstrip.start_with?("#")
+
+    if line.include?("DISPATCHER_PROVISIONER_URL")
+      errors << "#{file}:#{lineno}: direct Dispatcher -> Provisioner HTTP calls via DISPATCHER_PROVISIONER_URL are forbidden (mediate through Broker)"
+    end
+  end
+end
+
 unless errors.empty?
   errors.each { |e| warn "poka-yoke error: #{e}" }
   exit 1
