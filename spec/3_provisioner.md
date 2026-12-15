@@ -62,3 +62,18 @@ Each compute surface declares its static capabilities—supported sandbox runtim
 3. If a surface has no capacity for that specific request, follow the template's overflow policy: try the next candidate surface (for example, spilling from an `owned` cluster to an `elastic` cloud surface) or queue the request by priority until a qualifying surface can take it (releasing the reservation cleanly if cancelled while queued).
 
 A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them. To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows.
+
+### Compute surface plugins
+
+External compute surfaces (such as Modal, Fly, Daytona, or cloud microVM providers) plug into the provisioner as out-of-process binaries over framed JSON-RPC rather than being compiled into core.
+
+A compute surface plugin implements a minimal mandatory core (`create`, `exec_bounded`, `read_file`, `write_file`, and `terminate`) and statically advertises optional capabilities (`suspend_wake`, `snapshots`, `hosted_harness`, `egress_policy`, `custom_resources`, `oci_base_image`, and `preview_tunnel`). Per-request placement filters surfaces by the capabilities a launch requires and treats unadvertised operations as unsupported.
+
+Every compute surface plugin upholds four lifecycle invariants:
+
+- **Authoritative state:** `state` reports `running`, `stopped`, or `missing` only from an authoritative provider observation, never inferred from a transport error.
+- **Idempotent teardown:** `terminate` succeeds when the target sandbox is already absent.
+- **Bounded execution:** `exec_bounded` enforces `timeout_ms` and `max_output_bytes`, reporting `timed_out` and `truncated` rather than unbounded output.
+- **Secret-safe failures:** Structured errors carry a reason code, safe message, corrective action, and optional retry delay, never credentials, prompts, or raw upstream bodies.
+
+Surfaces that advertise `oci_base_image` accept a multi-platform OCI image layout via `prepare_image` as their portable base image before `.agents/setup` builds per-runtime snapshots.

@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/3_provisioner.md",
-  "sourceHash": "fnv1a:01e9223e",
+  "sourceHash": "fnv1a:84ab21fe",
   "examples": [
     {
       "name": "Provisioner",
@@ -59,6 +59,25 @@
         61,
         62,
         64
+      ]
+    },
+    {
+      "name": "Compute surface plugins › External compute surfaces (such as Modal, Fly, Daytona, or cloud microVM providers) plug into the provisioner as out-of-process binaries over framed JSON-RPC rather than being compiled into core",
+      "status": "passed",
+      "lines": [
+        68,
+        70
+      ]
+    },
+    {
+      "name": "Compute surface plugins › **Authoritative state:** `state` reports `running`, `stopped`, or `missing` only from an authoritative provider observation, never inferred from a transport error",
+      "status": "passed",
+      "lines": [
+        74,
+        75,
+        76,
+        77,
+        79
       ]
     }
   ]

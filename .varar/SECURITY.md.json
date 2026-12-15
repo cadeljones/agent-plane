@@ -1,8 +1,15 @@
 {
   "version": 3,
   "oathPath": "SECURITY.md",
-  "sourceHash": "fnv1a:c7bedc1d",
+  "sourceHash": "fnv1a:59d9934f",
   "examples": [
+    {
+      "name": "Trust",
+      "status": "passed",
+      "lines": [
+        39
+      ]
+    },
     {
       "name": "Credentials",
       "status": "passed",
