@@ -273,6 +273,15 @@ module ClientSteps
       ],
       tags: [:every_harness],
       note: "POST /v1/models/validate and POST /v1/sessions reject invalid (harness, model, thinking_level) up front before launching compute."
+    ),
+    Rule.new(
+      id: "CLI-AP-DIRTY-TREE-LAUNCH",
+      spec: "spec/1_client.md#terminal-client-ergonomics",
+      sentences: [
+        "When the local git checkout has uncommitted changes or an unpushed branch, `ap <harness>` snapshots the local working tree into the session's plane-internal ephemeral scratch Git store and starts the sandbox on that ref without mounting the host filesystem."
+      ],
+      status: :todo,
+      note: "Snapshot dirty local working tree or unpushed branch into the session's ephemeral scratch Git store on `ap <harness>` launch (#206)."
     )
   ])
 end

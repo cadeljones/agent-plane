@@ -31,7 +31,7 @@ Some clients may only access a single project. Where possible, we expose multipl
 
 An operator starts a hosted session from their terminal with `ap <harness>` (such as `ap claude` or `ap pi`) with zero required flags, attaching directly to its pane.
 
-Inside a git checkout, `ap <harness>` infers the repository from `git remote`, submits a signed launch to the dispatcher, resolves the project and default template via project rules, and attaches or omits a sandbox automatically based on the resolved template.
+Inside a git checkout, `ap <harness>` infers the repository from `git remote`, submits a signed launch to the dispatcher, resolves the project and default template via project rules, and attaches or omits a sandbox automatically based on the resolved template. When the local git checkout has uncommitted changes or an unpushed branch, `ap <harness>` snapshots the local working tree into the session's plane-internal ephemeral scratch Git store and starts the sandbox on that ref without mounting the host filesystem.
 
 `ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell.
 
