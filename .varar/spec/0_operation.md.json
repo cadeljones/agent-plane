@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/0_operation.md",
-  "sourceHash": "fnv1a:055f59fe",
+  "sourceHash": "fnv1a:0399c49d",
   "examples": [
     {
       "name": "Single-machine installation",
@@ -9,52 +9,46 @@
       "lines": [
         7,
         9,
-        11
+        11,
+        13
       ]
     },
     {
       "name": "Adding routes and credentials",
       "status": "passed",
       "lines": [
-        15,
         17,
-        19
-      ]
-    },
-    {
-      "name": "Adding elastic compute surfaces",
-      "status": "passed",
-      "lines": [
-        23
-      ]
-    },
-    {
-      "name": "Single-VPS remote installation",
-      "status": "passed",
-      "lines": [
-        27,
-        29
+        19,
+        21
       ]
     },
     {
       "name": "Existing Nomad cluster installation",
       "status": "passed",
       "lines": [
-        33,
-        35,
+        25,
+        27,
+        29,
+        31,
+        33
+      ]
+    },
+    {
+      "name": "Enrolling compute surfaces",
+      "status": "passed",
+      "lines": [
         37,
-        39,
-        41
+        39
       ]
     },
     {
       "name": "Zero-downtime upgrades",
       "status": "passed",
       "lines": [
+        43,
         45,
         47,
-        49,
-        51
+        49
       ]
     }
   ]

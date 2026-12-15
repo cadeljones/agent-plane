@@ -153,25 +153,24 @@ module OperationSteps
       note: "Immutable versioned host releases with atomic current pointer preserve live CoW sandbox clones and pins across upgrades while routing new snapshot builds and launches to the upgraded release and gating GC on running pins."
     ),
     Rule.new(
-      id: "OP-SURFACE-ADD-ELASTIC",
-      spec: "spec/0_operation.md#adding-elastic-compute-surfaces",
+      id: "OP-SINGLE-MACHINE-REMOTE",
+      spec: "spec/0_operation.md#single-machine-installation",
       sentences: [
-        "An operator enrolls an elastic cloud compute surface without Nomad or Kubernetes by running `ap surface add <provider> --stdin` (for example, `ap surface add modal --stdin`).",
-        "`ap` installs and verifies the compute surface plugin, stores its provider credentials in the access broker's private store without writing them to the catalog or provisioner config, and registers the surface as `elastic` so templates can place or overflow workloads onto it."
+        "The same single-machine installation runs on a laptop, a homelab box, or a single remote Linux KVM host over a private network or tailnet—binding client and operator listeners to the private network (never `0.0.0.0` on the public internet) and upgrading via `ap upgrade`."
       ],
       status: :todo,
-      note: "Zero-ops elastic compute surface enrollment via `ap surface add <provider> --stdin`."
+      note: "Single-machine `ap init` covers laptop, homelab, or single remote Linux KVM host over a private network/tailnet without a separate topology."
     ),
     Rule.new(
-      id: "OP-SINGLE-VPS-INSTALL",
-      spec: "spec/0_operation.md#single-vps-remote-installation",
+      id: "OP-SURFACE-ENROLL-UNIFORM",
+      spec: "spec/0_operation.md#enrolling-compute-surfaces",
       sentences: [
-        "An operator who wants always-on hosted harnesses and cloud KVM sandboxes without running Nomad or Kubernetes runs `ap install --vps <ssh-host>` against a single Linux (`x86_64` or `aarch64`) host with KVM access over SSH or a tailnet.",
-        "`ap` installs the same `ap daemon` control-plane bundle and pinned sandbox runtime under a dedicated unprivileged account, binds client and operator listeners to the private network (never `0.0.0.0` on the public internet), and registers the remote plane in the operator's local `ap` config.",
-        "Upgrades follow the same zero-downtime `ap upgrade` path as a single-machine installation without killing running sandboxes or sessions."
+        "Compute surfaces are independent of where the control plane runs.",
+        "An operator enrolls any compute surface—a remote Linux KVM host, a Nomad `sandboxes` namespace, a Kubernetes namespace, or an elastic cloud provider (such as Modal, Fly, or Daytona)—uniformly via `ap surface add <surface> --stdin`.",
+        "`ap` installs and verifies the surface's plugin when external, stores its host or provider credentials strictly in the access broker's private store without writing them to the template catalog or provisioner config, and registers the surface's advertised tier (`owned` or `elastic`) and capabilities so templates can place or overflow workloads onto it."
       ],
       status: :todo,
-      note: "Single-VPS remote appliance installation via `ap install --vps <ssh-host>` without Nomad or Kubernetes."
+      note: "Uniform `ap surface add <surface> --stdin` enrollment decoupled from control-plane topology."
     )
   ])
 end

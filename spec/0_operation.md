@@ -10,6 +10,8 @@ An operator on an Apple Silicon Mac or a Linux (`x86_64` or `aarch64`) workstati
 
 `ap status` reports the health and version of every control-plane service and enrolled compute surface.
 
+The same single-machine installation runs on a laptop, a homelab box, or a single remote Linux KVM host over a private network or tailnet—binding client and operator listeners to the private network (never `0.0.0.0` on the public internet) and upgrading via `ap upgrade`.
+
 ### Adding routes and credentials
 
 An operator adds an API-key model route by piping the secret on stdin (for example, `ap route add anthropic --api-key --stdin`), so the raw key never appears in shell history or process arguments. The access broker stores the credential in its private store and activates the route in the template catalog and model gateway with its inference policies, without ever writing the secret to the template catalog, model gateway, harness host, or sandbox.
@@ -17,16 +19,6 @@ An operator adds an API-key model route by piping the secret on stdin (for examp
 An operator adds a first-party subscription model route (for example, `ap route add claude --subscription`) by completing the sign-in flow in the access broker's operator interface; subscription routes are for personal use by a single operator, not a shared subscription pool. `ap routes` lists active model routes and their tags without printing secret values.
 
 An operator adds a scoped capability credential by piping it on stdin with its capability and scope (for example, `ap credential add github-acme-pr --capability github --repo acme/web-app --stdin`). `ap credentials` lists registered credentials and their scopes without printing secret values, and the access broker refuses to inject a repo-scoped credential for any other repository.
-
-### Adding elastic compute surfaces
-
-An operator enrolls an elastic cloud compute surface without Nomad or Kubernetes by running `ap surface add <provider> --stdin` (for example, `ap surface add modal --stdin`). `ap` installs and verifies the compute surface plugin, stores its provider credentials in the access broker's private store without writing them to the catalog or provisioner config, and registers the surface as `elastic` so templates can place or overflow workloads onto it.
-
-## Single-VPS remote installation
-
-An operator who wants always-on hosted harnesses and cloud KVM sandboxes without running Nomad or Kubernetes runs `ap install --vps <ssh-host>` against a single Linux (`x86_64` or `aarch64`) host with KVM access over SSH or a tailnet.
-
-`ap` installs the same `ap daemon` control-plane bundle and pinned sandbox runtime under a dedicated unprivileged account, binds client and operator listeners to the private network (never `0.0.0.0` on the public internet), and registers the remote plane in the operator's local `ap` config. Upgrades follow the same zero-downtime `ap upgrade` path as a single-machine installation without killing running sandboxes or sessions.
 
 ## Existing Nomad cluster installation
 
@@ -39,6 +31,12 @@ An operator with an existing Nomad cluster runs `ap install --nomad <nomad-confi
 Dedicated compute hosts run `ap install --runtime-only` under an unprivileged account with KVM access and no Nomad management credentials. Enrolling a compute host via `ap deploy` with pinned SSH host keys registers its public key with the access broker (so leases and harness secrets seal specifically to that host) and configures parameterized Nomad batch jobs in the `sandboxes` namespace pinned to that host's node pool.
 
 Once installed, the operator points the dispatcher and access broker at a reviewed revision of their template catalog Git repository and registers model routes and credentials without redeploying the cluster.
+
+## Enrolling compute surfaces
+
+Compute surfaces are independent of where the control plane runs. An operator enrolls any compute surface—a remote Linux KVM host, a Nomad `sandboxes` namespace, a Kubernetes namespace, or an elastic cloud provider (such as Modal, Fly, or Daytona)—uniformly via `ap surface add <surface> --stdin`.
+
+`ap` installs and verifies the surface's plugin when external, stores its host or provider credentials strictly in the access broker's private store without writing them to the template catalog or provisioner config, and registers the surface's advertised tier (`owned` or `elastic`) and capabilities so templates can place or overflow workloads onto it.
 
 ## Zero-downtime upgrades
 
