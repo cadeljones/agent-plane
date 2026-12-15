@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/0_operation.md",
-  "sourceHash": "fnv1a:053e4b04",
+  "sourceHash": "fnv1a:fafeeecb",
   "examples": [
     {
       "name": "Single-machine installation",
@@ -22,24 +22,42 @@
       ]
     },
     {
+      "name": "Onboarding an existing local setup › agent-plane ships an onboarding prompt (rather than a bespoke migration CLI) that an operator runs with their existing local coding agent to migrate a repository and local harness setup onto the plane",
+      "status": "passed",
+      "lines": [
+        23
+      ]
+    },
+    {
+      "name": "Onboarding an existing local setup › Inspect local harness configs and repository setup files to draft the project's template and `.agents/*` files (`setup`, `services.yaml`, `resume`)",
+      "status": "passed",
+      "lines": [
+        27,
+        28,
+        29,
+        30,
+        31
+      ]
+    },
+    {
       "name": "Existing Nomad cluster installation",
       "status": "passed",
       "lines": [
-        23,
-        25,
-        27,
-        29,
-        31
+        35,
+        37,
+        39,
+        41,
+        43
       ]
     },
     {
       "name": "Zero-downtime upgrades",
       "status": "passed",
       "lines": [
-        35,
-        37,
-        39,
-        41
+        47,
+        49,
+        51,
+        53
       ]
     }
   ]

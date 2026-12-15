@@ -151,6 +151,20 @@ module OperationSteps
         "apps/provisioner/test/integration/host_upgrade_test.rb"
       ],
       note: "Immutable versioned host releases with atomic current pointer preserve live CoW sandbox clones and pins across upgrades while routing new snapshot builds and launches to the upgraded release and gating GC on running pins."
+    ),
+    Rule.new(
+      id: "OP-ONBOARDING-PROMPT",
+      spec: "spec/0_operation.md#onboarding-an-existing-local-setup",
+      sentences: [
+        "agent-plane ships an onboarding prompt (rather than a bespoke migration CLI) that an operator runs with their existing local coding agent to migrate a repository and local harness setup onto the plane.",
+        "Inspect local harness configs and repository setup files to draft the project's template and `.agents/*` files (`setup`, `services.yaml`, `resume`).",
+        "Discover configured MCP servers and their tools, sorting read-only tools into `granted` and write or destructive tools into `requestable`.",
+        "Prompt the operator to migrate detected model routes and secrets directly into the access broker (`ap route add`, `ap credential add`), never writing secret values into the template catalog or repository.",
+        "Prewarm the project's initial snapshot so the next `ap <harness>` launch starts warm.",
+        "Launch a smoke-test session on agent-plane and use [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals) to propose minimal template or setup fixes if anything fails."
+      ],
+      status: :todo,
+      note: "First-party onboarding prompt to migrate local harness configs, MCP tools, secrets, and repo setup onto agent-plane (#207)."
     )
   ])
 end

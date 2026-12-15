@@ -18,6 +18,18 @@ An operator adds a first-party subscription model route (for example, `ap route 
 
 An operator adds a scoped capability credential by piping it on stdin with its capability and scope (for example, `ap credential add github-acme-pr --capability github --repo acme/web-app --stdin`). `ap credentials` lists registered credentials and their scopes without printing secret values, and the access broker refuses to inject a repo-scoped credential for any other repository.
 
+### Onboarding an existing local setup
+
+agent-plane ships an onboarding prompt (rather than a bespoke migration CLI) that an operator runs with their existing local coding agent to migrate a repository and local harness setup onto the plane.
+
+The onboarding prompt instructs the local agent to:
+
+- Inspect local harness configs and repository setup files to draft the project's template and `.agents/*` files (`setup`, `services.yaml`, `resume`).
+- Discover configured MCP servers and their tools, sorting read-only tools into `granted` and write or destructive tools into `requestable`.
+- Prompt the operator to migrate detected model routes and secrets directly into the access broker (`ap route add`, `ap credential add`), never writing secret values into the template catalog or repository.
+- Prewarm the project's initial snapshot so the next `ap <harness>` launch starts warm.
+- Launch a smoke-test session on agent-plane and use [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals) to propose minimal template or setup fixes if anything fails.
+
 ## Existing Nomad cluster installation
 
 An operator with an existing Nomad cluster runs `ap install --nomad <nomad-config.json>` using a temporary operator ACL token.
