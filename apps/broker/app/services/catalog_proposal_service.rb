@@ -205,7 +205,7 @@ class CatalogProposalService
       end
 
       declared = catalog.projects[project]
-      raise Forbidden, "Project #{project} is not a declared project in projects.yml" unless declared
+      raise Forbidden, "Project #{project} is not a declared project in catalog" unless declared
       unless declared.compartment == compartment
         raise Forbidden, "Project #{project} does not belong to compartment #{compartment}"
       end
@@ -223,7 +223,8 @@ class CatalogProposalService
         end
       end
 
-      "projects.yml"
+      slug = catalog.project_slugs[project]
+      slug ? "projects/#{slug}/project.yml" : "projects.yml"
     when "new_project"
       extra = changes.keys - NEW_PROJECT_ALLOWED_KEYS
       unless extra.empty?
@@ -272,7 +273,12 @@ class CatalogProposalService
         end
       end
 
-      "projects.yml"
+      if File.file?(File.join(File.expand_path(@settings.catalog_path), "projects.yml"))
+        "projects.yml"
+      else
+        slug = new_name.tr("/", "-").gsub(/[^a-zA-Z0-9._-]/, "-")
+        "projects/#{slug}/project.yml"
+      end
     when "template"
       unless TEMPLATE_NAME_FORMAT.match?(template)
         raise InvalidProposal, "Invalid template name: #{template}"
@@ -302,7 +308,8 @@ class CatalogProposalService
         validate_sandbox_values!(sandbox_changes)
       end
 
-      target_path = "templates/#{template}.yml"
+      source_info = catalog.template_sources[template]
+      target_path = source_info ? source_info[:path] : "templates/#{template}.yml"
       full_path = safe_catalog_file_path!(target_path)
       unless File.file?(full_path)
         raise InvalidProposal, "Template file not found: #{target_path}"
@@ -361,53 +368,76 @@ class CatalogProposalService
       copy_catalog_without_git(source_dir, tmp_dir)
 
       tmp_target = File.join(tmp_dir, target_path)
-      raise InvalidProposal, "Target file not found in catalog: #{target_path}" unless File.file?(tmp_target)
+      if target_kind == "new_project" && target_path.start_with?("projects/") && !File.file?(tmp_target)
+        before_content = ""
+        parsed = {}
+      else
+        raise InvalidProposal, "Target file not found in catalog: #{target_path}" unless File.file?(tmp_target)
 
-      before_content = File.read(tmp_target)
-      parsed = YAML.safe_load(before_content, permitted_classes: [], permitted_symbols: [], aliases: false)
-      raise InvalidProposal, "#{target_path} must be a YAML mapping" unless parsed.is_a?(Hash)
+        before_content = File.read(tmp_target)
+        parsed = YAML.safe_load(before_content, permitted_classes: [], permitted_symbols: [], aliases: false)
+        raise InvalidProposal, "#{target_path} must be a YAML mapping" unless parsed.is_a?(Hash)
+      end
 
       case target_kind
       when "project"
-        projects = parsed["projects"]
-        raise InvalidProposal, "projects.yml missing projects list" unless projects.is_a?(Array)
+        if target_path == "projects.yml"
+          projects = parsed["projects"]
+          raise InvalidProposal, "projects.yml missing projects list" unless projects.is_a?(Array)
 
-        entry = projects.find { |item| item.is_a?(Hash) && item["name"] == project }
-        raise Forbidden, "Project #{project} not found in projects.yml" unless entry
+          entry = projects.find { |item| item.is_a?(Hash) && item["name"] == project }
+          raise Forbidden, "Project #{project} not found in projects.yml" unless entry
 
-        changes.each do |key, value|
-          entry[key] = value
+          changes.each do |key, value|
+            entry[key] = value
+          end
+        else
+          changes.each do |key, value|
+            parsed[key] = value
+          end
         end
       when "new_project"
-        parsed["projects"] = [] unless parsed["projects"].is_a?(Array)
-        new_name = changes["name"]
-        if parsed["projects"].any? { |item| item.is_a?(Hash) && item["name"] == new_name }
-          raise InvalidProposal, "Project #{new_name} is already declared in projects.yml"
+        if target_path == "projects.yml"
+          parsed["projects"] = [] unless parsed["projects"].is_a?(Array)
+          new_name = changes["name"]
+          if parsed["projects"].any? { |item| item.is_a?(Hash) && item["name"] == new_name }
+            raise InvalidProposal, "Project #{new_name} is already declared in projects.yml"
+          end
+          new_entry = deep_dup(changes).compact
+          parsed["projects"] << new_entry
+        else
+          FileUtils.mkdir_p(File.dirname(tmp_target))
+          parsed = deep_dup(changes).compact
         end
-        new_entry = deep_dup(changes).compact
-        parsed["projects"] << new_entry
       when "template"
-        unless parsed["name"] == template
-          raise Forbidden, "Template file #{target_path} does not match template #{template}"
+        inline_project_tpl = target_path.start_with?("projects/") && target_path.end_with?("/project.yml", "/project.yaml")
+        target_map = if inline_project_tpl
+          raise InvalidProposal, "#{target_path} does not define an inline template" unless parsed["template"].is_a?(Hash)
+          parsed["template"]
+        else
+          unless parsed["name"] == template
+            raise Forbidden, "Template file #{target_path} does not match template #{template}"
+          end
+          parsed
         end
 
         changes.each do |key, value|
           next if TEMPLATE_FORBIDDEN_KEYS.include?(key)
 
           if key == "sandbox" && value.is_a?(Hash)
-            parsed["grants"] = {} unless parsed["grants"].is_a?(Hash)
-            parsed["grants"]["sandbox"] = {} unless parsed["grants"]["sandbox"].is_a?(Hash)
-            parsed["grants"]["sandbox"]["granted"] = {} unless parsed["grants"]["sandbox"]["granted"].is_a?(Hash)
+            target_map["grants"] = {} unless target_map["grants"].is_a?(Hash)
+            target_map["grants"]["sandbox"] = {} unless target_map["grants"]["sandbox"].is_a?(Hash)
+            target_map["grants"]["sandbox"]["granted"] = {} unless target_map["grants"]["sandbox"]["granted"].is_a?(Hash)
 
             value.each do |sk, sv|
-              parsed["grants"]["sandbox"]["granted"][sk] = deep_dup(sv)
+              target_map["grants"]["sandbox"]["granted"][sk] = deep_dup(sv)
             end
           elsif value.nil?
-            parsed.delete(key)
-          elsif value.is_a?(Hash) && parsed[key].is_a?(Hash)
-            deep_merge_patch!(parsed[key], value)
+            target_map.delete(key)
+          elsif value.is_a?(Hash) && target_map[key].is_a?(Hash)
+            deep_merge_patch!(target_map[key], value)
           else
-            parsed[key] = deep_dup(value)
+            target_map[key] = deep_dup(value)
           end
         end
       end
@@ -536,6 +566,7 @@ class CatalogProposalService
 
   def atomic_write(path, content)
     dir = File.dirname(path)
+    FileUtils.mkdir_p(dir)
     tmp = Tempfile.new([".catalog-proposal-", ".tmp"], dir)
     begin
       tmp.write(content)

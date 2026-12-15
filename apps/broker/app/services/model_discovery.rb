@@ -72,10 +72,11 @@ class ModelDiscovery
     end
   end
 
-  def initialize(settings, env: nil, cache: nil)
+  def initialize(settings, env: nil, cache: nil, models_dev: nil)
     @settings = settings
     @env = env || settings.route_env || {}
     @cache = cache || settings.model_discovery_cache
+    @models_dev = models_dev || ModelsDevCatalog.default
   end
 
   def discover(compartment: nil)
@@ -84,7 +85,8 @@ class ModelDiscovery
     active_routes = routes_map.select { |_name, route| route_active?(route) }
 
     live_by_route = fetch_live_models_for_routes(active_routes)
-    merged_models = merge_models(active_routes, live_by_route)
+    derived_by_route = discover_non_api_key_routes(active_routes, live_by_route)
+    merged_models = merge_models(active_routes, live_by_route, derived_by_route)
 
     {
       "routes" => sanitize_routes(routes_map),
@@ -282,7 +284,56 @@ class ModelDiscovery
       .uniq
   end
 
-  def merge_models(active_routes, live_by_route)
+  def discover_non_api_key_routes(active_routes, live_by_route)
+    live_by_provider = Hash.new { |h, k| h[k] = [] }
+    live_by_route.each do |route_name, ids|
+      route = active_routes[route_name]
+      next unless route.is_a?(Hash)
+
+      [route["inference_provider"], route["provider"]].compact.uniq.each do |prov|
+        live_by_provider[prov.to_s.downcase].concat(ids)
+      end
+    end
+    live_by_provider.transform_values!(&:uniq)
+
+    derived = {}
+    active_routes.each do |route_name, route|
+      next if live_by_route.key?(route_name)
+
+      providers = route_discovery_providers(route)
+      next if providers.empty?
+
+      ids = []
+      providers.each do |prov|
+        ids.concat(live_by_provider[prov.to_s.downcase])
+        if @models_dev
+          ids.concat(@models_dev.models_for_provider(prov))
+        end
+      end
+
+      filtered = ids.uniq
+        .select { |id| id.is_a?(String) && ModelRouteResolver::MODEL_ID_PATTERN.match?(id) }
+        .reject { |id| self.class.non_chat_model?(id) }
+      derived[route_name] = filtered unless filtered.empty?
+    end
+    derived
+  end
+
+  def route_discovery_providers(route)
+    return [] unless route.is_a?(Hash)
+
+    explicit = route["models_providers"]
+    if explicit.is_a?(Array) && !explicit.empty?
+      return explicit.select { |v| v.is_a?(String) && !v.strip.empty? }.map(&:strip).uniq
+    end
+
+    [route["inference_provider"], route["provider"]]
+      .select { |v| v.is_a?(String) && !v.strip.empty? }
+      .map(&:strip)
+      .uniq
+  end
+
+  def merge_models(active_routes, live_by_route, derived_by_route = {})
     catalog_models = @settings.catalog ? @settings.catalog.models : []
 
     exact_catalog = {}
@@ -297,11 +348,12 @@ class ModelDiscovery
     merged = []
     seen = {}
 
-    # Emit live-discovered models enriched with any optional models.yml metadata
+    # Emit live-discovered and provider-discovered models enriched with any optional models.yml metadata
     active_routes.each do |route_name, route|
-      discovered_ids = live_by_route[route_name]
+      discovered_ids = live_by_route[route_name] || derived_by_route[route_name]
       next unless discovered_ids
 
+      source_label = live_by_route.key?(route_name) ? "live" : "discovered"
       route_harnesses = route["allowed_harnesses"].is_a?(Array) && !route["allowed_harnesses"].empty? ? route["allowed_harnesses"] : nil
 
       discovered_ids.each do |model_id|
@@ -315,7 +367,7 @@ class ModelDiscovery
         entry = {
           "id" => model_id,
           "route" => route_name,
-          "source" => "live"
+          "source" => source_label
         }
 
         harnesses = if exact && exact["harnesses"].is_a?(Array) && !exact["harnesses"].empty?

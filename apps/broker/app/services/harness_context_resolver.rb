@@ -49,10 +49,19 @@ class HarnessContextResolver
       result = {}
       total_bytes = 0
 
-      # Also pick up local template-bundled skills under templates/<name>/skills/
-      local_tpl_skills = File.join(catalog.path.to_s, "templates", template.name.to_s, "skills")
-      if File.directory?(local_tpl_skills)
-        total_bytes = collect_skills_from_dir(local_tpl_skills, nil, result, total_bytes)
+      # Also pick up local template-bundled or project-bundled skills
+      local_dirs = [File.join(catalog.path.to_s, "templates", template.name.to_s, "skills")]
+      if catalog.respond_to?(:project_slugs)
+        Array(template.allowed_projects).each do |proj_name|
+          slug = catalog.project_slugs[proj_name]
+          local_dirs << File.join(catalog.path.to_s, "projects", slug, "skills") if slug
+        end
+      end
+      local_dirs << File.join(catalog.path.to_s, "projects", template.name.to_s, "skills")
+      local_dirs.uniq.each do |skills_dir|
+        if File.directory?(skills_dir)
+          total_bytes = collect_skills_from_dir(skills_dir, nil, result, total_bytes)
+        end
       end
 
       entries.each do |entry|
@@ -134,6 +143,23 @@ class HarnessContextResolver
         if File.file?(global_path)
           text = File.read(global_path, encoding: "UTF-8").strip
           parts << text unless text.empty?
+        end
+
+        if template
+          extra_agents = [File.join(catalog.path.to_s, "templates", template.name.to_s, "AGENTS.md")]
+          if catalog.respond_to?(:project_slugs)
+            Array(template.allowed_projects).each do |proj_name|
+              slug = catalog.project_slugs[proj_name]
+              extra_agents << File.join(catalog.path.to_s, "projects", slug, "AGENTS.md") if slug
+            end
+          end
+          extra_agents << File.join(catalog.path.to_s, "projects", template.name.to_s, "AGENTS.md")
+          extra_agents.uniq.each do |agent_path|
+            next unless File.file?(agent_path)
+
+            text = File.read(agent_path, encoding: "UTF-8").strip
+            parts << text unless text.empty?
+          end
         end
       end
 

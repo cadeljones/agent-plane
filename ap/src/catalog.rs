@@ -292,12 +292,9 @@ fn inspect_catalog(dir: &Path) -> Result<CatalogCheckReport> {
         template_files.sort();
     }
 
-    if template_files.is_empty() {
-        errors.push("No templates found in templates/".to_owned());
-    }
-
     let mut template_names: BTreeSet<String> = BTreeSet::new();
     let mut resolved_templates: Vec<JsonValue> = Vec::new();
+    let mut templates_checked: usize = 0;
     for path in &template_files {
         let rel = path
             .strip_prefix(dir)
@@ -308,6 +305,7 @@ fn inspect_catalog(dir: &Path) -> Result<CatalogCheckReport> {
             Ok(doc) => match doc.as_mapping() {
                 Some(map) => {
                     validate_template(map, &rel, &routes, &mut template_names, &mut errors);
+                    templates_checked += 1;
                     if let Ok(val) = serde_json::to_value(&doc) {
                         resolved_templates.push(val);
                     }
@@ -318,7 +316,291 @@ fn inspect_catalog(dir: &Path) -> Result<CatalogCheckReport> {
         }
     }
 
-    // 4. Optional projects.yml
+    // 4a. Optional repo_rules.yml (or repo_rules.yaml)
+    let mut global_default_owned: Option<String> = None;
+    let mut repo_rules_entries: Vec<(String, String, Option<String>)> = Vec::new();
+    let repo_rules_path = if dir.join("repo_rules.yml").is_file() {
+        Some((dir.join("repo_rules.yml"), "repo_rules.yml"))
+    } else if dir.join("repo_rules.yaml").is_file() {
+        Some((dir.join("repo_rules.yaml"), "repo_rules.yaml"))
+    } else {
+        None
+    };
+    if let Some((rr_path, rr_label)) = repo_rules_path {
+        match load_yaml_checked(&rr_path, rr_label) {
+            Ok(doc) => match doc.as_mapping() {
+                Some(map) => {
+                    if let Some(gd) = yaml_str(map, "default_template") {
+                        global_default_owned = Some(gd.to_owned());
+                    }
+                    let rules_seq = yaml_seq(map, "rules").or_else(|| yaml_seq(map, "project_rules"));
+                    if let Some(rules) = rules_seq {
+                        for item in rules {
+                            let Some(entry) = item.as_mapping() else {
+                                errors.push(format!("{rr_label}: rule entry must be a mapping"));
+                                continue;
+                            };
+                            let owner = yaml_str(entry, "owner").unwrap_or("<unnamed>").to_owned();
+                            let tpl = yaml_str(entry, "default_template")
+                                .map(str::to_owned)
+                                .or_else(|| global_default_owned.clone());
+                            repo_rules_entries.push((rr_label.to_owned(), owner, tpl));
+                        }
+                    }
+                    validated_files.push(rr_label);
+                }
+                None => errors.push(format!("{rr_label} must be a YAML mapping")),
+            },
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+
+    // 4b. Optional projects/<slug>/project.{yml,yaml} folders
+    let projects_dir = dir.join("projects");
+    let mut project_refs_to_check: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    if projects_dir.is_dir() {
+        let mut slug_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&projects_dir)
+            .with_context(|| format!("reading {}", projects_dir.display()))?
+        {
+            let path = entry?.path();
+            if path.is_dir()
+                && let Some(slug) = path.file_name().and_then(|s| s.to_str())
+            {
+                slug_dirs.push((slug.to_owned(), path));
+            }
+        }
+        slug_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut found_any_project = false;
+        for (slug, proj_dir) in &slug_dirs {
+            let proj_file = if proj_dir.join("project.yml").is_file() {
+                proj_dir.join("project.yml")
+            } else if proj_dir.join("project.yaml").is_file() {
+                proj_dir.join("project.yaml")
+            } else {
+                continue;
+            };
+            found_any_project = true;
+            let rel = proj_file
+                .strip_prefix(dir)
+                .unwrap_or(&proj_file)
+                .display()
+                .to_string();
+
+            match load_template_composed(&canonical_root, &proj_file, &rel) {
+                Ok(doc) => match doc.as_mapping() {
+                    Some(map) => {
+                        let pname = yaml_str(map, "name").unwrap_or(slug.as_str()).to_owned();
+                        let compartment = yaml_str(map, "compartment").map(str::to_owned);
+                        if compartment.as_deref().unwrap_or("").is_empty() {
+                            errors.push(format!("{rel}: project {pname} missing compartment"));
+                        }
+
+                        let mut inline_tpl_name: Option<String> = None;
+                        if let Some(tpl_val) = map.get(YamlValue::String("template".to_owned()))
+                            && !tpl_val.is_null()
+                        {
+                            match tpl_val.as_mapping() {
+                                Some(raw_tpl) => {
+                                    let mut tpl_map = raw_tpl.clone();
+                                    if yaml_str(&tpl_map, "name").is_none() {
+                                        tpl_map.insert(
+                                            YamlValue::String("name".to_owned()),
+                                            YamlValue::String(slug.clone()),
+                                        );
+                                    }
+                                    if yaml_str(&tpl_map, "scope").is_none() {
+                                        tpl_map.insert(
+                                            YamlValue::String("scope".to_owned()),
+                                            YamlValue::String("project-pinned".to_owned()),
+                                        );
+                                    }
+                                    if yaml_str(&tpl_map, "project").is_none()
+                                        && yaml_string_list(&tpl_map, "allowed_projects").is_empty()
+                                    {
+                                        tpl_map.insert(
+                                            YamlValue::String("project".to_owned()),
+                                            YamlValue::String(pname.clone()),
+                                        );
+                                    }
+                                    if let Some(ref comp) = compartment
+                                        && yaml_str(&tpl_map, "compartment").is_none()
+                                        && yaml_string_list(&tpl_map, "allowed_compartments")
+                                            .is_empty()
+                                    {
+                                        tpl_map.insert(
+                                            YamlValue::String("compartment".to_owned()),
+                                            YamlValue::String(comp.clone()),
+                                        );
+                                    }
+                                    inline_tpl_name =
+                                        yaml_str(&tpl_map, "name").map(str::to_owned);
+                                    validate_template(
+                                        &tpl_map,
+                                        &rel,
+                                        &routes,
+                                        &mut template_names,
+                                        &mut errors,
+                                    );
+                                    templates_checked += 1;
+                                    if let Ok(val) =
+                                        serde_json::to_value(YamlValue::Mapping(tpl_map))
+                                    {
+                                        resolved_templates.push(val);
+                                    }
+                                }
+                                None => errors.push(format!("{rel}: template must be a YAML mapping")),
+                            }
+                        }
+
+                        // Extra project-pinned templates under projects/<slug>/templates/*.{yml,yaml}
+                        let proj_tpls_dir = proj_dir.join("templates");
+                        if proj_tpls_dir.is_dir() {
+                            let mut extra_tpls: Vec<PathBuf> = Vec::new();
+                            for t_entry in fs::read_dir(&proj_tpls_dir).with_context(|| {
+                                format!("reading {}", proj_tpls_dir.display())
+                            })? {
+                                let t_path = t_entry?.path();
+                                if t_path.is_file()
+                                    && matches!(
+                                        t_path.extension().and_then(|e| e.to_str()),
+                                        Some("yml" | "yaml")
+                                    )
+                                {
+                                    extra_tpls.push(t_path);
+                                }
+                            }
+                            extra_tpls.sort();
+                            for t_path in extra_tpls {
+                                let t_rel = t_path
+                                    .strip_prefix(dir)
+                                    .unwrap_or(&t_path)
+                                    .display()
+                                    .to_string();
+                                match load_template_composed(&canonical_root, &t_path, &t_rel) {
+                                    Ok(t_doc) => match t_doc.as_mapping() {
+                                        Some(raw_t_map) => {
+                                            let mut t_map = raw_t_map.clone();
+                                            if yaml_str(&t_map, "scope").is_none() {
+                                                t_map.insert(
+                                                    YamlValue::String("scope".to_owned()),
+                                                    YamlValue::String("project-pinned".to_owned()),
+                                                );
+                                            }
+                                            if yaml_str(&t_map, "project").is_none()
+                                                && yaml_string_list(&t_map, "allowed_projects")
+                                                    .is_empty()
+                                            {
+                                                t_map.insert(
+                                                    YamlValue::String("project".to_owned()),
+                                                    YamlValue::String(pname.clone()),
+                                                );
+                                            }
+                                            if let Some(ref comp) = compartment
+                                                && yaml_str(&t_map, "compartment").is_none()
+                                                && yaml_string_list(&t_map, "allowed_compartments")
+                                                    .is_empty()
+                                            {
+                                                t_map.insert(
+                                                    YamlValue::String("compartment".to_owned()),
+                                                    YamlValue::String(comp.clone()),
+                                                );
+                                            }
+                                            validate_template(
+                                                &t_map,
+                                                &t_rel,
+                                                &routes,
+                                                &mut template_names,
+                                                &mut errors,
+                                            );
+                                            templates_checked += 1;
+                                            if let Ok(val) =
+                                                serde_json::to_value(YamlValue::Mapping(t_map))
+                                            {
+                                                resolved_templates.push(val);
+                                            }
+                                        }
+                                        None => {
+                                            errors.push(format!("{t_rel} must be a YAML mapping"))
+                                        }
+                                    },
+                                    Err(err) => errors.push(err.to_string()),
+                                }
+                            }
+                        }
+
+                        let default_tpl = yaml_str(map, "default_template")
+                            .map(str::to_owned)
+                            .or(inline_tpl_name)
+                            .or_else(|| global_default_owned.clone());
+                        let snap_tpl = yaml_str(map, "snapshot_template").map(str::to_owned);
+                        project_refs_to_check.push((rel.clone(), pname.clone(), default_tpl, snap_tpl));
+
+                        for script_field in ["setup", "resume"] {
+                            let script_body = if let Some(inline) = yaml_str(map, script_field) {
+                                Some(inline.to_owned())
+                            } else {
+                                let script_file = proj_dir.join(script_field);
+                                if script_file.is_file() {
+                                    fs::read_to_string(&script_file).ok()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(script) = script_body
+                                && let Err(reason) = validate_shell_script_syntax(&script)
+                            {
+                                errors.push(format!(
+                                    "{rel}: project {pname} {script_field} script has invalid shell syntax: {reason}"
+                                ));
+                            }
+                        }
+                    }
+                    None => errors.push(format!("{rel} must be a YAML mapping")),
+                },
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        if found_any_project {
+            validated_files.push("projects/");
+        }
+    }
+
+    if templates_checked == 0 {
+        errors.push("No templates found in templates/ or projects/".to_owned());
+    }
+
+    for (rel, pname, default_tpl, snap_tpl) in project_refs_to_check {
+        if let Some(tpl_name) = default_tpl {
+            if !template_names.contains(&tpl_name) {
+                errors.push(format!(
+                    "{rel}: project {pname} references unknown default_template {tpl_name:?}"
+                ));
+            }
+        } else {
+            errors.push(format!("{rel}: project {pname} missing default_template"));
+        }
+        if let Some(snap_name) = snap_tpl
+            && !template_names.contains(&snap_name)
+        {
+            errors.push(format!(
+                "{rel}: project {pname} references unknown snapshot_template {snap_name:?}"
+            ));
+        }
+    }
+
+    for (rr_label, owner, tpl) in repo_rules_entries {
+        if let Some(tpl_name) = tpl
+            && !template_names.contains(&tpl_name)
+        {
+            errors.push(format!(
+                "{rr_label}: rule {owner} references unknown default_template {tpl_name:?}"
+            ));
+        }
+    }
+
+    // 4c. Optional legacy projects.yml
     let projects_path = dir.join("projects.yml");
     if projects_path.is_file() {
         match load_yaml_checked(&projects_path, "projects.yml") {
@@ -402,7 +684,7 @@ fn inspect_catalog(dir: &Path) -> Result<CatalogCheckReport> {
 
     Ok(CatalogCheckReport {
         validated_files,
-        templates_checked: template_files.len(),
+        templates_checked,
         rules_loaded: rules.len(),
         errors,
         violations,
