@@ -180,7 +180,8 @@ jobs:
           tar -xzf /tmp/smolvm.tgz -C "$HOME/.cache/ap-kvm/smolvm-1.41.0" --strip-components=1
           rm -f /tmp/smolvm.tgz
       - name: Verify smolvm binary
-        run: "$HOME/.cache/ap-kvm/smolvm-1.41.0/smolvm" --version
+        run: |
+          "$HOME/.cache/ap-kvm/smolvm-1.41.0/smolvm" --version
       - name: Cache sandbox base image archive
         id: cache-sandbox-tar
         uses: actions/cache@v4
