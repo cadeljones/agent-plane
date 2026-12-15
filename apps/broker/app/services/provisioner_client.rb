@@ -6,6 +6,16 @@ class ProvisionerClient
   class Unconfirmed < StandardError; end
   class Absent < Unconfirmed; end
 
+  class Rejected < Unconfirmed
+    attr_reader :status, :error_code
+
+    def initialize(status, error_code = nil)
+      @status = status
+      @error_code = error_code
+      super("provisioner rejected request (HTTP #{status}: #{error_code || 'rejected'})")
+    end
+  end
+
   def initialize(settings)
     @settings = settings
     @nomad = settings.nomad_dispatch
@@ -127,7 +137,12 @@ class ProvisionerClient
     if method == :get && reply.status == 404 && (reply.to_s.empty? || CompactJws.parse_json(reply.to_s) == {"error" => "unknown_sandbox"})
       raise Absent
     end
-    raise Unconfirmed unless reply.status == 200
+    unless reply.status == 200
+      error_code = extract_error_code(reply.to_s)
+      Rails.logger.warn("provisioner request failed method=#{method} status=#{reply.status} error=#{error_code || "unknown"}")
+      raise Rejected.new(reply.status, error_code) if (400..499).cover?(reply.status)
+      raise Unconfirmed
+    end
 
     body = reply.to_s
     if strict_receipt
@@ -156,5 +171,14 @@ class ProvisionerClient
   ensure
     reply&.close
     session&.close
+  end
+
+  def extract_error_code(raw)
+    return nil if raw.nil? || raw.empty?
+
+    parsed = CompactJws.parse_json(raw)
+    parsed["error"] if parsed.is_a?(Hash) && parsed["error"].is_a?(String)
+  rescue JSON::ParserError
+    nil
   end
 end

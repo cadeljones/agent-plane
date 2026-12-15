@@ -277,7 +277,7 @@ fn only_authenticated_broker_authorizations_for_this_host_can_start_work() {
         ("iat", json!(data["iat"].as_u64().unwrap() + 30)),
         ("exp", json!(data["iat"].as_u64().unwrap() + 3601)),
         ("sub", json!("../x")),
-        ("memory_mib", json!(65536)),
+        ("memory_mib", json!(131073)),
         ("cpus", json!(0)),
         ("mounts", json!(["/"])),
         ("image", json!("other")),

@@ -8,6 +8,11 @@ class NomadDispatch
   DNS_LABEL = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
   SANDBOX_PROFILE = [1, 512].freeze
   MAX_REPLY_BYTES = 4096
+  MAX_JOB_BYTES = 65_536
+  STRIPPED_JOB_FIELDS = %w[
+    CreateIndex Dispatched JobModifyIndex ModifyIndex ParameterizedJob
+    ParentID Stable Status StatusDescription SubmitTime Version
+  ].freeze
 
   def initialize(path)
     config = CompactJws.parse_json(read_file(path, 8192), allow_comments: false)
@@ -44,23 +49,17 @@ class NomadDispatch
   def dispatch(lease, settings)
     lease.reload
     if lease.is_a?(SandboxLease)
-      parent = @sandbox_job
       placement = lease.sandbox_id
-      profile = SANDBOX_PROFILE
       kind = "sandbox"
       raise ProvisionerClient::Unconfirmed unless lease.placed_on?(settings)
+      profile_ok = lease.cpus.between?(BrokerSettings::CPU_RANGE.begin, settings.max_cpus) &&
+        lease.memory_mib.between?(BrokerSettings::MEMORY_RANGE.begin, settings.max_memory_mib)
     elsif lease.is_a?(HarnessLease)
-      parent = @harness_job
       placement = lease.harness_id
-      profile = [HarnessLaunch::CPU, HarnessLaunch::MEMORY]
       kind = "harness"
+      profile_ok = [lease.cpus, lease.memory_mib] == [HarnessLaunch::CPU, HarnessLaunch::MEMORY]
     else
       raise ProvisionerClient::Unconfirmed
-    end
-    profile_ok = if lease.is_a?(SandboxLease) && settings.catalog
-      lease.cpus.between?(1, settings.max_cpus) && lease.memory_mib.between?(256, settings.max_memory_mib)
-    else
-      [lease.cpus, lease.memory_mib] == profile
     end
     unless LaunchAuthorization::OPERATION_ID.match?(placement) && profile_ok &&
         lease.class.authorized(settings).exists?(lease.id) && lease.status == "reserved" &&
@@ -68,6 +67,20 @@ class NomadDispatch
       raise ProvisionerClient::Unconfirmed
     end
 
+    if lease.is_a?(SandboxLease)
+      dispatch_sandbox_job(lease, placement)
+    else
+      dispatch_parameterized_job(@harness_job, lease, placement)
+    end
+
+    Rails.logger.info("nomad dispatch confirmed kind=#{kind} placement_id=#{placement} cpus=#{lease.cpus} memory_mib=#{lease.memory_mib}")
+  rescue HTTPX::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, JSON::ParserError
+    raise ProvisionerClient::Unconfirmed, cause: nil
+  end
+
+  private
+
+  def dispatch_parameterized_job(parent, lease, placement)
     endpoint = "#{@address}/v1/job/#{parent}/dispatch?namespace=#{@namespace}&idempotency_token=#{placement}"
     remaining = lease.expires_at - Time.now.to_f
     raise ProvisionerClient::Unconfirmed unless remaining.positive?
@@ -84,16 +97,81 @@ class NomadDispatch
     unless dispatched_id.is_a?(String) && dispatched_id.start_with?(prefix) && NAME.match?(dispatched_id.delete_prefix(prefix))
       raise ProvisionerClient::Unconfirmed
     end
-
-    Rails.logger.info("nomad dispatch confirmed kind=#{kind} placement_id=#{placement}")
-  rescue HTTPX::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, JSON::ParserError
-    raise ProvisionerClient::Unconfirmed, cause: nil
   ensure
     reply&.close
     session&.close
   end
 
-  private
+  def dispatch_sandbox_job(lease, placement)
+    template = fetch_sandbox_template(lease)
+    job = build_sandbox_job(template, lease, placement)
+
+    remaining = lease.expires_at - Time.now.to_f
+    raise ProvisionerClient::Unconfirmed unless remaining.positive?
+
+    endpoint = "#{@address}/v1/jobs?namespace=#{@namespace}"
+    session = NomadHttp.session(MAX_REPLY_BYTES, timeout: [remaining, 20].min, ssl: @ssl)
+    request = session.build_request(:post, endpoint, headers: {"X-Nomad-Token" => @token}, json: {Job: job})
+    request.on(:headers) { raise ProvisionerClient::Unconfirmed if Time.now.to_i >= lease.expires_at }
+    reply = session.request(request)
+    raise ProvisionerClient::Unconfirmed unless reply.is_a?(HTTPX::Response) && reply.status == 200
+
+    result = NomadHttp.json(reply)
+    eval_id = result["EvalID"] if result.is_a?(Hash)
+    raise ProvisionerClient::Unconfirmed unless eval_id.is_a?(String) && NAME.match?(eval_id)
+  ensure
+    reply&.close
+    session&.close
+  end
+
+  def fetch_sandbox_template(lease)
+    remaining = lease.expires_at - Time.now.to_f
+    raise ProvisionerClient::Unconfirmed unless remaining.positive?
+
+    endpoint = "#{@address}/v1/job/#{@sandbox_job}?namespace=#{@namespace}"
+    session = NomadHttp.session(MAX_JOB_BYTES, timeout: [remaining, 20].min, ssl: @ssl)
+    request = session.build_request(:get, endpoint, headers: {"X-Nomad-Token" => @token})
+    request.on(:headers) { raise ProvisionerClient::Unconfirmed if Time.now.to_i >= lease.expires_at }
+    reply = session.request(request)
+    raise ProvisionerClient::Unconfirmed unless reply.is_a?(HTTPX::Response) && reply.status == 200
+
+    template = NomadHttp.json(reply, max_nesting: 16)
+    raise ProvisionerClient::Unconfirmed unless template.is_a?(Hash)
+    template
+  ensure
+    reply&.close
+    session&.close
+  end
+
+  def build_sandbox_job(template, lease, placement)
+    job_id = "#{@sandbox_job}-#{placement}"
+    job = Marshal.load(Marshal.dump(template))
+    STRIPPED_JOB_FIELDS.each { |field| job.delete(field) }
+    job["ID"] = job_id
+    job["Name"] = job_id
+    job["Namespace"] = @namespace
+    job["Type"] = "batch"
+    meta = job["Meta"].is_a?(Hash) ? job["Meta"].dup : {}
+    job["Meta"] = meta.merge("placement" => placement)
+
+    cpu_mhz = lease.cpus * 1000
+    task_groups = job["TaskGroups"]
+    raise ProvisionerClient::Unconfirmed unless task_groups.is_a?(Array) && !task_groups.empty?
+    task_groups.each do |group|
+      tasks = group["Tasks"] if group.is_a?(Hash)
+      raise ProvisionerClient::Unconfirmed unless tasks.is_a?(Array) && !tasks.empty?
+      tasks.each do |task|
+        raise ProvisionerClient::Unconfirmed unless task.is_a?(Hash)
+        resources = task["Resources"].is_a?(Hash) ? task["Resources"] : {}
+        task["Resources"] = resources.merge(
+          "CPU" => cpu_mhz,
+          "MemoryMB" => lease.memory_mib,
+          "MemoryMaxMB" => 0
+        )
+      end
+    end
+    job
+  end
 
   def origin(address)
     uri = URI.parse(address)

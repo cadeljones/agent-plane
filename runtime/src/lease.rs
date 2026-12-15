@@ -535,7 +535,7 @@ impl Lease {
             "invalid lifetime"
         );
         ensure!(
-            (1..=4).contains(&lease.cpus) && (256..=4096).contains(&lease.memory_mib),
+            (1..=64).contains(&lease.cpus) && (256..=131_072).contains(&lease.memory_mib),
             "invalid resources"
         );
         let (owner, repo) = lease

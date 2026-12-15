@@ -68,8 +68,7 @@ class SandboxLease < SignedLease
     raise Invalid unless claims.values_at("jti", "sub").all? { |value| valid_id?(value) }
     raise Invalid unless claims["repository"].is_a?(String) && REPOSITORY.match?(claims["repository"]) &&
       !%w[. ..].include?(claims["repository"].split("/").last)
-    raise Invalid unless integer_between?(claims["cpus"], 1, 4) && integer_between?(claims["memory_mib"], 256, 4096)
-    raise Invalid if configuration.nomad? && claims.values_at("cpus", "memory_mib") != [1, 512]
+    raise Invalid unless integer_between?(claims["cpus"], 1, 64) && integer_between?(claims["memory_mib"], 256, 131_072)
 
     verify_window(claims, 3600)
   end

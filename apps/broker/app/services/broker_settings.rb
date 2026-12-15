@@ -6,8 +6,8 @@ require "uri"
 class BrokerSettings
   GITHUB_OWNER = /\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\z/
   GITHUB_REPO = /\A[A-Za-z0-9_.-]{1,100}\z/
-  CPU_RANGE = 1..4
-  MEMORY_RANGE = 256..4096
+  CPU_RANGE = 1..64
+  MEMORY_RANGE = 256..131_072
   LEASE_RANGE = 1..3600
   TOKEN = /\A[A-Za-z0-9._~+\/-]+={0,2}\z/
 

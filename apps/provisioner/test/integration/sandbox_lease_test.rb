@@ -33,7 +33,7 @@ class SandboxLeaseTest < ActiveSupport::TestCase
     invalid = {
       "aud" => ["other-host", [RUNTIME_ID]], "jti" => ["A" * 32, "123"], "sub" => ["a" * 31, "../"],
       "repository" => ["https://github.com/owner/repo", "owner/..", "owner/repo/tree"],
-      "command" => [1, "", "puts\0hi"], "cpus" => [0, 5, 1.0, "1"], "memory_mib" => [255, 4097, 512.0]
+      "command" => [1, "", "puts\0hi"], "cpus" => [0, 65, 1.0, "1"], "memory_mib" => [255, 131_073, 512.0]
     }
     invalid.each do |claim, values|
       values.each { |value| assert_raises(SandboxLease::Invalid) { verify(sign(claims.merge(claim => value))) } }
@@ -43,7 +43,8 @@ class SandboxLeaseTest < ActiveSupport::TestCase
 
     assert_equal 256, verify(sign(claims.merge("memory_mib" => 256)))["memory_mib"]
     assert_equal 4096, verify(sign(claims.merge("memory_mib" => 4096)))["memory_mib"]
-    assert_equal 4, verify(sign(claims.merge("cpus" => 4)))["cpus"]
+    assert_equal 131_072, verify(sign(claims.merge("memory_mib" => 131_072)))["memory_mib"]
+    assert_equal 64, verify(sign(claims.merge("cpus" => 64)))["cpus"]
   end
 
   test "accepts legacy commands, scoped commands and scoped snapshot builds only" do
@@ -66,7 +67,7 @@ class SandboxLeaseTest < ActiveSupport::TestCase
       build.except("snapshot"), build.merge("command" => "true"), build.merge("command" => nil),
       build.merge("workspace" => workspace), build.merge("workspace" => nil), scoped_command.merge("snapshot" => nil),
       scoped_command.merge("snapshot" => scope.merge("build" => "false")), scoped_command.merge("workspace" => workspace),
-      build.merge("cpus" => 5), build.merge("repository" => "https://github.com/owner/repo"),
+      build.merge("cpus" => 65), build.merge("repository" => "https://github.com/owner/repo"),
       build.merge("exp" => Time.now.to_i)
     ]
     invalid.each { |payload| assert_raises(SandboxLease::Invalid) { verify(sign(payload)) } }
@@ -107,7 +108,7 @@ class SandboxLeaseTest < ActiveSupport::TestCase
     [
       sign(claims(now).merge("exp" => now)),
       sign(future, key: OpenSSL::PKey.generate_key("ED25519")),
-      sign(future.merge("cpus" => 5)),
+      sign(future.merge("cpus" => 65)),
       sign(future.merge("exp" => now + 3602)),
       sign(future.merge("iat" => now + 3))
     ].each do |lease|

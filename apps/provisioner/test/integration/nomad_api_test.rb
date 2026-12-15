@@ -65,7 +65,7 @@ class NomadApiTest < ActionDispatch::IntegrationTest
       assert_response :forbidden
     end
     sandbox_profiles.each do |profile|
-      [{"cpus" => 2}, {"memory_mib" => 1024}].each do |resources|
+      [{"cpus" => 65}, {"memory_mib" => 131_073}].each do |resources|
         submit(NOMAD_SANDBOXES, sign(profile.merge(resources)))
         assert_response :forbidden
       end
@@ -75,11 +75,17 @@ class NomadApiTest < ActionDispatch::IntegrationTest
     assert_equal :wait_readable, @server.accept_nonblock(exception: false)
   end
 
-  test "forwards fixed sandbox profiles on the Nomad create path and preserves allocated responses" do
+  test "forwards template-granted sandbox profiles on the Nomad create path and preserves allocated responses" do
     configure(@socket_path, surface: "nomad")
+    resource_overrides = [
+      {"cpus" => 1, "memory_mib" => 512},
+      {"cpus" => 2, "memory_mib" => 2048},
+      {"cpus" => 8, "memory_mib" => 16_384}
+    ]
     placements = sandbox_profiles.each_with_index.map do |profile, index|
       id = (index + 3).to_s * 32
-      placement = profile.merge("jti" => id, "sub" => id)
+      resources = resource_overrides[index % resource_overrides.length]
+      placement = profile.merge(resources).merge("jti" => id, "sub" => id)
       placement["workspace"] = placement["workspace"].merge("id" => id) if placement.key?("workspace")
       [sign(placement), {sandbox_id: id, status: "running"}]
     end

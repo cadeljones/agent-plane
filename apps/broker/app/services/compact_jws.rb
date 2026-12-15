@@ -29,8 +29,8 @@ module CompactJws
     "#{input}.#{encode(key.sign(nil, input))}"
   end
 
-  def self.parse_json(json, allow_comments: true)
-    JSON.parse(json, allow_comments: allow_comments, allow_duplicate_key: false, max_nesting: 4)
+  def self.parse_json(json, allow_comments: true, max_nesting: 4)
+    JSON.parse(json, allow_comments: allow_comments, allow_duplicate_key: false, max_nesting: max_nesting)
   end
 
   def self.encode(bytes)

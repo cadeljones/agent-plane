@@ -22,12 +22,12 @@ module NomadHttp
       headers: {"Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"})
   end
 
-  def self.json(reply)
+  def self.json(reply, max_nesting: 4)
     unless /\Aapplication\/json(?:\s*;|\z)/i.match?(reply.headers["content-type"].to_s) &&
         [nil, "identity"].include?(reply.headers["content-encoding"])
       raise ProvisionerClient::Unconfirmed
     end
 
-    CompactJws.parse_json(reply.to_s, allow_comments: false)
+    CompactJws.parse_json(reply.to_s, allow_comments: false, max_nesting: max_nesting)
   end
 end
