@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/1_client.md",
-  "sourceHash": "fnv1a:6e9e0aef",
+  "sourceHash": "fnv1a:21f7f0de",
   "examples": [
     {
       "name": "Client",
