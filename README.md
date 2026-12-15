@@ -102,10 +102,10 @@ Any client (e.g., your terminal via `ap`, a Slack thread, T3 Code, or a webhook)
 
 | Layer | Built-in | Extensions & bring-your-own |
 |---|---|---|
-| **Clients** | `ap` CLI (terminal) | [`agent-plane-t3`](https://github.com/speedshop/agent-plane-t3) (T3 Code), or make your own via the [session API](spec/2_dispatcher.md) |
-| **Harnesses** | Claude Code, Pi, Codex, agy | Make your own via a [harness adapter](spec/4_harness.md#contract-and-harness-adapter-protocol) |
-| **Compute surfaces** | Local (`ap daemon`), Nomad, Kubernetes | Modal, Daytona, or make your own via the [provisioner](spec/3_provisioner.md) |
-| **Sandbox runtimes** | [`smolvm`](https://github.com/smol-machines/smolvm) (macOS & Linux KVM) | Make your own behind the [sandbox contract](spec/5_sandbox.md) |
+| **Clients** | `ap` CLI (terminal) | ssh/tmux to your usual harness, herdr, [`agent-plane-t3`](https://github.com/speedshop/agent-plane-t3) (T3 Code), or support anything you already use via the [session API](spec/2_dispatcher.md) |
+| **Harnesses** | Claude Code, Pi, Codex, agy | Adapt your own via a [harness adapter](spec/4_harness.md#contract-and-harness-adapter-protocol) |
+| **Compute surfaces** | Local (`ap daemon`), Nomad, Kubernetes | Modal, Daytona, or support anything via the [provisioner](spec/3_provisioner.md) |
+| **Sandbox runtimes** | [`smolvm`](https://github.com/smol-machines/smolvm) (macOS & Linux KVM) | Anything that can support our core [sandbox contract](spec/5_sandbox.md) |
 
 **Model routes, MCP servers, and log drains are pure configuration**—you never have to write a plugin for them. Add any model route (subscriptions, API keys, OpenRouter, or self-hosted inference), any Streamable HTTP MCP server, or any log drain (Datadog, etc.) directly in your template catalog and `access broker` config.
 
