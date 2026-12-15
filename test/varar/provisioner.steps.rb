@@ -305,7 +305,13 @@ steps(-> { {} }) do
   by_sentence.each do |sentence, ids|
     sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
       ids.each { |id| SpecRules.verify!(id) }
-      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+      if slots.empty?
+        nil
+      elsif slots.size == 1 && slots.first.is_a?(Array) && slots.first.first.is_a?(Array)
+        slots.first.drop(1)
+      else
+        slots.size == 1 ? slots.first : slots
+      end
     end
   end
 end
