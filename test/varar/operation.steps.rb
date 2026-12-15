@@ -151,6 +151,26 @@ module OperationSteps
         "apps/provisioner/test/integration/host_upgrade_test.rb"
       ],
       note: "Immutable versioned host releases with atomic current pointer preserve live CoW sandbox clones and pins across upgrades while routing new snapshot builds and launches to the upgraded release and gating GC on running pins."
+    ),
+    Rule.new(
+      id: "OP-SINGLE-MACHINE-REMOTE",
+      spec: "spec/0_operation.md#single-machine-installation",
+      sentences: [
+        "The same single-machine installation runs on a laptop, a homelab box, or a single remote Linux KVM host over a private network or tailnet—binding client and operator listeners to the private network (never `0.0.0.0` on the public internet) and upgrading via `ap upgrade`."
+      ],
+      status: :todo,
+      note: "Single-machine `ap init` covers laptop, homelab, or single remote Linux KVM host over a private network/tailnet without a separate topology."
+    ),
+    Rule.new(
+      id: "OP-SURFACE-ENROLL-UNIFORM",
+      spec: "spec/0_operation.md#enrolling-compute-surfaces",
+      sentences: [
+        "Compute surfaces are independent of where the control plane runs.",
+        "An operator enrolls any compute surface—a remote Linux KVM host, a Nomad `sandboxes` namespace, a Kubernetes namespace, or an elastic cloud provider (such as Modal, Fly, or Daytona)—uniformly via `ap surface add <surface> --stdin`.",
+        "`ap` installs and verifies the surface's plugin when external, stores its host or provider credentials strictly in the access broker's private store without writing them to the template catalog or provisioner config, and registers the surface's advertised tier (`owned` or `elastic`) and capabilities so templates can place or overflow workloads onto it."
+      ],
+      status: :todo,
+      note: "Uniform `ap surface add <surface> --stdin` enrollment decoupled from control-plane topology."
     )
   ])
 end
