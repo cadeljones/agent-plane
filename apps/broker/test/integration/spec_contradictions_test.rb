@@ -167,6 +167,17 @@ class BrokerSpecContradictionsTest < PlacementsTest
       "every brokered stand-in request must be recorded in AuditEntry"
   end
 
+  test "SealedSecret prevents accidental JSON/string serialization and only exposes via explicit block" do
+    secret = SealedSecret.new("super-secret-value")
+    assert_raises(SealedSecret::LeakError) { secret.to_s }
+    assert_raises(SealedSecret::LeakError) { secret.as_json }
+    assert_raises(SealedSecret::LeakError) { secret.to_json }
+    assert_equal "#<SealedSecret [REDACTED]>", secret.inspect
+    exposed = nil
+    secret.expose { |raw| exposed = raw }
+    assert_equal "super-secret-value", exposed
+  end
+
   # CAP-PINNED-POLICY-REVISION
   test "catalog reload does not break inference for sessions already running on a pinned policy revision" do
     src = File.read(Rails.root.join("app/models/inference_call.rb"))

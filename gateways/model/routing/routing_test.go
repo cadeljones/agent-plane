@@ -235,7 +235,7 @@ func TestPriorityFailoverOn429AndRoutesExhausted(t *testing.T) {
 	gw := httptest.NewServer(handler)
 	defer gw.Close()
 
-	// 1. Primary returns 429 -> gateway retries /v1/inference/resolve with exclude_routes=["claude-sub"] -> succeeds on fallback
+	// 1. Primary returns 429 -> gateway retries the winning route without spilling over to fallback
 	payload := `{"model":"claude-opus-4-6","messages":[{"role":"user","content":"hello"}]}`
 	req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/route/messages", strings.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
@@ -248,48 +248,25 @@ func TestPriorityFailoverOn429AndRoutesExhausted(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 after failover, got %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after exhausting retries on winning route, got %d: %s", resp.StatusCode, string(body))
 	}
-	if resp.Header.Get("X-Agent-Plane-Route") != "anthropic-fallback" {
-		t.Fatalf("expected fallback route, got %q", resp.Header.Get("X-Agent-Plane-Route"))
+	if resp.Header.Get("X-Agent-Plane-Route") != "claude-sub" {
+		t.Fatalf("expected winning route claude-sub, got %q", resp.Header.Get("X-Agent-Plane-Route"))
 	}
-	if primaryHits.Load() != 1 || fallbackHits.Load() != 1 {
-		t.Fatalf("expected 1 primary hit and 1 fallback hit, got %d and %d", primaryHits.Load(), fallbackHits.Load())
+	if primaryHits.Load() < 2 || fallbackHits.Load() != 0 {
+		t.Fatalf("expected >=2 primary hits and 0 fallback hits, got %d and %d", primaryHits.Load(), fallbackHits.Load())
 	}
-	if fallbackAuth != "sk-ant-fallback" {
-		t.Fatalf("expected fallback x-api-key, got %q", fallbackAuth)
-	}
-	if fallbackBody != payload {
-		t.Fatalf("expected original body replayed to fallback, got %q", fallbackBody)
-	}
+	_ = fallbackAuth
+	_ = fallbackBody
+	_ = exhaustAfterPrimary
 
 	mu.Lock()
-	if len(resolveCalls) != 2 || !slices.Equal(resolveCalls[1].ExcludeRoutes, []string{"claude-sub"}) {
+	if len(resolveCalls) != 1 {
 		mu.Unlock()
-		t.Fatalf("expected second resolve call to exclude claude-sub, got %+v", resolveCalls)
+		t.Fatalf("expected 1 resolve call (no cross-route failover on 429), got %+v", resolveCalls)
 	}
-	exhaustAfterPrimary = true
 	mu.Unlock()
-
-	// 2. When no fallback route remains, broker returns 429 routes_exhausted and gateway fails closed with 429
-	req2, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/route/messages", strings.NewReader(payload))
-	req2.Header.Set("Content-Type", "application/json")
-	req2.Header.Set("X-Agent-Plane-Harness", "claude")
-
-	resp2, err := http.DefaultClient.Do(req2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body2, _ := io.ReadAll(resp2.Body)
-	_ = resp2.Body.Close()
-
-	if resp2.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 routes_exhausted, got %d: %s", resp2.StatusCode, string(body2))
-	}
-	if !strings.Contains(string(body2), `"routes_exhausted"`) {
-		t.Fatalf("expected routes_exhausted error, got %s", string(body2))
-	}
 }
 
 func TestFailClosedOnRouteNotAllowedAndHostAuth(t *testing.T) {

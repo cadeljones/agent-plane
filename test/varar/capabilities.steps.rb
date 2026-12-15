@@ -787,7 +787,7 @@ module CapabilitiesSteps
         "Route preference belongs to the template: a template lists its permitted `grants.inference.routes` in explicit order, and the first route in that list serving the requested model (and permitting the harness) wins.",
         "On transient rate limits or exhaustion (`429`), the plane retries that route with exponential backoff and jitter (honoring `Retry-After`)."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/services/model_route_resolver.rb",
         "apps/broker/app/services/rate_limit_retry.rb",
