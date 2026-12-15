@@ -113,13 +113,9 @@ impl Grant {
             "invalid placement binding"
         );
         ensure!(
-            matches!(
-                (grant.harness.as_str(), grant.interface.as_str()),
-                ("pi", "tui" | "rpc")
-                    | ("claude", "tui" | "stream-json")
-                    | ("codex", "tui" | "rpc" | "stream-json")
-                    | ("agy", "tui" | "rpc" | "stream-json")
-            ) && (1..=200).contains(&grant.model_id.len())
+            crate::harness_adapter::validate_harness_interface(&grant.harness, &grant.interface)
+                .is_ok()
+                && (1..=200).contains(&grant.model_id.len())
                 && grant.model_id.bytes().all(|b| b.is_ascii_graphic())
                 && grant.cpus == 1
                 && grant.memory_mib == 1536
@@ -455,24 +451,24 @@ async fn run(
     };
     let settings = home.join("config");
     fs::create_dir(&settings)?;
-    let model_url = match grant.harness.as_str() {
-        "pi" | "codex" | "agy" => "http://127.0.0.1:18267/v1",
-        _ => "http://127.0.0.1:18267",
-    };
     let has_mcp = config.mcp_gateway_url.is_some()
         && (!identity.mcp_tokens.is_empty() || identity.mcp_token.is_some());
-    let mut session = serde_json::json!({"session_id":grant.uuid(),"sandbox":identity.tool_token.is_some(),"model_id":grant.model_id,"model_url":model_url});
-    if has_mcp && let Some(obj) = session.as_object_mut() {
-        obj.insert("mcp_url".into(), serde_json::json!("http://127.0.0.1:18268/mcp"));
-        let servers: Vec<&str> = if !identity.mcp_servers.is_empty() {
-            identity.mcp_servers.iter().map(String::as_str).collect()
-        } else {
-            identity.mcp_tokens.keys().map(String::as_str).collect()
-        };
-        if !servers.is_empty() {
-            obj.insert("mcp_servers".into(), serde_json::json!(servers));
-        }
-    }
+    let mcp_servers: Vec<String> = if !identity.mcp_servers.is_empty() {
+        identity.mcp_servers.clone()
+    } else {
+        identity.mcp_tokens.keys().cloned().collect()
+    };
+    let adapter_spec = crate::harness_adapter::build_adapter_launch_spec(
+        &grant.harness,
+        &grant.interface,
+        &grant.uuid(),
+        &grant.model_id,
+        None,
+        identity.tool_token.as_ref().map(|_| "/run/agent-plane/sandbox.sock"),
+        has_mcp.then_some("http://127.0.0.1:18268/mcp"),
+        &mcp_servers,
+    )?;
+    let session = adapter_spec.session_config_json();
     fs::write(settings.join("session.json"), serde_json::to_vec(&session)?)?;
     let permissions = fs::Permissions::from_mode(0o700);
     let relative = Path::new("jobs").join(&grant.sub);

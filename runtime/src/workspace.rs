@@ -460,7 +460,8 @@ printf '%s\n' "$new""#,
         self.manage("start", &[]).await?;
         if fresh {
             let changed = if let Some(commit) = base {
-                self.refresh(lease).await? != commit
+                let target = self.refresh(lease).await?;
+                crate::scripts::should_rerun_setup(Some(&commit), Some(&target))
             } else {
                 self.checkout(config, lease, Some(space)).await?;
                 true
@@ -975,7 +976,7 @@ pub async fn standalone(
                 }
             };
             let output = if let Some(command) = &lease.command {
-                let run_setup = !(base.is_some() && base == commit);
+                let run_setup = crate::scripts::should_rerun_setup(base.as_deref(), commit.as_deref());
                 if lease.setup_script.is_some() || lease.resume_script.is_some() {
                     if run_setup {
                         guest

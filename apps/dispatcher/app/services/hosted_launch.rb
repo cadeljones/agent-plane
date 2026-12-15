@@ -5,13 +5,8 @@ class HostedLaunch
   DEMAND_CLAIMS = (CLAIMS + %w[workspace_seconds]).sort.freeze
   OPTIONAL_CLAIMS = %w[template thinking_level].freeze
   SUSPEND_CLAIMS = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
-  INTERFACES = {
-    "pi" => %w[tui rpc].freeze,
-    "claude" => %w[tui stream-json].freeze,
-    "codex" => %w[tui rpc stream-json].freeze,
-    "agy" => %w[tui rpc stream-json].freeze
-  }.freeze
-  HARNESSES = INTERFACES.keys.freeze
+  INTERFACES = HarnessAdapterRegistry::INTERFACES
+  HARNESSES = HarnessAdapterRegistry::SUPPORTED_HARNESSES
   MODEL_ID = %r{\A[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}\z}
   PLACEMENT_FIELDS = %w[harness interface model_id sandbox_id resume_from session_id workspace_seconds].freeze
   SCOPE_FIELDS = %w[project compartment policy_revision repository].freeze
@@ -30,7 +25,8 @@ class HostedLaunch
     )
     @operation_id, @issued_at, @expires_at = claims.values_at("jti", "iat", "exp")
     harness, interface, model, seconds = claims.values_at("harness", "interface", "model_id", "lease_seconds")
-    unless INTERFACES[harness]&.include?(interface) && model.is_a?(String) && MODEL_ID.match?(model) && OperatorJws.id?(operation_id) &&
+    HarnessAdapterRegistry.require_supported!(harness)
+    unless HarnessAdapterRegistry.supports_interface?(harness, interface) && model.is_a?(String) && MODEL_ID.match?(model) && OperatorJws.id?(operation_id) &&
         claims.values_at("resume_from", "sandbox_id").all? { |value| value.nil? || OperatorJws.id?(value) } &&
         seconds.is_a?(Integer) && seconds.between?(1, 3600)
       raise OperatorJws::Invalid

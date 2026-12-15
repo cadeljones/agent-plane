@@ -50,6 +50,10 @@ class ManagedSandbox < ActiveRecord::Base
     parse_json_field(artifacts_manifest_json, [])
   end
 
+  def services
+    parse_json_field(services_json, [])
+  end
+
   def to_api_hash
     {
       "sandbox_id" => sandbox_id,
@@ -66,6 +70,8 @@ class ManagedSandbox < ActiveRecord::Base
       "features" => features,
       "resources" => resources,
       "priority" => priority,
+      "compute_surface" => compute_surface,
+      "services" => services,
       "exit_code" => exit_code,
       "artifacts" => artifacts_manifest,
       "is_default" => is_default,

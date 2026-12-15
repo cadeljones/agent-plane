@@ -42,6 +42,23 @@ class SandboxMcpService
               }
             },
             "priority" => {"type" => "string", "description" => "Optional scheduling priority."},
+            "runtime" => {"type" => "string", "description" => "Optional sandbox runtime requirement (e.g. smolvm, docker, firecracker)."},
+            "services" => {
+              "type" => "array",
+              "description" => "Optional declared background services ({name, command, ready_cmd, until}).",
+              "items" => {
+                "type" => "object",
+                "required" => %w[name command],
+                "properties" => {
+                  "name" => {"type" => "string"},
+                  "command" => {"type" => "string"},
+                  "ready_cmd" => {"type" => "string"},
+                  "until" => {"type" => "string"}
+                }
+              }
+            },
+            "snapshot_commit" => {"type" => "string", "description" => "Recorded snapshot commit SHA; setup reruns if target commit differs."},
+            "target_commit" => {"type" => "string", "description" => "Target commit SHA to compare against snapshot_commit."},
             "artifacts" => {"type" => "array", "items" => {"type" => "string"}, "description" => "Relative file globs to capture before teardown."},
             "supersede_key" => {"type" => "string", "description" => "Cancel older active sandboxes in this session with the same key."},
             "wait_seconds" => {"type" => "number", "description" => "Wait up to this many seconds for completion before returning."}
@@ -281,6 +298,7 @@ class SandboxMcpService
 
   def self.cancel_sandbox_record!(sandbox)
     cancel_process(sandbox.sandbox_id)
+    SandboxServiceManager.stop_services!(sandbox.sandbox_id)
     if sandbox.active? || sandbox.suspended?
       sandbox.update!(status: "cancelled", finished_at: Time.current, endpoint_url: nil)
     end
@@ -333,6 +351,13 @@ class SandboxMcpService
     requested_resources = args["resources"].is_a?(Hash) ? args["resources"] : {}
     enforce_resources!(requested_resources)
 
+    placement = select_compute_surface!(
+      runtime: args["runtime"].presence || @grant["runtime"].presence,
+      resources: requested_resources,
+      features: requested_features
+    )
+    selected_surface = placement[:surface]
+
     supersede_key = args["supersede_key"].presence&.to_s
     if supersede_key
       ManagedSandbox.where(
@@ -365,6 +390,26 @@ class SandboxMcpService
 
     git_ref = prepare_workspace!(workspace_dir, requested_ref: args["ref"], mode: mode)
     artifacts_globs = Array(args["artifacts"]).map(&:to_s).reject(&:empty?)
+    declared_services = args["services"].is_a?(Array) ? args["services"] : @grant["services"]
+
+    setup_rerun = maybe_rerun_setup!(
+      workspace_dir: workspace_dir,
+      snapshot_commit: args["snapshot_commit"].presence || @grant["snapshot_commit"].presence,
+      target_commit: args["target_commit"].presence || @grant["target_commit"].presence
+    )
+
+    started_services = begin
+      SandboxServiceManager.start_services!(
+        sandbox_id: sandbox_id,
+        workspace_dir: workspace_dir,
+        declared_services: declared_services
+      )
+    rescue SandboxServiceManager::ServiceError => e
+      FileUtils.rm_rf(workspace_dir)
+      raise ToolError.new("service_startup_failed", e.message)
+    end
+
+    run_resume_script!(workspace_dir)
 
     if mode == "interactive"
       sandbox = ManagedSandbox.create!(
@@ -382,6 +427,8 @@ class SandboxMcpService
         features_json: JSON.generate(requested_features),
         resources_json: JSON.generate(requested_resources),
         priority: args["priority"].presence&.to_s,
+        compute_surface: selected_surface.id,
+        services_json: JSON.generate(Array(declared_services)),
         artifacts_globs_json: JSON.generate(artifacts_globs),
         workspace_dir: workspace_dir,
         endpoint_url: "sandbox://#{sandbox_id}",
@@ -389,7 +436,10 @@ class SandboxMcpService
         started_at: Time.current,
         last_activity_at: Time.current
       )
-      return sandbox.to_api_hash
+      return sandbox.to_api_hash.merge(
+        "setup_rerun" => setup_rerun,
+        "running_services" => started_services
+      )
     end
 
     sandbox = ManagedSandbox.create!(
@@ -407,6 +457,8 @@ class SandboxMcpService
       features_json: JSON.generate(requested_features),
       resources_json: JSON.generate(requested_resources),
       priority: args["priority"].presence&.to_s,
+      compute_surface: selected_surface.id,
+      services_json: JSON.generate(Array(declared_services)),
       artifacts_globs_json: JSON.generate(artifacts_globs),
       workspace_dir: workspace_dir,
       is_default: false,
@@ -426,7 +478,10 @@ class SandboxMcpService
       end
     end
 
-    ManagedSandbox.uncached { sandbox.reload }.to_api_hash
+    ManagedSandbox.uncached { sandbox.reload }.to_api_hash.merge(
+      "setup_rerun" => setup_rerun,
+      "running_services" => started_services
+    )
   end
 
   def list_sandboxes(args)
@@ -674,6 +729,73 @@ class SandboxMcpService
     end
   end
 
+  def select_compute_surface!(runtime:, resources:, features:)
+    required_surfaces = Array(@grant["compute_surfaces"] || @grant["required_surfaces"]).map(&:to_s).reject(&:empty?)
+    preferred_surfaces = Array(@grant["preferred_surfaces"]).map(&:to_s).reject(&:empty?)
+    SurfacePlacementService.new.place!(
+      workload: "sandbox",
+      runtime: runtime,
+      resources: resources,
+      features: features,
+      os: @grant["os"],
+      arch: @grant["arch"],
+      required_surfaces: required_surfaces,
+      preferred_surfaces: preferred_surfaces
+    )
+  rescue SurfacePlacementService::NoQualifyingSurfaceError => e
+    raise ToolError.new("no_qualifying_surface", e.message)
+  end
+
+  def maybe_rerun_setup!(workspace_dir:, snapshot_commit:, target_commit:)
+    effective_target = target_commit.presence || resolve_head_commit(workspace_dir)
+    if snapshot_commit.present? && effective_target.present? && snapshot_commit.to_s == effective_target.to_s
+      return false
+    end
+
+    run_workspace_hook!(
+      workspace_dir: workspace_dir,
+      relative_path: File.join(".agents", "setup"),
+      fallback_script: @grant["setup_script"],
+      phase: "setup"
+    )
+  end
+
+  def run_resume_script!(workspace_dir)
+    run_workspace_hook!(
+      workspace_dir: workspace_dir,
+      relative_path: File.join(".agents", "resume"),
+      fallback_script: @grant["resume_script"],
+      phase: "resume"
+    )
+  end
+
+  def run_workspace_hook!(workspace_dir:, relative_path:, fallback_script:, phase:)
+    repo_script = File.join(workspace_dir, relative_path)
+    if File.file?(repo_script)
+      output, status = Open3.capture2e("/bin/sh", repo_script, chdir: workspace_dir)
+      raise ToolError.new("#{phase}_failed", "#{phase} script failed (exit #{status.exitstatus}): #{output.strip}") unless status.success?
+      return true
+    end
+
+    if fallback_script.is_a?(String) && !fallback_script.strip.empty?
+      output, status = Open3.capture2e("/bin/sh", "-e", chdir: workspace_dir, stdin_data: fallback_script)
+      raise ToolError.new("#{phase}_failed", "#{phase} fallback script failed (exit #{status.exitstatus}): #{output.strip}") unless status.success?
+      return true
+    end
+
+    false
+  end
+
+  def resolve_head_commit(workspace_dir)
+    out, status = Open3.capture2("git", "-C", workspace_dir, "rev-parse", "--verify", "HEAD", err: File::NULL)
+    return nil unless status.success?
+
+    sha = out.strip
+    sha.empty? ? nil : sha
+  rescue SystemCallError
+    nil
+  end
+
   def prepare_workspace!(workspace_dir, requested_ref:, mode:)
     if requested_ref.present?
       ref = requested_ref.to_s
@@ -776,6 +898,7 @@ class SandboxMcpService
         end
       ensure
         self.class.unregister_process(sandbox_id)
+        SandboxServiceManager.stop_services!(sandbox_id)
         FileUtils.rm_rf(workspace_dir) if workspace_dir.present? && Dir.exist?(workspace_dir)
       end
     end

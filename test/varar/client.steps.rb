@@ -65,9 +65,15 @@ module ClientSteps
         "A harness is supported when it has a harness adapter.",
         "Only a supported harness can run a session."
       ],
-      status: :someday,
+      status: :implemented,
+      files: [
+        "apps/dispatcher/app/services/harness_adapter_registry.rb",
+        "apps/dispatcher/app/services/hosted_launch.rb",
+        "apps/dispatcher/test/integration/harness_adapter_registry_test.rb",
+        "harnesses/adapter/registry.mjs"
+      ],
       tags: [:every_harness],
-      note: "Needs uniform harness adapter registry gating all sessions."
+      note: "HarnessAdapterRegistry authoritatively registers supported harnesses (pi, claude, codex, agy) and gates all session launches in HostedLaunch, rejecting unsupported harnesses with 422."
     ),
     Rule.new(
       id: "CLI-COMMON-SESSION-OPS",

@@ -3,6 +3,8 @@ Rails.application.routes.draw do
   post "/mcp/sandbox", to: "sandbox_mcp#handle", format: false
 
   scope "/v1", format: false do
+    get "surfaces", to: "surfaces#index"
+    post "surfaces/place", to: "surfaces#place"
     post "nomad/sandboxes", to: "sandboxes#create", defaults: {surface: "nomad"}
     post "nomad/harnesses", to: "harnesses#create", defaults: {surface: "nomad"}
     post "sandboxes/:id/:operation", to: "sandboxes#lifecycle", constraints: {id: /[0-9a-f]{32}/, operation: /suspend|archive/}

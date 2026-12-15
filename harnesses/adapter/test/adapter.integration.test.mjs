@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { materializeHarnessConfig, SUPPORTED_HARNESSES } from '../config_layout.mjs';
+import { getHarnessAdapter, isSupportedHarness, loadHarnessRegistry } from '../registry.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIN_PATH = resolve(__dirname, '../bin/ap-adapter.mjs');
@@ -797,4 +798,26 @@ test('materializeHarnessConfig: without sandbox grant, omits sandbox MCP config 
       assert.equal(existsSync(join(manifest.skillsDir, 'sandbox-compute')), false, `${harness}: sandbox-compute skill must not exist without sandbox grant`);
     });
   }
+});
+
+test('loadHarnessRegistry: validates uniform outside-sandbox adapter manifests for pi, claude, codex, and agy', () => {
+  const registry = loadHarnessRegistry();
+  assert.deepEqual(Object.keys(registry), ['pi', 'claude', 'codex', 'agy']);
+
+  for (const harness of SUPPORTED_HARNESSES) {
+    assert.equal(isSupportedHarness(harness), true);
+    const adapter = getHarnessAdapter(harness);
+    assert.ok(adapter);
+    assert.equal(adapter.harness, harness);
+    assert.equal(adapter.adapter_protocol, 'ap-adapter-v1');
+    assert.equal(adapter.runs_outside_sandbox, true);
+    assert.equal(adapter.local_execution_disabled, true);
+    assert.equal(adapter.sandbox_optional, true);
+    assert.ok(adapter.supported_interfaces.length > 0);
+    assert.equal(existsSync(join(adapter.directory, adapter.dockerfile)), true);
+    assert.equal(existsSync(join(adapter.directory, adapter.launcher)), true);
+  }
+
+  assert.equal(isSupportedHarness('unsupported-harness'), false);
+  assert.equal(getHarnessAdapter('unsupported-harness'), null);
 });

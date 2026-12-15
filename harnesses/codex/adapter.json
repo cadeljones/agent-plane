@@ -1,0 +1,13 @@
+{
+  "harness": "codex",
+  "display_name": "Codex",
+  "adapter_protocol": "ap-adapter-v1",
+  "runs_outside_sandbox": true,
+  "local_execution_disabled": true,
+  "sandbox_optional": true,
+  "dockerfile": "Dockerfile",
+  "launcher": "launch.mjs",
+  "guest_entrypoint": "/app/launch.mjs",
+  "supported_interfaces": ["tui", "rpc", "stream-json"],
+  "default_model_path": "/v1"
+}
