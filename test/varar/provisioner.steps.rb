@@ -72,9 +72,15 @@ module ProvisionerSteps
         "For leased work the provisioner checks the lease before starting or waking, places only within its constraints and stops work at expiry unless renewed.",
         "It reports failure, suspension and termination for release."
       ],
-      status: :implemented,
-      files: ["apps/provisioner/app/services/signed_lease.rb", "apps/provisioner/app/services/sandbox_lease.rb", "apps/provisioner/app/services/harness_lease.rb", "runtime/src/lease.rs"],
-      note: "Provisioner and runtime independently verify Broker Ed25519 leases and enforce expiry and cancellation."
+      status: :failing,
+      files: [
+        "apps/provisioner/app/services/signed_lease.rb",
+        "apps/provisioner/app/services/sandbox_lease.rb",
+        "apps/provisioner/app/services/harness_lease.rb",
+        "runtime/src/lease.rs",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: ManagedSandboxesController#wake wakes a suspended ManagedSandbox without verifying a signed broker compute lease."
     ),
     Rule.new(
       id: "PROV-SUSPEND-WAKE-LIFECYCLE",

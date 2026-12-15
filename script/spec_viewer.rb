@@ -111,6 +111,7 @@ docs = DOC_ORDER.map do |rel|
     rules: doc_rules,
     counts: {
       implemented: doc_rules.count { |r| r[:status] == "implemented" },
+      failing: doc_rules.count { |r| r[:status] == "failing" },
       todo: doc_rules.count { |r| r[:status] == "todo" },
       someday: doc_rules.count { |r| r[:status] == "someday" },
       every_harness: doc_rules.count { |r| r[:tags].include?("every_harness") }
@@ -122,6 +123,7 @@ all_rules = SpecRules.all_rules.values
 summary = {
   total: all_rules.size,
   implemented: all_rules.count { |r| r.status == :implemented },
+  failing: all_rules.count { |r| r.status == :failing },
   todo: all_rules.count { |r| r.status == :todo },
   someday: all_rules.count { |r| r.status == :someday },
   every_harness: all_rules.count { |r| r.tags.include?(:every_harness) }
@@ -148,6 +150,8 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         --muted: #8b95a7;
         --impl-bg: rgba(34, 197, 94, 0.16);
         --impl-bd: #22c55e;
+        --failing-bg: rgba(239, 68, 68, 0.18);
+        --failing-bd: #ef4444;
         --todo-bg: rgba(245, 158, 11, 0.16);
         --todo-bd: #f59e0b;
         --someday-bg: rgba(148, 163, 184, 0.14);
@@ -235,6 +239,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
       .stat strong { display: block; font-size: 16px; }
       .stat span { font-size: 11px; color: var(--muted); }
       .stat.impl strong { color: var(--impl-bd); }
+      .stat.failing strong { color: var(--failing-bd); }
       .stat.todo strong { color: var(--todo-bd); }
       .stat.someday strong { color: var(--someday-bd); }
       .filters {
@@ -320,6 +325,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         transition: opacity 0.15s, outline 0.15s;
       }
       .oath.implemented { background: var(--impl-bg); border-bottom-color: var(--impl-bd); }
+      .oath.failing { background: var(--failing-bg); border-bottom-color: var(--failing-bd); }
       .oath.todo { background: var(--todo-bg); border-bottom-color: var(--todo-bd); }
       .oath.someday { background: var(--someday-bg); border-bottom-color: var(--someday-bd); color: var(--muted); }
       .oath.selected { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -359,6 +365,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         text-transform: uppercase;
       }
       .badge.implemented { background: var(--impl-bg); color: var(--impl-bd); }
+      .badge.failing { background: var(--failing-bg); color: var(--failing-bd); }
       .badge.todo { background: var(--todo-bg); color: var(--todo-bd); }
       .badge.someday { background: var(--someday-bg); color: #cbd5e1; }
       .badge.tag { background: rgba(96, 165, 250, 0.15); color: var(--accent); text-transform: none; }
@@ -491,7 +498,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
 
       function matchesFilter(r) {
         if (!activeFilter) return true;
-        if (["implemented", "todo", "someday"].includes(activeFilter)) return r.status === activeFilter;
+        if (["implemented", "failing", "todo", "someday"].includes(activeFilter)) return r.status === activeFilter;
         return r.tags.includes(activeFilter);
       }
 
@@ -621,6 +628,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
 
       const FILTER_LABELS = {
         implemented: "Implemented",
+        failing: "Failing",
         todo: "Todo",
         someday: "Someday",
         every_harness: "@every-harness"
@@ -629,6 +637,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
       function renderFilters() {
         const opts = [
           ["implemented", `Implemented (${DATA.summary.implemented})`],
+          ["failing", `Failing (${DATA.summary.failing})`],
           ["todo", `Todo (${DATA.summary.todo})`],
           ["someday", `Someday (${DATA.summary.someday})`],
           ["every_harness", `@every-harness (${DATA.summary.every_harness})`]
@@ -651,10 +660,11 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         document.getElementById("nav").innerHTML = DATA.docs.map(d => {
           const total = d.rules.length;
           const done = d.counts.implemented;
+          const failBadge = d.counts.failing > 0 ? ` <span style="color:var(--failing-bd)">(${d.counts.failing}!)</span>` : "";
           const active = !activeFilter && d.path === activeDoc ? "active" : "";
           return `<a href="#" class="${active}" data-doc="${esc(d.path)}">
             <span>${esc(d.title)}</span>
-            <span class="mini">${done}/${total}</span>
+            <span class="mini">${done}/${total}${failBadge}</span>
           </a>`;
         }).join("");
         document.querySelectorAll("#nav a").forEach(a => {
@@ -921,7 +931,7 @@ html = <<~'HTML'.sub("__PAYLOAD_JSON__") { payload_json }
         document.getElementById("content").innerHTML = `
           <div class="doc-header">
             <span class="doc-path">${esc(doc.path)}</span>
-            <span class="doc-path">${doc.counts.implemented} done · ${doc.counts.todo} todo · ${doc.counts.someday} someday</span>
+            <span class="doc-path">${doc.counts.implemented} done · ${doc.counts.failing} failing · ${doc.counts.todo} todo · ${doc.counts.someday} someday</span>
           </div>
           ${renderMarkdown(doc.markdown, doc.rules)}
         `;
@@ -948,4 +958,4 @@ HTML
 
 FileUtils.mkdir_p(File.dirname(OUT_PATH))
 File.write(OUT_PATH, html)
-puts "Wrote #{OUT_PATH} (#{summary[:implemented]} implemented, #{summary[:todo]} todo, #{summary[:someday]} someday)"
+puts "Wrote #{OUT_PATH} (#{summary[:implemented]} implemented, #{summary[:failing]} failing, #{summary[:todo]} todo, #{summary[:someday]} someday)"

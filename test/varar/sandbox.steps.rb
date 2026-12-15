@@ -95,9 +95,14 @@ module SandboxSteps
       sentences: [
         "Every runtime keeps a sandbox out of other sandboxes' filesystems and processes (including other sandboxes belonging to the same session), out of every harness host, and out of the compute surface's own files and credentials."
       ],
-      status: :implemented,
-      files: ["runtime/src/machine.rs", "runtime/src/harness/docker.rs", "harnesses/guest/src/container.rs"],
-      note: "Each sandbox runs in its own smolvm microVM isolated from other sandboxes, harnesses, and host files."
+      status: :failing,
+      files: [
+        "runtime/src/machine.rs",
+        "runtime/src/harness/docker.rs",
+        "harnesses/guest/src/container.rs",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Provisioner MCP sandbox tools execute commands and workspace scripts directly via /bin/sh -c on the Provisioner host with no VM/container isolation."
     ),
     Rule.new(
       id: "SANDBOX-DISABLE-OUTBOUND-NETWORK",
@@ -140,9 +145,13 @@ module SandboxSteps
         "It accepts calls only from its session's identity (or broker-authorized sandbox capability token).",
         "A sandbox cannot call the harness, the dispatcher, or the gateways, and it cannot read the harness's context."
       ],
-      status: :implemented,
-      files: ["runtime/src/workspace.rs", "runtime/src/tool.py"],
-      note: "Harnesses invoke workspace commands and file ops exclusively through the authenticated sandbox endpoint."
+      status: :failing,
+      files: [
+        "runtime/src/workspace.rs",
+        "runtime/src/tool.py",
+        "apps/provisioner/test/integration/spec_contradictions_test.rb"
+      ],
+      note: "CONTRADICTION: Provisioner SandboxCapabilityToken falls back to hardcoded 'dev-sandbox-capability-secret' when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset."
     ),
     Rule.new(
       id: "SANDBOX-ARTIFACT-RETURN",

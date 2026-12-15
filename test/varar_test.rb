@@ -25,6 +25,11 @@ class SpecRulesIntegrityTest < Minitest::Test
           "Rule #{rule.id} sentence not found verbatim in #{rel_path}:\n  #{sentence}"
       end
 
+      if rule.status == :failing
+        assert rule.files.any? { |entry| entry.include?("test") },
+          "Failing rule #{rule.id} must link at least one regression test file in files:"
+      end
+
       rule.files.each do |entry|
         impl_path, range = entry.split("#", 2)
         full_impl = File.join(ROOT, impl_path)

@@ -162,10 +162,15 @@ module ClientSteps
       sentences: [
         "`ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell."
       ],
-      status: :implemented,
-      files: ["ap/src/ergonomics.rs", "ap/src/client.rs"],
+      status: :failing,
+      files: [
+        "ap/src/ergonomics.rs",
+        "ap/src/client.rs",
+        "ap/tests/spec_contradictions.rs",
+        "apps/dispatcher/test/integration/spec_contradictions_test.rb"
+      ],
       tags: [:every_harness],
-      note: "Needs transparent CLI argument, `--continue`, stdio, and exit-status forwarding in `ap <harness>`."
+      note: "CONTRADICTION: Dispatcher HostedLaunch rejects forwarded 'args' with HTTP 400, and `ap <harness> --continue` ignores the current project."
     ),
     Rule.new(
       id: "CLI-LOCAL-DEFAULTS-TRUST",

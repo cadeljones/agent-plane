@@ -81,7 +81,7 @@ run = "(cd harnesses/pi && node --test sandbox.test.mjs)"
 
 [tasks."test:adapter"]
 description = "Run harness adapter integration tests"
-run = "node --test harnesses/adapter/test/adapter.integration.test.mjs"
+run = "node --test harnesses/adapter/test/*.test.mjs"
 
 [tasks."test:e2e"]
 description = "Run localhost control-plane, Story A, Self-Hosting, and Client Cutover E2E suites"
