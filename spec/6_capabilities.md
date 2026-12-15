@@ -151,7 +151,7 @@ The model gateway holds no provider credential or subscription login. It reaches
 
 ### Model route types and `allowed_harnesses`
 
-Each model route declares its `inference_provider`, `billing` (`api_key` or `subscription`), `tags` (such as `usa-no-train`), and `allowed_harnesses`—without global priority weights:
+Operators define model routes in the catalog (inline or via `$include`), declaring each route's `inference_provider`, `billing` (`api_key`, `subscription`, or `self_hosted`), `tags` (such as `usa-no-train` or `hipaa-baa`), and `allowed_harnesses`:
 
 - **API-key routes:** open to any harness through the model gateway with protocol translation and live model discovery.
 - **Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress.
@@ -160,10 +160,10 @@ Each model route declares its `inference_provider`, `billing` (`api_key` or `sub
 
 ### Template composition, Starlark rules, and dynamic model discovery
 
-Templates share a single YAML schema; any block (such as `grants.inference`, `grants.sandbox`, or `grants.mcp`) may stay inline or be extracted into a reusable file via `$include` (or `extends`) without introducing separate mandatory config schemas.
+Templates share a single YAML schema; any block (such as `grants.inference`, `grants.sandbox`, or `grants.mcp`) may stay inline or be extracted into a reusable file via `$include` (or `extends`).
 
-Operators enforce arbitrary static template guardrails and runtime model filters using hermetic, zero-I/O **Starlark** rules executed in a sandboxed evaluator (never unsandboxed code inside the access broker). Static template rules (`check_template`) run on catalog load, CI, `ap catalog check`, `propose_catalog_change` dry-runs, and session launch, failing closed with the violating rule and field—replacing hardcoded `inference_policies` or bespoke compartment checks.
+Operators enforce static template guardrails and runtime model filters using hermetic, zero-I/O **Starlark** rules executed in a sandboxed evaluator. Static template rules (`check_template`) run on catalog load, CI, `ap catalog check`, `propose_catalog_change` dry-runs, and session launch, failing closed with the violating rule and field.
 
-Route preference belongs to the template, not the route: a template lists its permitted `grants.inference.routes` in explicit order, and the first route in that list serving the requested model (and permitting the harness) wins. On transient rate limits or exhaustion (`429`), the plane retries that route with exponential backoff and jitter (honoring `Retry-After`) rather than silently spilling onto another route; automatic cross-route fallback is deferred.
+Route preference belongs to the template: a template lists its permitted `grants.inference.routes` in explicit order, and the first route in that list serving the requested model (and permitting the harness) wins. On transient rate limits or exhaustion (`429`), the plane retries that route with exponential backoff and jitter (honoring `Retry-After`).
 
-Neither harnesses nor GUI clients ship a hardcoded model list. The dispatcher discovers available models dynamically from the model gateway (for API-key and ChatGPT routes) combined with configured first-party route metadata (for `claude` and `agy`) and `models.dev` metadata (reasoning effort levels, context limits, modalities, release dates, pricing), then applies the template's Starlark `filter_models` rules. `ap models preview <template>` live-resolves a template against the gateway and shows the exact models and winning routes available right now.
+Neither harnesses nor GUI clients ship a hardcoded model list. The dispatcher discovers live model IDs dynamically from the model gateway (combined with configured first-party route metadata for `claude` and `agy`), optionally enriches them with cached `models.dev` metadata (reasoning effort levels, context limits, modalities, release dates, pricing) without hiding newly released models absent from `models.dev`, and applies the template's Starlark `filter_models` rules. `ap models preview <template>` live-resolves a template against the gateway and shows the exact models and winning routes available right now.
