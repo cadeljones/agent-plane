@@ -9,12 +9,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { bootstrapState, DEFAULT_STATE_DIR } from "./bootstrap.mjs";
+import { startKvmRuntime } from "./lib/kvm_runtime.mjs";
 import { DEFAULT_OATHS_LOG, DEFAULT_OATHS_OUT, finalizeOathResults } from "./lib/oaths.mjs";
 import { startLocalStack } from "./local_stack.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const COMPOSE_FILE = path.join(__dirname, "docker-compose.yml");
+const COMPOSE_KVM_FILE = path.join(__dirname, "docker-compose.kvm.yml");
 const SCENARIOS_DIR = path.join(__dirname, "scenarios");
 
 function dockerAvailable() {
@@ -90,23 +92,43 @@ async function main() {
   ensureApBinary();
 
   const supervisor = (process.env.AP_E2E_SUPERVISOR || (dockerAvailable() ? "docker" : "local")).toLowerCase();
+  const kvmEnabled = process.env.AP_E2E_KVM === "1";
   let cleanup = async () => {};
+  let kvmRuntime = null;
+  let composeArgs = null;
   let extraEnv = {
     AP_E2E_TARGET: "ephemeral",
     AP_BLACKBOX_OATHS_LOG: oathsLog,
     AP_BLACKBOX_DOCKER: supervisor === "docker" ? "1" : "0",
+    ...(kvmEnabled ? { AP_E2E_KVM: "1" } : {}),
   };
 
   try {
     if (supervisor === "docker") {
-      console.log("[blackbox] bootstrapping ephemeral keys & config for Docker Compose stack...");
-      const stack = bootstrapState({ stateDir, mode: "ephemeral-docker" });
+      console.log(
+        `[blackbox] bootstrapping ephemeral keys & config for Docker Compose stack${kvmEnabled ? " (KVM + smolvm)" : ""}...`
+      );
+      const stack = bootstrapState({ stateDir, mode: kvmEnabled ? "ephemeral-kvm" : "ephemeral-docker" });
       const envFile = path.join(stateDir, "env");
       const projectName = process.env.AP_BLACKBOX_COMPOSE_PROJECT || "ap-blackbox";
       extraEnv.AP_BLACKBOX_COMPOSE_PROJECT = projectName;
       extraEnv.AP_BLACKBOX_COMPOSE_ENV = envFile;
 
-      const composeArgs = ["--project-name", projectName, "--env-file", envFile, "-f", COMPOSE_FILE];
+      if (kvmEnabled) {
+        kvmRuntime = await startKvmRuntime({ stateDir, stack });
+        fs.appendFileSync(envFile, `AP_BLACKBOX_KVM_SOCKETS_DIR=${kvmRuntime.kvmSocketsDir}\n`, "utf8");
+        extraEnv.AP_BLACKBOX_RUNTIME_DIR = kvmRuntime.runtimeDir;
+      }
+
+      composeArgs = [
+        "--project-name",
+        projectName,
+        "--env-file",
+        envFile,
+        "-f",
+        COMPOSE_FILE,
+        ...(kvmEnabled ? ["-f", COMPOSE_KVM_FILE] : []),
+      ];
       cleanup = async () => {
         if (process.env.AP_BLACKBOX_KEEP_STACK === "1") {
           console.log("[blackbox] AP_BLACKBOX_KEEP_STACK=1 set; leaving Docker Compose stack running.");
@@ -117,6 +139,10 @@ async function main() {
           cwd: REPO_ROOT,
           stdio: "inherit",
         });
+        if (kvmRuntime) {
+          console.log("[blackbox] stopping real ap-runtime...");
+          await kvmRuntime.stop();
+        }
         fs.rmSync(stateDir, { recursive: true, force: true });
       };
 
@@ -150,7 +176,10 @@ async function main() {
       console.log("[blackbox] local stack healthy! Running parallel black-box scenarios...");
     }
 
-    const parallelScenarios = scenarios.filter((s) => !path.basename(s).startsWith("07_"));
+    const parallelScenarios = scenarios.filter(
+      (s) => !path.basename(s).startsWith("07_") && !path.basename(s).startsWith("08_")
+    );
+    const kvmScenarios = scenarios.filter((s) => path.basename(s).startsWith("08_"));
     const chaosScenarios = scenarios.filter((s) => path.basename(s).startsWith("07_"));
 
     const testRun = spawnSync(
@@ -164,8 +193,23 @@ async function main() {
     );
 
     let finalStatus = testRun.status ?? 1;
+    if (finalStatus === 0 && kvmScenarios.length > 0) {
+      console.log(
+        `[blackbox] parallel scenarios passed; running KVM/smolvm scenario${kvmEnabled ? " (real microVMs)" : " (skipping - AP_E2E_KVM!=1)"}...`
+      );
+      const kvmRun = spawnSync(
+        process.execPath,
+        ["--test", ...kvmScenarios],
+        {
+          cwd: REPO_ROOT,
+          env: { ...process.env, ...extraEnv },
+          stdio: "inherit",
+        }
+      );
+      finalStatus = kvmRun.status ?? 1;
+    }
     if (finalStatus === 0 && chaosScenarios.length > 0) {
-      console.log("[blackbox] parallel scenarios passed; running deploy chaos scenario...");
+      console.log("[blackbox] running deploy chaos scenario...");
       const chaosRun = spawnSync(
         process.execPath,
         ["--test", ...chaosScenarios],
@@ -184,19 +228,15 @@ async function main() {
     );
 
     if (finalStatus !== 0) {
-      if (supervisor === "docker") {
-        const composeArgs = [
-          "--project-name",
-          extraEnv.AP_BLACKBOX_COMPOSE_PROJECT,
-          "--env-file",
-          extraEnv.AP_BLACKBOX_COMPOSE_ENV,
-          "-f",
-          COMPOSE_FILE,
-        ];
+      if (supervisor === "docker" && composeArgs) {
         spawnSync("docker", ["compose", ...composeArgs, "logs", "--tail=40"], {
           cwd: REPO_ROOT,
           stdio: "inherit",
         });
+      }
+      if (kvmRuntime && fs.existsSync(kvmRuntime.logFile)) {
+        console.log("[blackbox] ap-runtime.log tail:");
+        console.log(fs.readFileSync(kvmRuntime.logFile, "utf8").slice(-8000));
       }
       process.exitCode = finalStatus;
     }

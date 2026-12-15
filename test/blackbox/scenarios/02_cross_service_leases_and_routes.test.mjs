@@ -79,11 +79,21 @@ describe("02: Cross-service Broker <-> Provisioner dynamic 2GiB leases and order
       assert.equal(nomadRes.json.sandbox_id, nomadSandboxId);
       assert.equal(nomadRes.json.status, "running");
 
-      // Verify fake runtime actually received both 2048 MiB leases (direct + nomad surface).
+      // Verify runtime actually received both 2048 MiB leases (direct + nomad surface).
       const stats = (await httpRequest(`${target.urls.vcr}/__vcr/stats`)).json;
-      const directLease = stats.runtime_leases.find((l) => l.sub === brokerSandboxId);
       const nomadLeaseRec = stats.runtime_leases.find((l) => l.sub === nomadSandboxId);
-      assert.equal(directLease?.memory_mib, 2048, `expected direct runtime lease 2048 MiB, got ${JSON.stringify(directLease)}`);
+      if (process.env.AP_E2E_KVM === "1") {
+        // Direct provisioner is connected to real ap-runtime + smolvm in KVM mode;
+        // verify Broker can inspect the real sandbox placement.
+        const showRes = await httpRequest(`${target.urls.broker}/v1/sandboxes/${brokerSandboxId}`, {
+          headers: { Authorization: `Bearer ${target.tokens.dispatcher}` },
+        });
+        assert.equal(showRes.status, 200, `Broker GET /v1/sandboxes/${brokerSandboxId} failed: ${showRes.text}`);
+        assert.equal(showRes.json.sandbox_id, brokerSandboxId);
+      } else {
+        const directLease = stats.runtime_leases.find((l) => l.sub === brokerSandboxId);
+        assert.equal(directLease?.memory_mib, 2048, `expected direct runtime lease 2048 MiB, got ${JSON.stringify(directLease)}`);
+      }
       assert.equal(nomadLeaseRec?.memory_mib, 2048, `expected nomad runtime lease 2048 MiB, got ${JSON.stringify(nomadLeaseRec)}`);
       assert.equal(nomadLeaseRec?.surface, "nomad");
     });

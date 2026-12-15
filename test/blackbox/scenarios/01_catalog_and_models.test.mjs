@@ -24,9 +24,12 @@ describe("01: Catalog composition, Starlark rules, and models.dev enrichment", (
       ["CAP-TEMPLATE-COMPOSITION-AND-STARLARK-RULES", "CAP-DYNAMIC-MODEL-DISCOVERY"],
       SCENARIO,
       async () => {
-        const modelsRes = await httpRequest(`${target.urls.dispatcher}/v1/models?project=strict-app`, {
-          headers: authHeaders,
-        });
+        const modelsRes = await httpRequest(
+          `${target.urls.dispatcher}/v1/models?project=${encodeURIComponent(target.isLive ? target.project : "strict-app")}`,
+          {
+            headers: authHeaders,
+          }
+        );
         assert.equal(modelsRes.status, 200, `GET /v1/models failed: ${modelsRes.text}`);
         assert.ok(Array.isArray(modelsRes.json?.models), "expected models array");
 
