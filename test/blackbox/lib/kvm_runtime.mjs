@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -184,7 +185,8 @@ export async function startKvmRuntime({ stateDir, stack }) {
   const runtimeBin = ensureRuntimeBinary();
   const smolvmBin = findSmolvmBinary();
 
-  const runtimeDir = path.join(stateDir, "ap-runtime");
+  // Keep runtimeDir under /tmp so <runtimeDir>/tools/<32-hex> stays well under Linux's 108-byte sun_path limit.
+  const runtimeDir = path.join(os.tmpdir(), `ap-kvm-${process.pid}`);
   fs.rmSync(runtimeDir, { recursive: true, force: true });
   fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(runtimeDir, 0o700);
@@ -296,6 +298,7 @@ export async function startKvmRuntime({ stateDir, stack }) {
         }
       };
       makeWritable(runtimeDir);
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
     },
   };
 }
