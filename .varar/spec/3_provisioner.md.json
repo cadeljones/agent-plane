@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/3_provisioner.md",
-  "sourceHash": "fnv1a:01e9223e",
+  "sourceHash": "fnv1a:36569bc3",
   "examples": [
     {
       "name": "Provisioner",
@@ -59,6 +59,14 @@
         61,
         62,
         64
+      ]
+    },
+    {
+      "name": "Compute surface contract",
+      "status": "passed",
+      "lines": [
+        68,
+        85
       ]
     }
   ]

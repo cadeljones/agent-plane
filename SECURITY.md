@@ -36,7 +36,7 @@ Deciding an access request also trusts:
 
 Notification services only say that a request is waiting. They are trusted with nothing but its metadata.
 
-The broker verifies launch authority and policy independently of the dispatcher. Catalog reviewers are trusted to choose policy within operator-set compartment ceilings, not to change those ceilings. The following components are assumed compromisable: the dispatcher, the provisioner, the MCP, model and preview gateways, harness hosts, sandboxes and the compute surfaces that run them.
+The broker verifies launch authority and policy independently of the dispatcher. Catalog reviewers are trusted to choose policy within operator-set compartment ceilings, not to change those ceilings. The following components are assumed compromisable: the dispatcher, the provisioner, the MCP, model and preview gateways, harness hosts, sandboxes and the compute surfaces that run them. Out-of-process compute surface plugins run inside the untrusted provisioner boundary; they never access the access broker's store and receive only per-operation credentials sealed to that operation.
 
 A harness is trusted to carry out the agent's requests only as tool calls, and to keep its identity out of the sandbox. A harness that does not, through a malicious release or a bug, can do whatever its session's grants allow, and no more.
 

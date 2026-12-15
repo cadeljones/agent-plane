@@ -62,3 +62,24 @@ Each compute surface declares its static capabilities—supported sandbox runtim
 3. If a surface has no capacity for that specific request, follow the template's overflow policy: try the next candidate surface (for example, spilling from an `owned` cluster to an `elastic` cloud surface) or queue the request by priority until a qualifying surface can take it (releasing the reservation cleanly if cancelled while queued).
 
 A template that requires compute surfaces keeps its sandboxes and hosted harnesses on them. To keep a compartment on its own hardware, an operator names that hardware's compute surface in every template the compartment allows.
+
+### Compute surface contract
+
+Every compute surface—whether built-in (local, Nomad, Kubernetes) or an out-of-process JSON-RPC plugin (such as Modal, Fly, or Daytona)—implements the same compute surface API and statically advertises which optional operations it supports. Per-request placement filters surfaces by the operations a launch requires and treats unadvertised operations as unsupported.
+
+| Operation | Required | Purpose |
+|---|---|---|
+| `create` | Mandatory | Start a sandbox with the requested runtime, resources, and sandbox identity. |
+| `state` | Mandatory | Return an authoritative observation (`running`, `stopped`, or `missing`), never inferred from a transport error. |
+| `exec_bounded` | Mandatory | Run a command with `timeout_ms` and `max_output_bytes`, reporting `timed_out` and `truncated` rather than unbounded output. |
+| `read_file` | Mandatory | Read a file from the sandbox workspace. |
+| `write_file` | Mandatory | Write or edit a file in the sandbox workspace. |
+| `terminate` | Mandatory | Idempotently stop and remove a sandbox (succeeds when already absent). |
+| `prepare_image` | Optional | Accept a multi-platform OCI image layout as a portable base image before `.agents/setup` builds snapshots. |
+| `suspend` / `wake` | Optional | Stop a sandbox while keeping its disk with no live identity, and restart it later with a fresh identity. |
+| `snapshot` | Optional | Save a project snapshot disk after a build sandbox's identity is closed and start new sandboxes from it. |
+| `place_harness` | Optional | Run a hosted harness on a harness host outside any sandbox VM. |
+| `egress_policy` | Optional | Enforce template outbound network allowlists and deny rules. |
+| `preview_tunnel` | Optional | Open a reverse mTLS HTTP/2 tunnel from a sandbox port to the preview gateway. |
+
+Every compute surface reports failures as structured errors carrying a reason code, safe message, corrective action, and optional retry delay—never credentials, prompts, or raw upstream bodies.

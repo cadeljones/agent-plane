@@ -359,6 +359,15 @@ module SecuritySteps
       ],
       status: :someday,
       note: "Needs multi-operator/device revocation endpoint and active-session teardown."
+    ),
+    Rule.new(
+      id: "SEC-SURFACE-PLUGIN-BOUNDARY",
+      spec: "SECURITY.md#trust",
+      sentences: [
+        "Out-of-process compute surface plugins run inside the untrusted provisioner boundary; they never access the access broker's store and receive only per-operation credentials sealed to that operation."
+      ],
+      status: :todo,
+      note: "Compute surface plugins remain inside the untrusted provisioner boundary without broker store access."
     )
   ])
 end

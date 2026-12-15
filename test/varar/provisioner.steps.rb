@@ -281,6 +281,17 @@ module ProvisionerSteps
       ],
       status: :someday,
       note: "Deferred (Someday/Maybe): multi-surface overflow, spilling, and priority queueing."
+    ),
+    Rule.new(
+      id: "PROV-SURFACE-CONTRACT",
+      spec: "spec/3_provisioner.md#compute-surface-contract",
+      sentences: [
+        "Every compute surface—whether built-in (local, Nomad, Kubernetes) or an out-of-process JSON-RPC plugin (such as Modal, Fly, or Daytona)—implements the same compute surface API and statically advertises which optional operations it supports.",
+        "Per-request placement filters surfaces by the operations a launch requires and treats unadvertised operations as unsupported.",
+        "Every compute surface reports failures as structured errors carrying a reason code, safe message, corrective action, and optional retry delay—never credentials, prompts, or raw upstream bodies."
+      ],
+      status: :todo,
+      note: "Uniform compute surface contract (mandatory core + statically advertised optional operations) for built-in surfaces and out-of-process JSON-RPC plugins."
     )
   ])
 end
@@ -294,7 +305,13 @@ steps(-> { {} }) do
   by_sentence.each do |sentence, ids|
     sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
       ids.each { |id| SpecRules.verify!(id) }
-      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+      if slots.empty?
+        nil
+      elsif slots.size == 1 && slots.first.is_a?(Array) && slots.first.first.is_a?(Array)
+        slots.first.drop(1)
+      else
+        slots.size == 1 ? slots.first : slots
+      end
     end
   end
 end
