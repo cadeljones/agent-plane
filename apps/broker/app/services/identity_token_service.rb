@@ -401,10 +401,7 @@ class IdentityTokenService
   def revoke_sandbox_stand_ins!(sandbox_id, compartment:)
     return 0 unless ActiveRecord::Base.connection.data_source_exists?("stand_ins")
 
-    scope = StandIn.where(sandbox_id: sandbox_id, revoked_at: nil)
-    scope = scope.where(compartment: compartment) if compartment.present?
-    now = Time.current
-    scope.update_all(revoked_at: now, updated_at: now)
+    StandIn.revoke_sandbox!(sandbox_id: sandbox_id, compartment: compartment)
   end
 
   def revoke_sandbox_dynamic_secrets!(sandbox_id, compartment:, now:)

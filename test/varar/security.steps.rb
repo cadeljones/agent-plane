@@ -60,7 +60,7 @@ module SecuritySteps
       sentences: [
         "A closed identity is refused within one minute."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/services/identity_token_service.rb",
         "apps/broker/app/services/session_identity_revocation.rb",
@@ -76,7 +76,7 @@ module SecuritySteps
       sentences: [
         "A session and each sandbox reach only what their grants name, as narrowly as each service allows: one repository, one channel, one inference provider, one tool."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/app/models/capability_grant.rb",
         "apps/broker/app/services/capability_grant_service.rb",
@@ -237,7 +237,7 @@ module SecuritySteps
       sentences: [
         "A session's inference grants reach a model only through the model gateway, under a grant that names the inference provider."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "gateways/model/main.go",
         "harnesses/guest/src/main.rs",
@@ -262,7 +262,7 @@ module SecuritySteps
       sentences: [
         "Storage that holds confidential information is encrypted at rest, and transcripts are copied only to such storage."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/dispatcher/app/services/transcript_cipher.rb",
         "apps/dispatcher/app/models/session_transcript.rb",
@@ -317,7 +317,7 @@ module SecuritySteps
       sentences: [
         "Every service that controls agent-plane, including the dispatcher, the gateways, the access broker and the provisioner, is reachable only from clients, through their sign-in, and the components that need it, and each requires authentication."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/dispatcher/app/controllers/operator_controller.rb",
         "apps/broker/app/services/launch_authorization.rb",
@@ -344,7 +344,7 @@ module SecuritySteps
         "Every brokered request, refusal, access request and approval is logged with the session that made it.",
         "No session, gateway or dispatcher can change or delete that log."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/broker/db/migrate/20261215080000_create_audit_entries.rb",
         "apps/broker/app/models/audit_entry.rb",

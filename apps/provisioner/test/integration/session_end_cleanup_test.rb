@@ -57,6 +57,8 @@ class SessionEndCleanupTest < ActionDispatch::IntegrationTest
 
     durable_path = SandboxLifecycleService.durable_transcript_path(sandbox)
     assert File.file?(durable_path)
-    assert_includes File.read(durable_path), "final durable reply"
+    raw = File.read(durable_path)
+    refute_includes raw, "final durable reply"
+    assert_includes TranscriptCipher.decrypt(raw), "final durable reply"
   end
 end

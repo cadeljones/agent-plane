@@ -638,8 +638,8 @@ describe("14: Real ap CLI ergonomics, trust, statelessness, and control-plane op
 
         const firstSessionId = proxy.launches[0].session.session_id;
 
-        // 2. `--continue` finds the last `pi` session from GET /v1/sessions and reattaches to its pane.
-        const contRes = await runApInPty(homeDir, ["pi", "--continue"], {
+        // 2. `--continue` finds the last `pi` session for that project from GET /v1/sessions and reattaches to its pane.
+        const contRes = await runApInPty(homeDir, ["pi", "octocat/Hello-World", "--continue"], {
           cwd: workDir,
           stdinText: "continue-stdin\n",
         });

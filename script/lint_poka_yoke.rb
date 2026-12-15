@@ -1,0 +1,68 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Architectural poka-yoke linter: enforces structural invariants across the codebase
+# so whole classes of spec contradictions cannot be reintroduced.
+errors = []
+
+# 1. Ban hardcoded fallback secrets in production app code (apps/*/app/).
+Dir.glob("apps/*/app/**/*.rb").sort.each do |file|
+  File.readlines(file, chomp: true).each_with_index do |line, idx|
+    lineno = idx + 1
+    next if line.lstrip.start_with?("#")
+
+    if line.match?(/\bDEFAULT_SECRET\s*=\s*["']/)
+      errors << "#{file}:#{lineno}: hardcoded DEFAULT_SECRET constant is forbidden (fail closed when secret env var is unset)"
+    end
+    if line.match?(/["']dev-[a-z0-9_-]*secret[a-z0-9_-]*["']/i)
+      errors << "#{file}:#{lineno}: hardcoded dev secret fallback string is forbidden"
+    end
+    if line.match?(/ENV\.fetch\(\s*["'][A-Z0-9_]+(?:SECRET|TOKEN|KEY)["']\s*,\s*["'][^"']+["']\s*\)/)
+      errors << "#{file}:#{lineno}: ENV.fetch fallback string for secret/token/key is forbidden (fail closed)"
+    end
+  end
+end
+
+# 2. Ban fail-open empty-allowlist checks (`return if allowed.empty?`).
+Dir.glob("apps/*/app/**/*.rb").sort.each do |file|
+  File.readlines(file, chomp: true).each_with_index do |line, idx|
+    lineno = idx + 1
+    next if line.lstrip.start_with?("#")
+
+    if line.match?(/\breturn\s+if\s+allowed\.empty\?/)
+      errors << "#{file}:#{lineno}: fail-open `return if allowed.empty?` is forbidden (empty allowlist must deny)"
+    end
+  end
+end
+
+# 3. Ban stateless capability/identity token default TTLs exceeding the 60s revocation SLA.
+Dir.glob("apps/*/app/**/*{capability_token,identity_token}*.rb").sort.each do |file|
+  File.readlines(file, chomp: true).each_with_index do |line, idx|
+    lineno = idx + 1
+    next if line.lstrip.start_with?("#")
+
+    if line =~ /\b(?:DEFAULT_TTL_SECONDS|MAX_TTL_SECONDS)\s*=\s*(\d+)/
+      ttl = Regexp.last_match(1).to_i
+      if ttl > 60
+        errors << "#{file}:#{lineno}: token TTL #{ttl}s exceeds 60s identity revocation SLA"
+      end
+    end
+  end
+end
+
+# 4. Ban arbitrary shell execution (`/bin/sh -c`, `sh -c`, `bash -c`) in Broker and Dispatcher.
+Dir.glob("apps/{broker,dispatcher}/app/**/*.rb").sort.each do |file|
+  File.readlines(file, chomp: true).each_with_index do |line, idx|
+    lineno = idx + 1
+    next if line.lstrip.start_with?("#")
+
+    if line.match?(%r{["'](?:/bin/)?(?:sh|bash)["']\s*,\s*["']-c["']})
+      errors << "#{file}:#{lineno}: arbitrary shell execution via sh/bash -c is forbidden in control-plane services"
+    end
+  end
+end
+
+unless errors.empty?
+  errors.each { |e| warn "poka-yoke error: #{e}" }
+  exit 1
+end

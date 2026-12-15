@@ -6,6 +6,8 @@ require "fileutils"
 require "tmpdir"
 
 class ComputeSurfacesAndServicesTest < ActionDispatch::IntegrationTest
+  include SignedLeaseFixture
+
   self.use_transactional_tests = false
 
   SECRET = "test-sandbox-capability-secret"
@@ -16,8 +18,11 @@ class ComputeSurfacesAndServicesTest < ActionDispatch::IntegrationTest
     @prev_secret = ENV["PROVISIONER_SANDBOX_CAPABILITY_SECRET"]
     ENV["PROVISIONER_DATA_DIR"] = @data_dir
     ENV["PROVISIONER_SANDBOX_CAPABILITY_SECRET"] = SECRET
+    @prev_provisioner_config = Rails.application.config.x.provisioner
+    Rails.application.config.x.provisioner = configure("/tmp/unused-compute-surfaces.sock")
     ManagedSandbox.delete_all
     SandboxArtifact.delete_all
+    Rails.application.config.x.provisioner = @prev_provisioner_config
     ComputeSurfaceRegistry.reset!
   end
 
@@ -26,6 +31,7 @@ class ComputeSurfacesAndServicesTest < ActionDispatch::IntegrationTest
       SandboxMcpService.cancel_process(sb.sandbox_id)
       SandboxServiceManager.stop_services!(sb.sandbox_id)
     end
+    Rails.application.config.x.provisioner = @prev_provisioner_config
     ComputeSurfaceRegistry.reset!
     if @prev_data_dir.nil?
       ENV.delete("PROVISIONER_DATA_DIR")
@@ -228,7 +234,9 @@ class ComputeSurfacesAndServicesTest < ActionDispatch::IntegrationTest
     assert_response :ok
     assert_empty SandboxServiceManager.running_services(sandbox_id)
 
-    post "/v1/managed_sandboxes/#{sandbox_id}/wake", headers: broker_auth_header
+    post "/v1/managed_sandboxes/#{sandbox_id}/wake",
+      params: JSON.generate({"lease" => sign(claims)}),
+      headers: broker_auth_header.merge("Content-Type" => "application/json")
     assert_response :ok
     woken_services = SandboxServiceManager.running_services(sandbox_id)
     assert_equal 1, woken_services.length

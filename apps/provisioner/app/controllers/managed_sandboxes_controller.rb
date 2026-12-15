@@ -15,6 +15,19 @@ class ManagedSandboxesController < ActionController::API
     sandbox = find_sandbox!
     return unless sandbox
 
+    body = parse_json_body
+    lease_token = body["lease"].presence || request.headers["X-Agent-Plane-Lease"].presence
+    configuration = Rails.application.config.x.provisioner
+    if lease_token.blank? || !configuration.respond_to?(:lease_public_key)
+      return render json: {error: "missing_lease", message: "A verified broker compute lease is required to wake a sandbox"}, status: :forbidden
+    end
+
+    begin
+      SandboxLease.verify(lease_token, configuration)
+    rescue SignedLease::Invalid
+      return render json: {error: "invalid_lease", message: "Broker compute lease signature or claims are invalid"}, status: :forbidden
+    end
+
     SandboxLifecycleService.wake!(sandbox)
     render json: sandbox.to_api_hash, status: :ok
   rescue SandboxLifecycleService::InvalidState => e

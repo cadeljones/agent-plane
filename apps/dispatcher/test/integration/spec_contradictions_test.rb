@@ -114,8 +114,6 @@ class DispatcherSpecContradictionsTest < ActionDispatch::IntegrationTest
 
   # CLI-AP-HARNESS-PASSTHROUGH
   test "hosted session launch accepts forwarded harness args from ap <harness>" do
-    skip "TRACKED IN VARAR (CLI-AP-HARNESS-PASSTHROUGH): HostedLaunch::CLAIMS and OPTIONAL_CLAIMS reject 'args' with HTTP 400, breaking ap <harness> prompt and native flag forwarding" unless ENV["RUN_VARAR_FAILING"] == "1"
-
     allowed = HostedLaunch::CLAIMS + HostedLaunch::OPTIONAL_CLAIMS
     assert_includes allowed, "args",
       "HostedLaunch must accept forwarded 'args' from ap <harness>"

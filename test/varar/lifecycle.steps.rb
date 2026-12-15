@@ -106,7 +106,7 @@ module LifecycleSteps
       sentences: [
         "The transcript is saved encrypted at rest outside the harness host after every invocation at the latest."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "apps/dispatcher/app/models/session_transcript.rb",
         "apps/dispatcher/app/services/transcript_cipher.rb",

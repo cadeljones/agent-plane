@@ -162,7 +162,7 @@ module ClientSteps
       sentences: [
         "`ap <harness>` forwards prompts, native flags, and `--continue` (to resume the last session for that project), preserving stdin, stdout, stderr, and exit status so operators can trivially alias or wrap `ap <harness>` in their own shell."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "ap/src/ergonomics.rs",
         "ap/src/client.rs",

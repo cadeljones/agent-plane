@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/6_capabilities.md",
-  "sourceHash": "fnv1a:54a473cf",
+  "sourceHash": "fnv1a:fcf02a5b",
   "examples": [
     {
       "name": "Capability providers › A capability names what can be used; a provider implements it",
@@ -141,11 +141,13 @@
       ]
     },
     {
-      "name": "Route priority and dynamic model discovery",
+      "name": "Template composition, Starlark rules, and dynamic model discovery",
       "status": "passed",
       "lines": [
         163,
-        165
+        165,
+        167,
+        169
       ]
     }
   ]

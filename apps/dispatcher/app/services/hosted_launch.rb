@@ -3,7 +3,7 @@ require "digest"
 class HostedLaunch
   CLAIMS = %w[aud compartment exp harness iat interface jti lease_seconds model_id policy_revision project repository resume_from sandbox_id session_id].freeze
   DEMAND_CLAIMS = (CLAIMS + %w[workspace_seconds]).sort.freeze
-  OPTIONAL_CLAIMS = %w[template thinking_level].freeze
+  OPTIONAL_CLAIMS = %w[args template thinking_level].freeze
   SUSPEND_CLAIMS = %w[aud compartment exp iat policy_revision project repository session_id sub].freeze
   INTERFACES = HarnessAdapterRegistry::INTERFACES
   HARNESSES = HarnessAdapterRegistry::SUPPORTED_HARNESSES
@@ -30,6 +30,12 @@ class HostedLaunch
         claims.values_at("resume_from", "sandbox_id").all? { |value| value.nil? || OperatorJws.id?(value) } &&
         seconds.is_a?(Integer) && seconds.between?(1, 3600)
       raise OperatorJws::Invalid
+    end
+
+    if claims.key?("args")
+      unless claims["args"].is_a?(Array) && claims["args"].all? { |item| item.is_a?(String) }
+        raise OperatorJws::Invalid
+      end
     end
 
     if claims.key?("template")

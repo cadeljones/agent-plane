@@ -2,6 +2,8 @@ require "test_helper"
 require "fileutils"
 
 class SandboxSuspendWakeTest < ActionDispatch::IntegrationTest
+  include SignedLeaseFixture
+
   self.use_transactional_tests = false
 
   SECRET = "test-sandbox-capability-secret"
@@ -18,6 +20,9 @@ class SandboxSuspendWakeTest < ActionDispatch::IntegrationTest
     ENV["PROVISIONER_SANDBOX_CAPABILITY_SECRET"] = SECRET
     ENV["PROVISIONER_TOKEN"] = PROVISIONER_TOKEN
 
+    @prev_provisioner_config = Rails.application.config.x.provisioner
+    Rails.application.config.x.provisioner = configure("/tmp/unused-suspend-wake.sock")
+
     ManagedSandbox.delete_all
     SandboxArtifact.delete_all
   end
@@ -26,9 +31,13 @@ class SandboxSuspendWakeTest < ActionDispatch::IntegrationTest
     ManagedSandbox.find_each do |sb|
       SandboxMcpService.cancel_sandbox_record!(sb)
     end
+    @prev_provisioner_config = Rails.application.config.x.provisioner
+    Rails.application.config.x.provisioner = configure("/tmp/unused-suspend-wake.sock")
+
     ManagedSandbox.delete_all
     SandboxArtifact.delete_all
 
+    Rails.application.config.x.provisioner = @prev_provisioner_config
     @prev_env.each do |k, v|
       v.nil? ? ENV.delete(k) : ENV[k] = v
     end
@@ -146,7 +155,9 @@ class SandboxSuspendWakeTest < ActionDispatch::IntegrationTest
     assert_response :ok
     assert_equal "suspended", ManagedSandbox.find_by!(sandbox_id: sandbox_id).status
 
-    post "/v1/managed_sandboxes/#{sandbox_id}/wake", headers: admin_headers
+    post "/v1/managed_sandboxes/#{sandbox_id}/wake",
+      params: JSON.generate({"lease" => sign(claims)}),
+      headers: admin_headers
     assert_response :ok
     woken_json = JSON.parse(response.body)
     assert_equal "running", woken_json["status"]
@@ -213,7 +224,9 @@ class SandboxSuspendWakeTest < ActionDispatch::IntegrationTest
     refute Dir.exist?(workspace_dir)
 
     # Subsequent wake is refused with 409 conflict
-    post "/v1/managed_sandboxes/#{sandbox_id}/wake", headers: admin_headers
+    post "/v1/managed_sandboxes/#{sandbox_id}/wake",
+      params: JSON.generate({"lease" => sign(claims)}),
+      headers: admin_headers
     assert_response :conflict
     assert_equal "invalid_state", JSON.parse(response.body)["error"]
 

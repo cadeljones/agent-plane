@@ -148,21 +148,32 @@ class InferenceCall < ActiveRecord::Base
 
   def self.authorize_model_binding!(settings, lease, model_id)
     if settings.catalog
-      settings.authorize_catalog_binding!(
-        project: lease.project,
-        compartment: lease.compartment,
-        policy_revision: lease.policy_revision,
-        repository: lease.repository,
-        template: lease.template,
-        harness: lease.harness,
-        model_id: model_id
-      )
+      begin
+        settings.authorize_catalog_binding!(
+          project: lease.project,
+          compartment: lease.compartment,
+          policy_revision: lease.policy_revision,
+          repository: lease.repository,
+          template: lease.template,
+          harness: lease.harness,
+          model_id: model_id
+        )
+      rescue LaunchAuthorization::Invalid
+        raise Forbidden
+      rescue => error
+        raise unless error.class.name == "TemplateCatalog::SupersededRevision"
+
+        # A catalog edit affects new launches only: sessions already running on a
+        # pinned policy revision continue inference under their pinned revision.
+        pinned = PinnedSessionPolicy.find_by(session_id: lease.session_id)
+        raise Forbidden unless pinned && pinned.policy_revision == lease.policy_revision
+
+        nil
+      end
     else
       raise Forbidden unless settings.models[lease.harness] == model_id
       nil
     end
-  rescue LaunchAuthorization::Invalid, TemplateCatalog::SupersededRevision
-    raise Forbidden
   end
 
   def self.resolve_dynamic_provider!(settings, lease, route, model_id, resolved_binding)

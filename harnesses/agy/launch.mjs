@@ -142,6 +142,8 @@ const child = spawn(
       TMPDIR: runtime,
       XDG_CACHE_HOME: runtime,
       XDG_CONFIG_HOME: runtime,
+      AGY_MODEL_URL: session.modelUrl,
+      OPENAI_BASE_URL: session.modelUrl,
       PATH: '/usr/local/bin:/usr/bin:/bin',
       TERM: 'xterm-256color',
       LANG: 'C.UTF-8',

@@ -123,7 +123,8 @@ writeFileSync(
 );
 
 const codexFlags = [
-  '--dangerously-bypass-approvals-and-sandbox',
+  '--sandbox', 'read-only',
+  '--ask-for-approval', 'never',
   '-c', 'features.shell_tool=false',
   '-c', 'features.unified_exec=false',
   '-c', 'features.daemon_auto_start=false',

@@ -65,7 +65,7 @@ module HarnessSteps
         "A harness host runs harnesses and nothing a session asks it to run.",
         "It holds no repository checkout, never mounts a host or container control socket (such as a Docker socket) or infrastructure credentials into a harness, and no command the agent chooses runs on it."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "harnesses/guest/src/main.rs",
         "harnesses/guest/src/container.rs",
@@ -82,7 +82,7 @@ module HarnessSteps
         "The harness uses its session identity for inference.",
         "**The model gateway,** for inference."
       ],
-      status: :failing,
+      status: :implemented,
       files: [
         "gateways/model/main.go",
         "harnesses/guest/src/main.rs",

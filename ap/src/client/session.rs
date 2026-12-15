@@ -214,6 +214,8 @@ struct HostedSession {
     placement: Placement,
     harness_id: String,
     status: Status,
+    #[serde(default)]
+    project: Option<String>,
 }
 
 impl HostedSession {
@@ -1432,11 +1434,16 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
-fn find_last_session(dispatcher: &Dispatcher, harness: Harness) -> Result<Option<HostedSession>> {
+fn find_last_session(
+    dispatcher: &Dispatcher,
+    harness: Harness,
+    project: &str,
+) -> Result<Option<HostedSession>> {
     let mut last = None;
     visit_sessions(dispatcher, |record| {
         if record.placement.selection.interface == Interface::Tui
             && record.placement.selection.harness == harness
+            && record.project.as_deref().map_or(true, |p| p == project)
         {
             last = Some(record);
         }
@@ -1468,7 +1475,7 @@ pub fn launch_ergonomic(
     let dispatcher = Dispatcher::open(&home, &config)?;
 
     if request.continue_session {
-        let Some(last) = find_last_session(&dispatcher, harness)? else {
+        let Some(last) = find_last_session(&dispatcher, harness, &config.project)? else {
             bail!(
                 "no previous {} session found to continue for {}; omit --continue to start a new session",
                 harness.name(),

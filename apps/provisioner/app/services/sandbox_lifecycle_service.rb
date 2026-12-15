@@ -216,7 +216,7 @@ class SandboxLifecycleService
     if raw_content
       dest = durable_transcript_path(sandbox)
       FileUtils.mkdir_p(File.dirname(dest))
-      File.write(dest, JSON.generate(payload))
+      File.write(dest, TranscriptCipher.encrypt(JSON.generate(payload)))
     end
 
     transcript_callback&.call(sandbox, payload)
