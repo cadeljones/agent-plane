@@ -151,7 +151,7 @@ The model gateway holds no provider credential or subscription login. It reaches
 
 ### Model route types and `allowed_harnesses`
 
-Operators define model routes in the catalog (inline or via `$include`), declaring each route's `inference_provider`, `billing` (`api_key`, `subscription`, or `self_hosted`), `tags` (such as `usa-no-train` or `hipaa-baa`), and `allowed_harnesses`:
+Operators define model routes in the catalog, declaring each route's `inference_provider`, `billing` (`api_key`, `subscription`, or `self_hosted`), `tags` (such as `usa-no-train` or `hipaa-baa`), and `allowed_harnesses`:
 
 - **API-key routes:** open to any harness through the model gateway with protocol translation and live model discovery.
 - **Multi-harness subscription routes (such as ChatGPT):** permitted for the harnesses listed in `allowed_harnesses` (such as `pi` and `codex`) through the model gateway, with the access broker injecting the OAuth credential on egress.
