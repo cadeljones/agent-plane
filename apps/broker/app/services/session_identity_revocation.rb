@@ -102,8 +102,27 @@ class SessionIdentityRevocation
     end
     scope = scope.where(compartment: compartment) if compartment.present?
 
-    sandbox_ids = scope.pluck(:sandbox_id)
-    return [] if sandbox_ids.empty?
+    leases = scope.to_a
+    return [] if leases.empty?
+
+    sandbox_ids = leases.map(&:sandbox_id)
+    now_i = now.to_i
+    if @settings
+      client = ProvisionerClient.new(@settings)
+      leases.each do |lease|
+        next unless lease.placed_on?(@settings)
+        next unless lease.session_id.present? || lease.workspace_id.present?
+
+        grant = CompactJws.sign(
+          {"aud" => lease.runtime_id, "sub" => lease.sandbox_id, "iat" => now_i, "exp" => now_i + 60},
+          @settings.lease_key,
+          type: "ap-suspend+jwt"
+        )
+        client.lifecycle(lease, "suspend", grant)
+      rescue ProvisionerClient::Unconfirmed, ProvisionerClient::Rejected => error
+        Rails.logger.warn("session_identity stop_sandbox skipped session_id=#{session_id} sandbox_id=#{lease.sandbox_id} error=#{error.class}")
+      end
+    end
 
     SandboxLease.where(sandbox_id: sandbox_ids, status: SandboxLease::ACTIVE)
       .update_all(status: "cancelled", signed_lease: nil, updated_at: now)

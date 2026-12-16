@@ -247,7 +247,7 @@ pub async fn suspend(
         return status(State(runtime), RoutePath(id)).await;
     }
     let claim = Claim::read(&job).map_err(internal)?;
-    if !job.join("ready").is_file() || !available(&job, &claim, &runtime.boot).map_err(internal)? {
+    if !available(&job, &claim, &runtime.boot).map_err(internal)? {
         return Err(StatusCode::CONFLICT);
     }
     File::create(job.join("suspend")).map_err(internal)?;

@@ -390,6 +390,47 @@ class UnifiedSandboxCapabilityTest < PlacementsTest
     assert_equal "suspended", HarnessLease.find_by!(harness_id: harness_id).status
   end
 
+  test "SWARM-009: POST /v1/sessions/:session_id/revoke suspends active workspace sandboxes on Provisioner to reclaim runtime capacity" do
+    session_id = SecureRandom.hex(16)
+    sandbox_id = SecureRandom.hex(16)
+    now = Time.now.to_i
+
+    SandboxLease.create!(
+      sandbox_id: sandbox_id,
+      workspace_id: sandbox_id,
+      session_id: session_id,
+      operation_id: SecureRandom.hex(16),
+      launch_digest: SecureRandom.hex(32),
+      project: "example",
+      compartment: "lab",
+      repository: "git/git",
+      policy_revision: "revision-1",
+      runtime_id: "lab-runtime",
+      provisioner_url: BrokerSettings.new(@env).provisioner_uri.to_s,
+      cpus: 2,
+      memory_mib: 2048,
+      status: "running",
+      expires_at: now + 3600,
+      confirmed_at: Time.current
+    )
+    @provider.requests.clear
+
+    @provider.replies << ->(_req) { ["200 OK", JSON.generate(sandbox_id: sandbox_id, status: "running")] }
+    @provider.replies << ->(_req) { ["200 OK", JSON.generate(status: "revoked")] }
+    post "/v1/sessions/#{session_id}/revoke", headers: headers
+    assert_response :ok
+
+    requests = []
+    requests << @provider.requests.pop(true) until @provider.requests.empty?
+    paths = requests.map(&:path)
+    assert_includes paths, "/v1/sandboxes/#{sandbox_id}/suspend",
+      "expected Broker revoke to suspend workspace sandbox on Provisioner, got #{paths.inspect}"
+    suspend_req = requests.find { |r| r.path == "/v1/sandboxes/#{sandbox_id}/suspend" }
+    grant = CompactJws.verify(suspend_req.body.fetch("lease"), BrokerSettings.new(@env).lease_key, type: "ap-suspend+jwt")
+    assert_equal sandbox_id, grant.fetch("sub")
+    assert_equal "cancelled", SandboxLease.find_by!(sandbox_id: sandbox_id).status
+  end
+
   test "suspending a harness automatically invalidates all child sandbox leases, stand-ins, and MCP tokens" do
     session_id = SecureRandom.hex(16)
     now = Time.now.to_i

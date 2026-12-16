@@ -188,3 +188,81 @@ fn hosted_tools_execute_concurrently_without_blocking() {
     vmm.kill().unwrap();
     vmm.wait().unwrap();
 }
+
+#[test]
+fn hosted_tools_fail_fast_on_terminal_422_workspace_demand_without_retrying() {
+    let (_dir, vm) = fake_harness();
+    let server = harness_server(vm.clone(), 2);
+    let dispatcher = UnixListener::bind(server.events.join("dispatcher.sock")).unwrap();
+    dispatcher.set_nonblocking(true).unwrap();
+    let harness = format!("{:032x}", 4);
+    let job = job(&server).with_file_name(&harness);
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        "/v1/harnesses",
+        &hosted_body(&server, 4, None, true),
+        200,
+    );
+    wait_for_pids(&server.events.join("clis"), 1);
+    let mut vmm = boot_fake_harness(&job, &vm);
+    let control = fs::read_to_string(server.events.join(format!("control-{harness}"))).unwrap();
+    let control = Path::new(control.trim_end());
+    let socket = control.with_file_name("sandbox");
+    let socket = socket.to_str().unwrap();
+    let mut guest = UnixStream::connect(control).unwrap();
+    guest.write_all(&[1]).unwrap();
+    wait_for_file(&job.join("ready"));
+
+    let body = json!({"tool":"read","arguments":{"path":"README"}}).to_string();
+    let token = URL_SAFE_NO_PAD.encode([3; 64]);
+    let request_count = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|scope| {
+        let responder = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+                match dispatcher.accept() {
+                    Ok((mut peer, _)) => {
+                        request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut buf = [0u8; 1024];
+                        let _ = peer.read(&mut buf);
+                        let err_body = json!({"error":"workspace_startup_failed","detail":"fatal 422"}).to_string();
+                        let response = format!(
+                            "HTTP/1.1 422 Unprocessable Entity\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{err_body}",
+                            err_body.len()
+                        );
+                        let _ = peer.write_all(response.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        let started = Instant::now();
+        let reply = server.http(socket, &token, "POST", "/v1/tools", &body, 422);
+        let elapsed = started.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        responder.join().unwrap();
+        assert_eq!(
+            request_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "expected terminal 422 workspace demand to fail fast on first attempt (reply={reply}, elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "422 took too long: {elapsed:?}"
+        );
+    });
+
+    harness_suspend(&server, &harness, "ap-harness-suspend+jwt", &[200, 503]);
+    let mut byte = [1];
+    guest.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0]);
+    vmm.kill().unwrap();
+    vmm.wait().unwrap();
+}
