@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/placements_test_case"
 
 class CatalogFolderLayoutTest < PlacementsTest
   test "loads projects/<slug>/project.yml with inline template, setup file, AGENTS.md, skills, extra templates, and repo_rules.yml without projects.yml or models.yml" do
