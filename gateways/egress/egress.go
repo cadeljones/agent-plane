@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -385,16 +386,24 @@ func extractRepository(r *http.Request, reqPath string) string {
 		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), r.Body))
 		if err == nil && len(peek) > 0 {
 			var gql struct {
+				Query     string         `json:"query"`
 				Variables map[string]any `json:"variables"`
 			}
-			if json.Unmarshal(peek, &gql) == nil && gql.Variables != nil {
-				owner, _ := gql.Variables["owner"].(string)
-				repoName, _ := gql.Variables["repo"].(string)
-				if repoName == "" {
-					repoName, _ = gql.Variables["name"].(string)
+			if json.Unmarshal(peek, &gql) == nil {
+				if gql.Variables != nil {
+					owner, _ := gql.Variables["owner"].(string)
+					repoName, _ := gql.Variables["repo"].(string)
+					if repoName == "" {
+						repoName, _ = gql.Variables["name"].(string)
+					}
+					if validRepoPart(owner) && validRepoPart(repoName) {
+						return owner + "/" + repoName
+					}
 				}
-				if validRepoPart(owner) && validRepoPart(repoName) {
-					return owner + "/" + repoName
+				if m := graphqlInlineRepoRe.FindStringSubmatch(gql.Query); len(m) == 3 {
+					if validRepoPart(m[1]) && validRepoPart(m[2]) {
+						return m[1] + "/" + m[2]
+					}
 				}
 			}
 		}
@@ -402,6 +411,8 @@ func extractRepository(r *http.Request, reqPath string) string {
 
 	return ""
 }
+
+var graphqlInlineRepoRe = regexp.MustCompile(`repository\s*\(\s*owner\s*:\s*"([^"]+)"\s*,\s*name\s*:\s*"([^"]+)"`)
 
 func validRepoPart(s string) bool {
 	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\ \t\r\n")

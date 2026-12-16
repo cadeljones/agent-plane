@@ -177,6 +177,33 @@ struct Guest {
     busy: RwLock<()>,
 }
 
+/// If smolvm has already cached the default public sandbox image in
+/// `public-images/fetched/`, return its `local:<digest>` reference so
+/// `smolvm machine start` skips registry checks and boots in ~1s.
+fn cached_public_image() -> Option<String> {
+    let cache = Path::new(engine::IMAGE_CACHE);
+    let mut entries = fs::read_dir(cache.join("fetched")).ok()?;
+    let first = entries.next()?.ok()?;
+    if entries.next().is_some() {
+        return None;
+    }
+    let raw = fs::read_to_string(first.path()).ok()?;
+    let trimmed = raw.trim();
+    let digest = trimmed.strip_prefix("local:")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    if cache.join(digest).join("archive.tar").is_file() {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 pub async fn suspend(
     State(runtime): State<Arc<Runtime>>,
     RoutePath(id): RoutePath<String>,
@@ -400,6 +427,10 @@ impl Guest {
             let digest = config.prepared_image_digest()?;
             let disks = crate::base::open(digest)?;
             (format!("local:{digest}"), (!snapshot).then_some(disks))
+        } else if config.sandbox_sha256.is_none()
+            && let Some(cached) = cached_public_image()
+        {
+            (cached, None)
         } else {
             (config.sandbox_image()?, None)
         };
