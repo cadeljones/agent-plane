@@ -5,6 +5,7 @@ class SandboxLaunch
   COMMAND_CLAIMS = (COMMON_CLAIMS + %w[command]).sort.freeze
   SNAPSHOT_CLAIMS = (COMMON_CLAIMS + %w[snapshot]).sort.freeze
   WORKSPACE_CLAIMS = (COMMON_CLAIMS + %w[workspace]).sort.freeze
+  OPTIONAL_CLAIMS = %w[template].freeze
   WORKSPACE_FIELDS = %w[resume_from session_id].freeze
 
   attr_reader :operation_id, :digest, :session_id, :resume_from, :snapshot_build, :placement
@@ -13,10 +14,16 @@ class SandboxLaunch
     claims = OperatorJws.verify(token, configuration.operator_public_key, type: "JWT")
     @operation_id, @issued_at, @expires_at = claims.values_at("jti", "iat", "exp")
     cpus, memory, lifetime = claims.values_at("cpus", "memory_mib", "lease_seconds")
+    if claims.key?("template")
+      unless claims["template"].is_a?(String) && !claims["template"].strip.empty?
+        raise OperatorJws::Invalid
+      end
+    end
+
     bindings_valid = if configuration.catalog
       claims["aud"] == configuration.launch_bindings.fetch("aud") &&
         configuration.catalog.current_revision?(claims["policy_revision"]) &&
-        %w[project compartment repository].all? { |key| claims[key].is_a?(String) && !claims[key].strip.empty? }
+        catalog_binding_valid?(claims, configuration.catalog)
     else
       claims.slice(*configuration.launch_bindings.keys) == configuration.launch_bindings
     end
@@ -28,7 +35,7 @@ class SandboxLaunch
     @placement = claims.slice(*SandboxOperation::PLACEMENT_BINDINGS).freeze
 
     @snapshot_build = false
-    case claims.keys.sort
+    case (claims.keys - OPTIONAL_CLAIMS).sort
     when COMMAND_CLAIMS
       command = claims.fetch("command")
       unless command.is_a?(String) && command.valid_encoding? && command.bytesize <= 4096 && command.present? && !command.include?("\0")
@@ -59,6 +66,18 @@ class SandboxLaunch
 
   def valid_id?(value)
     value.is_a?(String) && OperatorJws::ID.match?(value)
+  end
+
+  def catalog_binding_valid?(claims, catalog)
+    catalog.verify_binding!(
+      project: claims["project"],
+      compartment: claims["compartment"],
+      repository: claims["repository"],
+      template: claims["template"]
+    )
+    true
+  rescue TemplateCatalog::InvalidBinding
+    false
   end
 
   def integer_in?(value, range)

@@ -361,7 +361,13 @@ fn run_resolves_non_default_github_repository_via_catalog() {
     let key_path = lab.home.path().join("operator-private.pem");
     write_private(&key_path, &key.to_pkcs8_pem(Default::default()).unwrap());
     let child = lab
-        .ap(&["run", "--github", "other/repository", "--", "echo AP_RUN_OK"])
+        .ap(&[
+            "run",
+            "--github",
+            "other/repository",
+            "--",
+            "echo AP_RUN_OK",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -389,8 +395,7 @@ fn run_resolves_non_default_github_repository_via_catalog() {
         .unwrap()
         .to_string();
     let payload = token.split('.').nth(1).unwrap();
-    let claims: Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
     assert_eq!(claims["project"], "other-project");
     assert_eq!(claims["compartment"], "personal");
     assert_eq!(claims["policy_revision"], "rev-catalog-2");
@@ -412,7 +417,11 @@ fn run_resolves_non_default_github_repository_via_catalog() {
     );
 
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "AP_RUN_OK\n");
 
     // Non-catalog dispatcher returns 503 catalog_not_configured -> clear mismatch error.
@@ -429,7 +438,10 @@ fn run_resolves_non_default_github_repository_via_catalog() {
         "",
         json!({"error": "catalog_not_configured"}),
     );
-    failure(child.wait_with_output().unwrap(), "must match the repository");
+    failure(
+        child.wait_with_output().unwrap(),
+        "must match the repository",
+    );
 }
 
 #[test]
@@ -552,9 +564,9 @@ fn run_sigint_does_not_request_cancellation() {
 }
 
 #[test]
-fn snapshot_requires_the_exact_nonblank_configured_project() {
+fn snapshot_rejects_blank_or_padded_project_and_resolves_other_projects_via_catalog() {
     let lab = Lab::new();
-    lab.signing_key();
+    let key = lab.signing_key();
     let help = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["snapshot", "--help"])
         .output()
@@ -564,19 +576,60 @@ fn snapshot_requires_the_exact_nonblank_configured_project() {
     assert!(help.contains("<PROJECT>"));
     assert!(help.contains("from its default branch with setup only"));
     assert!(help.contains("repository code that runs in the guest, not on the host"));
-    for project in ["", " ", "Example", "example ", REPO] {
+    for project in ["", " ", "example ", " example"] {
         failure(
             lab.finish_without_another_request(lab.start_snapshot(project)),
-            "PROJECT must exactly match the nonblank project in client.json",
+            "PROJECT must be nonblank without leading or trailing whitespace",
         );
     }
-    let path = lab.home.path().join("client.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    config["project"] = json!(" ");
-    fs::write(path, config.to_string()).unwrap();
-    failure(
-        lab.finish_without_another_request(lab.start_snapshot(" ")),
-        "PROJECT must exactly match the nonblank project in client.json",
+
+    let child = lab.start_snapshot("puma/puma");
+    let (request, body) = lab.request("POST /v1/projects/resolve");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"project": "puma/puma"})
+    );
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({
+            "project": {
+                "name": "puma/puma",
+                "compartment": "personal",
+                "repositories": ["puma/puma"]
+            },
+            "template": "puma",
+            "policy_revision": "rev-42"
+        }),
+    );
+
+    let (request, body) = lab.request("POST /v1/sandboxes");
+    let claims = signed_claims(&body, &key, "JWT");
+    assert_eq!(claims["project"], json!("puma/puma"));
+    assert_eq!(claims["compartment"], json!("personal"));
+    assert_eq!(claims["repository"], json!("puma/puma"));
+    assert_eq!(claims["policy_revision"], json!("rev-42"));
+    assert_eq!(claims["snapshot"], json!("build"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id": ID, "status": "running"}),
+    );
+    let (request, _) = lab.request(&format!("GET /v1/sandboxes/{ID}"));
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id": ID, "status": "exited", "exit_code": 0, "stdout": "", "stderr": ""}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("Snapshot build succeeded.")
     );
 }
 
