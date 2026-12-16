@@ -98,8 +98,19 @@ pub fn resolve_project(
     let slug = normalize_repository(effective_repo.unwrap_or(""))?;
     if let Some(declared) = snapshot
         .projects
-        .values()
-        .find(|p| p.repositories.iter().any(|r| r == &slug) || p.name == slug)
+        .get(&slug)
+        .or_else(|| {
+            snapshot
+                .projects
+                .values()
+                .find(|p| p.repositories.len() == 1 && p.repositories[0] == slug)
+        })
+        .or_else(|| {
+            snapshot
+                .projects
+                .values()
+                .find(|p| p.repositories.iter().any(|r| r == &slug))
+        })
     {
         return build_resolved(snapshot, declared, "declared", template);
     }
