@@ -491,7 +491,7 @@ pub fn tools(
             incoming,
         },
         path: "/v1/tools".into(),
-        permits: Semaphore::new(16),
+        permits: Semaphore::new(crate::engine::TOOL_SLOTS),
         suspend: job.join("suspend"),
     };
     listen(socket, "/v1/tools", route, 512 * 1024)

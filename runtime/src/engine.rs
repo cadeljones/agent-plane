@@ -31,12 +31,20 @@ pub const PREVIEW_CLI: &str = "preview-cli";
 pub const PREVIEW_CANCEL_FD: i32 = 3;
 pub const PREVIEW_SLOTS: usize = 16;
 const PREVIEW_WORKER_PREFIX: &str = "preview-cli-worker-";
+pub const TOOL_SLOTS: usize = 16;
+const TOOL_WORKER_PREFIX: &str = "tool-cli-worker-";
 const VMM: &str = "vmm";
+
+enum CliKind {
+    Primary,
+    Preview(usize),
+    Tool(usize),
+}
 
 struct CliRoles {
     guard: String,
     worker: String,
-    preview_slot: Option<usize>,
+    kind: CliKind,
 }
 
 impl CliRoles {
@@ -44,7 +52,7 @@ impl CliRoles {
         Self {
             guard: CLI_GUARD.into(),
             worker: CLI.into(),
-            preview_slot: None,
+            kind: CliKind::Primary,
         }
     }
 
@@ -52,7 +60,15 @@ impl CliRoles {
         Self {
             guard: format!("preview-guard-{slot}"),
             worker: format!("preview-worker-{slot}"),
-            preview_slot: Some(slot),
+            kind: CliKind::Preview(slot),
+        }
+    }
+
+    fn tool(slot: usize) -> Self {
+        Self {
+            guard: format!("tool-guard-{slot}"),
+            worker: format!("tool-worker-{slot}"),
+            kind: CliKind::Tool(slot),
         }
     }
 
@@ -64,6 +80,28 @@ impl CliRoles {
             }
         }
         anyhow::bail!("workspace preview CLI capacity exhausted")
+    }
+
+    fn free_tool(job: &Path) -> Result<Self> {
+        for slot in 0..TOOL_SLOTS {
+            let roles = Self::tool(slot);
+            if roles.clean(job)? {
+                return Ok(roles);
+            }
+        }
+        anyhow::bail!("workspace tool CLI capacity exhausted")
+    }
+
+    fn worker_arg(&self) -> String {
+        match self.kind {
+            CliKind::Primary => CLI_WORKER.to_owned(),
+            CliKind::Preview(slot) => format!("{PREVIEW_WORKER_PREFIX}{slot}"),
+            CliKind::Tool(slot) => format!("{TOOL_WORKER_PREFIX}{slot}"),
+        }
+    }
+
+    fn is_preview(&self) -> bool {
+        matches!(self.kind, CliKind::Preview(_))
     }
 
     fn clean(&self, job: &Path) -> Result<bool> {
@@ -518,6 +556,11 @@ pub fn guarded_cli_clean(job: &Path) -> Result<bool> {
             return Ok(false);
         }
     }
+    for slot in 0..TOOL_SLOTS {
+        if !CliRoles::tool(slot).clean(job)? {
+            return Ok(false);
+        }
+    }
     CliRoles::primary().clean(job)
 }
 
@@ -677,15 +720,23 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut args = args.peekable();
     let mode = args.peek().and_then(|arg| arg.to_str());
     let preview = mode == Some(PREVIEW_CLI);
-    let slot = mode
+    let preview_slot = mode
         .and_then(|mode| mode.strip_prefix(PREVIEW_WORKER_PREFIX))
         .and_then(|slot| slot.parse::<usize>().ok())
         .filter(|&slot| slot < PREVIEW_SLOTS);
-    let worker = mode == Some(CLI_WORKER) || slot.is_some();
+    let tool_slot = mode
+        .and_then(|mode| mode.strip_prefix(TOOL_WORKER_PREFIX))
+        .and_then(|slot| slot.parse::<usize>().ok())
+        .filter(|&slot| slot < TOOL_SLOTS);
+    let worker = mode == Some(CLI_WORKER) || preview_slot.is_some() || tool_slot.is_some();
     if preview || worker {
         args.next();
     }
-    let mut roles = slot.map_or_else(CliRoles::primary, CliRoles::preview);
+    let mut roles = match (preview_slot, tool_slot) {
+        (Some(slot), None) => CliRoles::preview(slot),
+        (None, Some(slot)) => CliRoles::tool(slot),
+        _ => CliRoles::primary(),
+    };
     let args: Vec<_> = args.collect();
     let boot = args.len() == 3 && args[0] == "_boot-vm-owned";
     let op = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
@@ -696,9 +747,10 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
         "invalid engine operation"
     );
     ensure!(
-        !(preview || slot.is_some()) || op == "exec",
+        !(preview || preview_slot.is_some()) || op == "exec",
         "invalid preview operation"
     );
+    ensure!(tool_slot.is_none() || op == "exec", "invalid tool operation");
     let job = entry.parent().context("missing job directory")?;
     ensure!(
         job.file_name()
@@ -754,7 +806,11 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
         "engine operation does not match claim"
     );
     if !is_workspace {
-        ensure!(!preview && slot.is_none(), "preview requires workspace");
+        ensure!(
+            !preview && preview_slot.is_none(),
+            "preview requires workspace"
+        );
+        ensure!(tool_slot.is_none(), "tool slot requires workspace");
     }
     if is_workspace || snapshot || (scoped && workspace_cli) {
         ensure!(supervisor_live(job)?, "sandbox supervisor lost");
@@ -774,7 +830,7 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
                     ]),
                 "invalid workspace CLI arguments"
             );
-            if preview || slot.is_some() {
+            if preview || preview_slot.is_some() {
                 ensure!(
                     job.join("ready").is_file()
                         && !job.join("suspend").try_exists()?
@@ -809,7 +865,10 @@ pub fn enter(entry: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
             deadline
         } else {
             match op {
-                "exec" if is_workspace => SystemTime::now() + Duration::from_secs(120),
+                "exec" if is_workspace => {
+                    roles = CliRoles::free_tool(job)?;
+                    SystemTime::now() + Duration::from_secs(120)
+                }
                 "stop" => SystemTime::now() + Duration::from_secs(15),
                 _ => deadline,
             }
@@ -832,10 +891,7 @@ fn run_guarded_cli(
     ensure!(SystemTime::now() < deadline, "CLI deadline expired");
     ensure!(roles.clean(job)?, "previous CLI cleanup is unconfirmed");
     ProcessIdentity::publish(job, &roles.guard)?;
-    let worker = roles.preview_slot.map_or_else(
-        || CLI_WORKER.to_owned(),
-        |slot| format!("{PREVIEW_WORKER_PREFIX}{slot}"),
-    );
+    let worker = roles.worker_arg();
     let child = Command::new(entry)
         .arg(worker)
         .args(args)
@@ -850,7 +906,7 @@ fn run_guarded_cli(
     };
     drop(gate);
     let pid = child.id();
-    let completed = wait_for_cli(job, pid, deadline, roles.preview_slot.is_some());
+    let completed = wait_for_cli(job, pid, deadline, roles.is_preview());
     let group = pid.try_into()?;
     loop {
         kill_group(group)?;
