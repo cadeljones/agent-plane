@@ -14,11 +14,12 @@ class T3McpTest < ActionDispatch::IntegrationTest
     @key_file = Tempfile.new("op-pub")
     @key_file.write(OpenSSL::PKey.generate_key("ED25519").public_to_pem)
     @key_file.flush
+    @operator_token = SecureRandom.hex(32)
     Rails.configuration.x.dispatcher = DispatcherConfiguration.new(
       "DISPATCHER_BROKER_URL" => "http://127.0.0.1:4000",
       "DISPATCHER_BROKER_TOKEN" => SecureRandom.hex(32),
       "DISPATCHER_BROKER_ID" => "broker-test-1",
-      "DISPATCHER_OPERATOR_TOKEN" => SecureRandom.hex(32),
+      "DISPATCHER_OPERATOR_TOKEN" => @operator_token,
       "DISPATCHER_OPERATOR_PUBLIC_KEY_FILE" => @key_file.path,
       "DISPATCHER_PROJECT" => "scratch",
       "DISPATCHER_COMPARTMENT" => "personal",
@@ -121,5 +122,31 @@ class T3McpTest < ActionDispatch::IntegrationTest
     assert_equal "preview rendered", response.parsed_body.dig("result", "content", 0, "text")
     assert_equal 1, SessionEvent.where(session_id: session_id, event_type: "client_tool_request").count
     assert_equal placement.session_id, session_id
+  end
+
+  test "POST /v1/sessions/:id/client_tools/:call_id completes an in-flight client tool call" do
+    session_id = SecureRandom.hex(16)
+    owner = Rails.configuration.x.dispatcher.authenticate("Bearer #{@operator_token}")
+    HostedPlacement.create!(
+      operation_id: SecureRandom.hex(16),
+      session_id: session_id,
+      harness_id: SecureRandom.hex(16),
+      owner: owner,
+      broker_id: Rails.configuration.x.dispatcher.broker_id,
+      project: "scratch",
+      compartment: "personal",
+      repository: "scratch",
+      policy_revision: "HEAD",
+      harness: "claude",
+      interface: "stream-json",
+      model_id: "claude-haiku-5-5",
+      status: "running",
+      launch_digest: SecureRandom.hex(32)
+    )
+    post "/v1/sessions/#{session_id}/client_tools/call-123",
+      params: JSON.generate(result: {"content" => [{"type" => "text", "text" => "ok"}]}),
+      headers: {"CONTENT_TYPE" => "application/json", "HTTP_AUTHORIZATION" => "Bearer #{@operator_token}"}
+    assert_response :ok
+    assert_equal true, response.parsed_body["ok"]
   end
 end
