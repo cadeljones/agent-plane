@@ -449,6 +449,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         "sessions",
         "snapshots",
         engine::IMAGE_CACHE,
+        engine::IMAGE_SEEDS,
     ] {
         fs::create_dir_all(dir)?;
         ensure!(
