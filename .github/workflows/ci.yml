@@ -237,7 +237,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker: false
           apt: false
@@ -259,7 +259,7 @@ jobs:
     if: needs.changes.outputs.rails_broker == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker: false
           apt: false
@@ -289,7 +289,7 @@ jobs:
     if: needs.changes.outputs.rails_dispatcher == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker: false
           apt: false
@@ -319,7 +319,7 @@ jobs:
     if: needs.changes.outputs.rails_provisioner == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker: false
           apt: false
@@ -396,7 +396,7 @@ jobs:
       matrix:
         harness: ${{ fromJson(needs.changes.outputs.harnesses) }}
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker-ram-disk: true
       - uses: actions/checkout@v4
@@ -426,7 +426,7 @@ jobs:
     if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker: false
           apt: false
@@ -468,7 +468,7 @@ jobs:
     if: needs.changes.outputs.blackbox_e2e == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
         with:
           docker-ram-disk: true
       - uses: actions/checkout@v4
@@ -517,7 +517,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+      - uses: lockyer-labs/github-actions-hacks@v0.5.0
       - uses: actions/checkout@v4
       - uses: lockyer-labs/setup-eatmydata@v0.1.0
       - uses: jdx/mise-action@v2
