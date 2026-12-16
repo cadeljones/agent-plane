@@ -218,6 +218,88 @@ class ModelDiscoveryTest < PlacementsTest
     assert_equal "baseten", models.first["route"]
   end
 
+  test "discovers subscription and host-auth routes without models.yml via sibling live discovery and models.dev" do
+    openai_url = start_stub_server do |_path, _headers|
+      [200, JSON.generate({"data" => [{"id" => "gpt-6.3-astra"}, {"id" => "whisper-1"}]})]
+    end
+
+    models_dev = ModelsDevCatalog.new(data: {
+      "anthropic" => {"models" => {"claude-opus-5-5" => {"family" => "claude-opus"}}},
+      "google" => {"models" => {"gemini-4-neon" => {"family" => "gemini-4"}}},
+      "openai" => {"models" => {"gpt-6.2-sol" => {"family" => "gpt-6"}}}
+    })
+
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "templates"))
+      File.write(File.join(dir, "routes.yml"), <<~YAML)
+        openai:
+          provider: openai
+          inference_provider: openai
+          auth_mode: api_key
+          priority: 20
+          allowed_harnesses: [pi, codex]
+          inference_policies: [usa-no-train, unrestricted]
+        chatgpt:
+          provider: openai
+          inference_provider: openai
+          auth_mode: oauth_egress
+          priority: 10
+          allowed_harnesses: [pi, codex]
+          inference_policies: [usa-no-train, unrestricted]
+        claude-code:
+          provider: claude-code
+          inference_provider: anthropic
+          auth_mode: oauth_egress
+          priority: 10
+          allowed_harnesses: [claude]
+          inference_policies: [usa-no-train, unrestricted]
+        agy:
+          provider: agy
+          inference_provider: google
+          models_providers: [google, anthropic]
+          auth_mode: host_auth
+          priority: 10
+          allowed_harnesses: [agy]
+          inference_policies: [usa-no-train, unrestricted]
+      YAML
+      File.write(File.join(dir, "templates/default.yml"), <<~YAML)
+        name: default
+        scope: reusable
+        inference_policy: unrestricted
+        harnesses: [pi, claude, codex, agy]
+        model: gpt-6.3-astra
+        model_set: ["*"]
+      YAML
+      File.write(File.join(dir, "projects.yml"), <<~YAML)
+        default_template: default
+        projects:
+          - name: scratch
+            compartment: lab
+            inference_policy: unrestricted
+            repositories: []
+            default_template: default
+      YAML
+
+      env = @env.merge(
+        "BROKER_CATALOG_PATH" => dir,
+        "BROKER_CATALOG_REVISION" => "local",
+        "BROKER_OPENAI_API_KEY" => "sk-test",
+        "BROKER_OPENAI_MODELS_URL" => openai_url
+      )
+      settings = BrokerSettings.new(env)
+      result = ModelDiscovery.new(settings, env: env, models_dev: models_dev).discover(compartment: "lab")
+
+      models = result["models"]
+      assert models.any? { |m| m["id"] == "gpt-6.3-astra" && m["route"] == "openai" && m["source"] == "live" }
+      assert models.any? { |m| m["id"] == "gpt-6.3-astra" && m["route"] == "chatgpt" && m["source"] == "discovered" }
+      assert models.any? { |m| m["id"] == "gpt-6.2-sol" && m["route"] == "chatgpt" }
+      assert models.any? { |m| m["id"] == "claude-opus-5-5" && m["route"] == "claude-code" && m["harnesses"] == ["claude"] }
+      assert models.any? { |m| m["id"] == "gemini-4-neon" && m["route"] == "agy" && m["harnesses"] == ["agy"] }
+      assert models.any? { |m| m["id"] == "claude-opus-5-5" && m["route"] == "agy" && m["harnesses"] == ["agy"] }
+      refute models.any? { |m| m["id"] == "whisper-1" }
+    end
+  end
+
   private
 
   def start_stub_server(&handler)

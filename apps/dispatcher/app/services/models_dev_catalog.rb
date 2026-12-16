@@ -90,6 +90,34 @@ class ModelsDevCatalog
     nil
   end
 
+  def models_for_provider(provider)
+    catalog = load_catalog
+    return [] unless catalog.is_a?(Hash) && !catalog.empty?
+
+    ids = []
+    provider_keys_for(provider).each do |prov_key|
+      prov_entry = catalog[prov_key]
+      next unless prov_entry.is_a?(Hash)
+
+      models_map = prov_entry["models"]
+      next unless models_map.is_a?(Hash)
+
+      models_map.each do |model_id, meta|
+        next unless model_id.is_a?(String) && !model_id.empty?
+        if meta.is_a?(Hash)
+          modalities = meta["modalities"]
+          if modalities.is_a?(Hash) && modalities["output"].is_a?(Array) && !modalities["output"].include?("text")
+            next
+          end
+        end
+        ids << model_id
+      end
+      break unless ids.empty?
+    end
+
+    ids.uniq
+  end
+
   def clear_cache!
     @mutex.synchronize do
       @cached_data = nil

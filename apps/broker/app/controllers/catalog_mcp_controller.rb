@@ -187,18 +187,29 @@ class CatalogMcpController < ActionController::API
 
     root = File.expand_path(@settings.catalog_path)
     project_config = nil
-    projects_path = File.join(root, "projects.yml")
-    if File.file?(projects_path)
-      parsed = YAML.safe_load(File.read(projects_path), permitted_classes: [], permitted_symbols: [], aliases: false)
-      if parsed.is_a?(Hash) && parsed["projects"].is_a?(Array)
-        entry = parsed["projects"].find { |item| item.is_a?(Hash) && item["name"] == project && item["compartment"] == compartment }
-        project_config = entry if entry
+    slug = catalog.project_slugs[project]
+    if slug
+      proj_path = File.expand_path(File.join(root, "projects", slug, "project.yml"))
+      if proj_path.start_with?("#{root}/") && File.file?(proj_path)
+        parsed = YAML.safe_load(File.read(proj_path), permitted_classes: [], permitted_symbols: [], aliases: false)
+        project_config = parsed if parsed.is_a?(Hash)
+      end
+    else
+      projects_path = File.join(root, "projects.yml")
+      if File.file?(projects_path)
+        parsed = YAML.safe_load(File.read(projects_path), permitted_classes: [], permitted_symbols: [], aliases: false)
+        if parsed.is_a?(Hash) && parsed["projects"].is_a?(Array)
+          entry = parsed["projects"].find { |item| item.is_a?(Hash) && item["name"] == project && item["compartment"] == compartment }
+          project_config = entry if entry
+        end
       end
     end
 
+    source_info = catalog.template_sources[template]
+    template_rel_path = source_info ? source_info[:path] : "templates/#{template}.yml"
     template_yaml = nil
     if template.is_a?(String) && CatalogProposalService::TEMPLATE_NAME_FORMAT.match?(template)
-      tpl_path = File.expand_path(File.join(root, "templates", "#{template}.yml"))
+      tpl_path = File.expand_path(File.join(root, template_rel_path))
       if tpl_path.start_with?("#{root}/") && File.file?(tpl_path)
         template_yaml = File.read(tpl_path)
       end
@@ -209,7 +220,7 @@ class CatalogMcpController < ActionController::API
       "template" => template,
       "compartment" => compartment,
       "project_config" => project_config,
-      "template_path" => "templates/#{template}.yml",
+      "template_path" => template_rel_path,
       "template_yaml" => template_yaml
     }
 

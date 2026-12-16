@@ -183,6 +183,151 @@ grants:
     );
 }
 
+#[test]
+fn catalog_check_supports_project_folder_layout_and_inline_templates_without_models_or_projects_yml() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("shared")).unwrap();
+    fs::create_dir_all(dir.path().join("templates")).unwrap();
+    fs::create_dir_all(dir.path().join("projects/cookpad")).unwrap();
+    fs::create_dir_all(dir.path().join("rules")).unwrap();
+
+    fs::write(
+        dir.path().join("routes.yml"),
+        r#"openai:
+  provider: openai
+  tags: [openai, usa-no-train]
+  allowed_harnesses: [pi, codex]
+  inference_policies: [usa-no-train, unrestricted]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("shared/inf.yml"),
+        r#"routes: [openai]
+default:
+  model: gpt-6.3-astra
+models: ["*"]
+policy: usa-no-train
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("templates/github.yml"),
+        r#"name: github
+scope: reusable
+harnesses: [pi, codex]
+grants:
+  inference:
+    routes: [openai]
+    default:
+      model: gpt-6.3-astra
+    models: ["*"]
+    policy: unrestricted
+  sandbox:
+    granted:
+      network: public
+      cpu: 1
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("repo_rules.yml"),
+        r#"default_template: github
+rules:
+  - owner: "*"
+    visibility: public
+    compartment: oss
+    default_template: github
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("projects/cookpad/project.yml"),
+        r#"name: cookpad/global-web
+compartment: cookpad
+repositories:
+  - https://github.com/cookpad/global-web.git
+template:
+  harnesses: [pi]
+  grants:
+    inference:
+      "$include": "../../shared/inf.yml"
+    sandbox:
+      granted:
+        network: public
+        cpu: 2
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("projects/cookpad/setup"),
+        "#!/usr/bin/env bash\necho ok\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("rules/guard.star"),
+        r#"def check_template(template, routes):
+    cpu = template.get("grants", {}).get("sandbox", {}).get("granted", {}).get("cpu", 0)
+    if cpu > 4:
+        fail("cpu too high")
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(ap_bin())
+        .args(["catalog", "check", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected folder catalog check to succeed; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("checked 2 template(s) against 1 rule(s)"),
+        "stdout={stdout}"
+    );
+
+    // Now violate Starlark rule on inline project template and verify it fails closed
+    fs::write(
+        dir.path().join("projects/cookpad/project.yml"),
+        r#"name: cookpad/global-web
+compartment: cookpad
+template:
+  harnesses: [pi]
+  grants:
+    inference:
+      "$include": "../../shared/inf.yml"
+    sandbox:
+      granted:
+        network: public
+        cpu: 9
+"#,
+    )
+    .unwrap();
+
+    let fail_out = Command::new(ap_bin())
+        .args(["catalog", "check", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "expected Starlark policy violation on inline project template"
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("cpu too high"),
+        "expected Starlark message, got: {fail_stderr}"
+    );
+}
+
 struct MarkdownYamlBlock {
     heading_stack: Vec<(String, String)>, // (raw_title, github_slug)
     body: String,

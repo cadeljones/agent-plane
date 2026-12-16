@@ -161,7 +161,7 @@ class TemplateCatalog
     :git_author, :source, :template, :policy_revision
   )
 
-  attr_reader :path, :revision, :resolved_revision, :projects, :project_rules, :templates, :routes, :models, :rules, :raw_templates
+  attr_reader :path, :revision, :resolved_revision, :projects, :project_rules, :templates, :routes, :models, :rules, :raw_templates, :project_slugs, :template_sources
 
   def self.load(path, revision:)
     new(path, revision: revision)
@@ -215,9 +215,15 @@ class TemplateCatalog
     @models = load_optional_models
     @rules = load_optional_rules
     @raw_templates = {}
-    @templates = load_templates
+    @template_sources = {}
+    @project_slugs = {}
+    templates = load_templates
+    @projects, @project_rules = load_projects(templates)
+    raise InvalidCatalog, "Catalog must define at least one template" if templates.empty?
+    @templates = templates.freeze
     @raw_templates.freeze
-    @projects, @project_rules = load_projects
+    @template_sources.freeze
+    @project_slugs.freeze
     validate!
     freeze
   end
@@ -843,15 +849,54 @@ class TemplateCatalog
   def list_template_files
     if @git
       out, _err, status = Open3.capture3("git", "-C", @path, "ls-tree", "--name-only", @resolved_revision, "templates/")
-      raise InvalidCatalog, "Missing templates/ directory in catalog" unless status.success?
+      return [] unless status.success?
 
-      out.lines.map(&:strip).select { |entry| entry.end_with?(".yml") }.sort
+      out.lines.map(&:strip).select { |entry| entry.end_with?(".yml", ".yaml") }.sort
     else
       dir = File.join(@path, "templates")
-      raise InvalidCatalog, "Missing templates/ directory in catalog" unless File.directory?(dir)
+      return [] unless File.directory?(dir)
 
-      Dir.children(dir).select { |entry| entry.end_with?(".yml") && File.file?(File.join(dir, entry)) }
+      Dir.children(dir).select { |entry| entry.end_with?(".yml", ".yaml") && File.file?(File.join(dir, entry)) }
         .map { |entry| "templates/#{entry}" }.sort
+    end
+  end
+
+  def list_project_files
+    if @git
+      out, _err, status = Open3.capture3("git", "-C", @path, "ls-tree", "-r", "--name-only", @resolved_revision, "projects/")
+      return [] unless status.success?
+
+      out.lines.map(&:strip).select { |entry| /\Aprojects\/[^\/]+\/project\.ya?ml\z/.match?(entry) }.sort
+    else
+      dir = File.join(@path, "projects")
+      return [] unless File.directory?(dir)
+
+      Dir.children(dir).sort.filter_map do |slug|
+        subdir = File.join(dir, slug)
+        next unless File.directory?(subdir)
+
+        if File.file?(File.join(subdir, "project.yml"))
+          "projects/#{slug}/project.yml"
+        elsif File.file?(File.join(subdir, "project.yaml"))
+          "projects/#{slug}/project.yaml"
+        end
+      end
+    end
+  end
+
+  def list_project_template_files(slug)
+    prefix = "projects/#{slug}/templates/"
+    if @git
+      out, _err, status = Open3.capture3("git", "-C", @path, "ls-tree", "--name-only", @resolved_revision, prefix)
+      return [] unless status.success?
+
+      out.lines.map(&:strip).select { |entry| entry.end_with?(".yml", ".yaml") }.sort
+    else
+      dir = File.join(@path, "projects", slug, "templates")
+      return [] unless File.directory?(dir)
+
+      Dir.children(dir).select { |entry| entry.end_with?(".yml", ".yaml") && File.file?(File.join(dir, entry)) }
+        .map { |entry| "#{prefix}#{entry}" }.sort
     end
   end
 
@@ -914,7 +959,6 @@ class TemplateCatalog
 
   def load_templates
     files = list_template_files
-    raise InvalidCatalog, "Catalog must define at least one template" if files.empty?
 
     result = {}
     files.each do |relpath|
@@ -925,9 +969,10 @@ class TemplateCatalog
       raise InvalidCatalog, "Duplicate template name: #{tpl.name}" if result.key?(tpl.name)
 
       @raw_templates[tpl.name] = data
+      @template_sources[tpl.name] = {path: relpath, inline: false}.freeze
       result[tpl.name] = tpl
     end
-    result.freeze
+    result
   end
 
   def load_composed_yaml(relpath, stack: [], allow_extends: false)
@@ -1358,31 +1403,99 @@ class TemplateCatalog
     raise InvalidCatalog, "Template #{template_name} grants.sandbox.#{section}.network is invalid: #{error.message}"
   end
 
-  def load_projects
-    data = parse_yaml(read_catalog_file("projects.yml"), source: "projects.yml")
-    global_default = data["default_template"]
-
+  def load_projects(templates)
     projects = {}
-    Array(data["projects"]).each do |entry|
-      raise InvalidCatalog, "Project entry in projects.yml must be a mapping" unless entry.is_a?(Hash)
+    rules = []
+    global_default = nil
 
-      name = entry["name"]
+    repo_rules_content = read_catalog_file("repo_rules.yml", required: false) || read_catalog_file("repo_rules.yaml", required: false)
+    if repo_rules_content
+      rr_source = read_catalog_file("repo_rules.yml", required: false) ? "repo_rules.yml" : "repo_rules.yaml"
+      rr_data = parse_yaml(repo_rules_content, source: rr_source)
+      global_default = rr_data["default_template"] if !blank?(rr_data["default_template"])
+      raw_rules = rr_data["rules"] || rr_data["project_rules"]
+      rules.concat(parse_project_rules(raw_rules, global_default: global_default, source: rr_source))
+    end
+
+    project_files = list_project_files
+    project_files.each do |relpath|
+      slug = relpath.split("/")[1]
+      entry = load_composed_yaml(relpath, allow_extends: false)
+      raise InvalidCatalog, "#{relpath} must parse as a YAML mapping" unless entry.is_a?(Hash)
+
+      name = blank?(entry["name"]) ? slug : entry["name"]
       compartment = entry["compartment"]
-      raise InvalidCatalog, "Declared project missing name" if blank?(name)
       raise InvalidCatalog, "Declared project #{name} missing compartment" if blank?(compartment)
       raise InvalidCatalog, "Duplicate declared project: #{name}" if projects.key?(name)
 
+      repos = parse_project_repositories(entry["repositories"], project: name)
+
+      inline_tpl_name = nil
+      inline_tpl_policy = nil
+      if entry.key?("template") && !entry["template"].nil?
+        raw_tpl = entry["template"]
+        raise InvalidCatalog, "#{relpath} template must be a YAML mapping" unless raw_tpl.is_a?(Hash)
+
+        tpl_data = raw_tpl.dup
+        tpl_data["name"] = slug if blank?(tpl_data["name"])
+        tpl_data["scope"] = "project-pinned" if blank?(tpl_data["scope"])
+        tpl_data["project"] = name if blank?(tpl_data["project"]) && Array(tpl_data["allowed_projects"]).empty?
+        tpl_data["compartment"] = compartment if blank?(tpl_data["compartment"]) && Array(tpl_data["allowed_compartments"]).empty?
+        tpl_data["repositories"] = repos if !tpl_data.key?("repositories") && !repos.empty?
+
+        if tpl_data.key?("extends")
+          ext_paths = extract_composition_paths(tpl_data.delete("extends"), directive: "extends", source: relpath)
+          base_map = nil
+          ext_paths.each do |ext_path|
+            target = resolve_relative_catalog_path(relpath, ext_path)
+            loaded = load_composed_yaml(target, stack: [relpath], allow_extends: true)
+            raise InvalidCatalog, "extends target #{ext_path} in #{relpath} must be a YAML mapping" unless loaded.is_a?(Hash)
+            base_map = base_map ? deep_merge_hashes(base_map, loaded) : loaded
+          end
+          tpl_data = deep_merge_hashes(base_map, tpl_data) if base_map
+        end
+
+        tpl = build_template(tpl_data, source: relpath)
+        raise InvalidCatalog, "Duplicate template name: #{tpl.name}" if templates.key?(tpl.name)
+
+        @raw_templates[tpl.name] = tpl_data
+        @template_sources[tpl.name] = {path: relpath, inline: true}.freeze
+        templates[tpl.name] = tpl
+        inline_tpl_name = tpl.name
+        inline_tpl_policy = tpl.inference_policy
+      end
+
+      list_project_template_files(slug).each do |tpl_relpath|
+        tpl_data = load_composed_yaml(tpl_relpath, allow_extends: true)
+        raise InvalidCatalog, "#{tpl_relpath} must parse as a YAML mapping" unless tpl_data.is_a?(Hash)
+
+        tpl_data = tpl_data.dup
+        tpl_data["scope"] = "project-pinned" if blank?(tpl_data["scope"])
+        tpl_data["project"] = name if blank?(tpl_data["project"]) && Array(tpl_data["allowed_projects"]).empty?
+        tpl_data["compartment"] = compartment if blank?(tpl_data["compartment"]) && Array(tpl_data["allowed_compartments"]).empty?
+
+        tpl = build_template(tpl_data, source: tpl_relpath)
+        raise InvalidCatalog, "Duplicate template name: #{tpl.name}" if templates.key?(tpl.name)
+
+        @raw_templates[tpl.name] = tpl_data
+        @template_sources[tpl.name] = {path: tpl_relpath, inline: false}.freeze
+        templates[tpl.name] = tpl
+      end
+
       raw_policy = entry["inference_policy"]
+      raw_policy = inline_tpl_policy if blank?(raw_policy) && !blank?(inline_tpl_policy)
       if name == "scratch" && blank?(raw_policy)
         raise InvalidCatalog, "Declared scratch project must specify an explicit inference_policy"
       end
       inference_policy = blank?(raw_policy) ? "unrestricted" : raw_policy
 
-      default_template = entry["default_template"] || global_default
+      default_template = entry["default_template"] || inline_tpl_name || global_default
       raise InvalidCatalog, "Declared project #{name} missing default_template" if blank?(default_template)
 
-      repos = parse_project_repositories(entry["repositories"], project: name)
+      raw_setup = entry.key?("setup") ? entry["setup"] : read_catalog_file("projects/#{slug}/setup", required: false)
+      raw_resume = entry.key?("resume") ? entry["resume"] : read_catalog_file("projects/#{slug}/resume", required: false)
 
+      @project_slugs[name] = slug.freeze
       projects[name] = DeclaredProject.new(
         name: name.freeze,
         title: (entry["title"] || name).to_s.freeze,
@@ -1391,15 +1504,64 @@ class TemplateCatalog
         default_template: default_template.freeze,
         snapshot_template: entry["snapshot_template"]&.to_s&.freeze,
         repositories: repos.freeze,
-        setup_script: validate_optional_script(entry["setup"], field: "setup", context: "project #{name}"),
-        resume_script: validate_optional_script(entry["resume"], field: "resume", context: "project #{name}"),
+        setup_script: validate_optional_script(raw_setup, field: "setup", context: "project #{name}"),
+        resume_script: validate_optional_script(raw_resume, field: "resume", context: "project #{name}"),
         git_author: validate_optional_git_author(entry["git_author"], context: "project #{name}"),
         pinned: !!entry["pinned"]
       )
     end
 
-    rules = Array(data["project_rules"]).map do |entry|
-      raise InvalidCatalog, "Project rule in projects.yml must be a mapping" unless entry.is_a?(Hash)
+    legacy_projects_content = read_catalog_file("projects.yml", required: false)
+    if legacy_projects_content
+      data = parse_yaml(legacy_projects_content, source: "projects.yml")
+      legacy_default = data["default_template"] || global_default
+
+      Array(data["projects"]).each do |entry|
+        raise InvalidCatalog, "Project entry in projects.yml must be a mapping" unless entry.is_a?(Hash)
+
+        name = entry["name"]
+        compartment = entry["compartment"]
+        raise InvalidCatalog, "Declared project missing name" if blank?(name)
+        raise InvalidCatalog, "Declared project #{name} missing compartment" if blank?(compartment)
+        raise InvalidCatalog, "Duplicate declared project: #{name}" if projects.key?(name)
+
+        raw_policy = entry["inference_policy"]
+        if name == "scratch" && blank?(raw_policy)
+          raise InvalidCatalog, "Declared scratch project must specify an explicit inference_policy"
+        end
+        inference_policy = blank?(raw_policy) ? "unrestricted" : raw_policy
+
+        default_template = entry["default_template"] || legacy_default
+        raise InvalidCatalog, "Declared project #{name} missing default_template" if blank?(default_template)
+
+        repos = parse_project_repositories(entry["repositories"], project: name)
+
+        projects[name] = DeclaredProject.new(
+          name: name.freeze,
+          title: (entry["title"] || name).to_s.freeze,
+          compartment: compartment.freeze,
+          inference_policy: inference_policy.freeze,
+          default_template: default_template.freeze,
+          snapshot_template: entry["snapshot_template"]&.to_s&.freeze,
+          repositories: repos.freeze,
+          setup_script: validate_optional_script(entry["setup"], field: "setup", context: "project #{name}"),
+          resume_script: validate_optional_script(entry["resume"], field: "resume", context: "project #{name}"),
+          git_author: validate_optional_git_author(entry["git_author"], context: "project #{name}"),
+          pinned: !!entry["pinned"]
+        )
+      end
+
+      rules.concat(parse_project_rules(data["project_rules"], global_default: legacy_default, source: "projects.yml"))
+    elsif project_files.empty? && repo_rules_content.nil?
+      raise InvalidCatalog, "Missing required catalog file: projects.yml (or projects/*/project.yml / repo_rules.yml)"
+    end
+
+    [projects.freeze, rules.freeze]
+  end
+
+  def parse_project_rules(raw_rules, global_default:, source:)
+    Array(raw_rules).map do |entry|
+      raise InvalidCatalog, "Project rule in #{source} must be a mapping" unless entry.is_a?(Hash)
 
       owner = entry["owner"]
       compartment = entry["compartment"]
@@ -1429,8 +1591,6 @@ class TemplateCatalog
         git_author: validate_optional_git_author(entry["git_author"], context: "project rule for #{owner}")
       )
     end
-
-    [projects.freeze, rules.freeze]
   end
 
   def parse_project_repositories(raw, project:)

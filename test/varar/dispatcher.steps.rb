@@ -64,8 +64,8 @@ module DispatcherSteps
       sentences: [
         "The template catalog (a stand-alone Git repository loaded at a reviewed revision shared with the access broker).",
         "A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments.",
-        "Templates supply instructions (`AGENTS.md`) and skills uniformly to every supported harness on its harness host, inside a read-only path readable within the harness's confinement boundary.",
-        "Templates are validated by plane-wide rules (including checking that every model in a template's model set is available on an allowed route and that its default model is in its model set)."
+        "Templates and projects supply instructions (`AGENTS.md`) and skills uniformly to every supported harness on its harness host, inside a read-only path readable within the harness's confinement boundary.",
+        "Templates are validated by plane-wide rules."
       ],
       status: :implemented,
       files: ["apps/dispatcher/app/services/template_catalog.rb", "apps/dispatcher/app/controllers/projects_controller.rb"],

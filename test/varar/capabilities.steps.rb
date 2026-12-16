@@ -477,7 +477,7 @@ module CapabilitiesSteps
       id: "CAP-PROPOSE-CATALOG-CHANGE",
       spec: "spec/6_capabilities.md#catalog-change-proposals",
       sentences: [
-        "With the `propose_catalog_change` capability granted, a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in `projects.yml` or its own template's `grants.sandbox` (such as `network` or compute bounds).",
+        "With the `propose_catalog_change` capability granted, a session may submit a structured diff scoped strictly to its own project's `setup`/`resume` in its catalog project directory or its own template's `grants.sandbox` (such as `network` or compute bounds).",
         "A proposal never self-applies or widens a live grant; it surfaces to the operator for approval (in GUI clients or `ap proposals`).",
         "On operator approval, the plane commits the change to the catalog Git repository, atomically reloads the access broker and dispatcher, queues a fresh project snapshot build when `setup` changed, and lets the session start a new sandbox under the updated revision."
       ],
@@ -805,8 +805,9 @@ module CapabilitiesSteps
       id: "CAP-DYNAMIC-MODEL-DISCOVERY",
       spec: "spec/6_capabilities.md#template-composition-starlark-rules-and-dynamic-model-discovery",
       sentences: [
-        "Neither harnesses nor GUI clients ship a hardcoded model list.",
-        "The dispatcher discovers live model IDs dynamically from the model gateway (combined with configured first-party route metadata for `claude` and `agy`), optionally enriches them with cached `models.dev` metadata (reasoning effort levels, context limits, modalities, release dates, pricing) without hiding newly released models absent from `models.dev`, and applies the template's Starlark `filter_models` rules.",
+        "Neither harnesses, GUI clients, nor the template catalog ship a hardcoded model list.",
+        "The access broker discovers live model IDs dynamically from upstream provider endpoints for API-key routes and from sibling provider discovery and cached `models.dev` provider catalogs for subscription, host-authenticated, and non-API-key routes.",
+        "The dispatcher enriches discovered models with cached `models.dev` metadata (reasoning effort levels, context limits, modalities, release dates, pricing) without hiding newly released models absent from `models.dev`, and applies the template's Starlark `filter_models` rules.",
         "`ap models preview <template>` live-resolves a template against the gateway and shows the exact models and winning routes available right now."
       ],
       status: :implemented,
