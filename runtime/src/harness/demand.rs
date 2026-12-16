@@ -42,6 +42,17 @@ impl std::fmt::Display for StartupFailure {
 
 impl std::error::Error for StartupFailure {}
 
+#[derive(Debug)]
+struct TerminalError(String);
+
+impl std::fmt::Display for TerminalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TerminalError {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -217,6 +228,9 @@ impl Demand {
                 .unwrap_or_else(|| "workspace startup failed".to_owned());
             return Err(StartupFailure(message).into());
         }
+        if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+            return Err(TerminalError(format!("workspace request refused: {status}")).into());
+        }
         ensure!(
             status == StatusCode::OK,
             "workspace request refused: {}",
@@ -240,6 +254,9 @@ impl Demand {
                 Ok(receipt) => {
                     consecutive_errors = 0;
                     receipt
+                }
+                Err(err) if err.is::<StartupFailure>() || err.is::<TerminalError>() => {
+                    return Err(err);
                 }
                 Err(err) => {
                     consecutive_errors += 1;
