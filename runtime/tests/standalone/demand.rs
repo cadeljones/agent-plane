@@ -126,3 +126,65 @@ fn hosted_tools_request_one_workspace_on_demand_and_wake_the_same_disk() {
     vmm.kill().unwrap();
     vmm.wait().unwrap();
 }
+
+#[test]
+fn hosted_tools_execute_concurrently_without_blocking() {
+    let (_dir, vm) = fake_harness();
+    let server = harness_server(vm.clone(), 2);
+    let dispatcher = UnixListener::bind(server.events.join("dispatcher.sock")).unwrap();
+    dispatcher.set_nonblocking(true).unwrap();
+    let harness = format!("{:032x}", 4);
+    let job = job(&server).with_file_name(&harness);
+    server.http(
+        "runtime.sock",
+        TOKEN,
+        "POST",
+        "/v1/harnesses",
+        &hosted_body(&server, 4, None, true),
+        200,
+    );
+    wait_for_pids(&server.events.join("clis"), 1);
+    let mut vmm = boot_fake_harness(&job, &vm);
+    let control = fs::read_to_string(server.events.join(format!("control-{harness}"))).unwrap();
+    let control = Path::new(control.trim_end());
+    let socket = control.with_file_name("sandbox");
+    let socket = socket.to_str().unwrap();
+    let mut guest = UnixStream::connect(control).unwrap();
+    guest.write_all(&[1]).unwrap();
+    wait_for_file(&job.join("ready"));
+    let body = json!({"tool":"read","arguments":{"path":"README"}}).to_string();
+    let token = URL_SAFE_NO_PAD.encode([3; 64]);
+    let read = || {
+        assert_eq!(
+            server.http(socket, &token, "POST", "/v1/tools", &body, 200)["exit_code"],
+            0
+        )
+    };
+    thread::scope(|scope| {
+        let init = scope.spawn(read);
+        reply(&dispatcher, &harness, "new", ID, "starting");
+        place(&server, ID, None);
+        reply(&dispatcher, &harness, "new", ID, "running");
+        init.join().unwrap();
+    });
+    fs::File::create(server.events.join("barrier-exec")).unwrap();
+    thread::scope(|scope| {
+        let one = scope.spawn(read);
+        let two = scope.spawn(read);
+        one.join().unwrap();
+        two.join().unwrap();
+    });
+    let concurrent = fs::read_dir(&server.events)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("exec-"))
+        .count();
+    assert_eq!(concurrent, 2);
+    suspend(&server, ID);
+    harness_suspend(&server, &harness, "ap-harness-suspend+jwt", &[200, 503]);
+    let mut byte = [1];
+    guest.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [0]);
+    vmm.kill().unwrap();
+    vmm.wait().unwrap();
+}

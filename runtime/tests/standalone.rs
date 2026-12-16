@@ -1358,6 +1358,14 @@ case "$1:$2" in
     fi
     cat >/dev/null
     if test -f "$events/fail-checkout"; then exit 1; fi
+    if test -f "$events/barrier-exec"; then
+      printf '%s\n' "$$" >"$events/exec-$$"
+      for i in $(seq 1 250); do
+        test "$(ls "$events"/exec-* 2>/dev/null | wc -l)" -ge 2 && exit 0
+        sleep 0.02
+      done
+      exit 1
+    fi
     if test "$last" = .agents/resume; then
       if test -f "$events/fail-resume"; then exit 1; fi
       if test -f "$events/block-resume"; then
