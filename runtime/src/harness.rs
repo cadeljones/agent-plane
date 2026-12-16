@@ -576,7 +576,7 @@ async fn run(
             .arg(image)
             .args([
                 "--cpus",
-                "1",
+                "2",
                 "--mem",
                 "1536",
                 "--storage",
