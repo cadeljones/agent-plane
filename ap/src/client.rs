@@ -764,23 +764,27 @@ pub fn run(home: &Path, uid: u32, repository: &str, command: &str) -> Result<Exi
 }
 
 pub fn snapshot(home: &Path, uid: u32, project: &str) -> Result<ExitCode> {
+    ensure!(
+        !project.trim().is_empty() && project == project.trim(),
+        "PROJECT must be nonblank without leading or trailing whitespace"
+    );
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
-    ensure!(
-        !project.trim().is_empty() && project == config.project,
-        "PROJECT must exactly match the nonblank project in client.json"
-    );
-    ensure!(
-        valid_repository(&config.repository),
-        "client.json repository must be a GitHub owner/repo"
-    );
-    launch_standalone(&home, &config, StandaloneLaunch::Snapshot)
+    if project == config.project {
+        ensure!(
+            valid_repository(&config.repository),
+            "client.json repository must be a GitHub owner/repo"
+        );
+    }
+    launch_standalone(&home, &config, StandaloneLaunch::Snapshot { project })
 }
 
 #[derive(Deserialize)]
 struct ResolvedProjectRecord {
     name: String,
     compartment: String,
+    #[serde(default)]
+    repositories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -794,7 +798,9 @@ enum StandaloneLaunch<'a> {
         repository: &'a str,
         command: &'a str,
     },
-    Snapshot,
+    Snapshot {
+        project: &'a str,
+    },
 }
 
 fn launch_standalone(
@@ -839,28 +845,67 @@ fn launch_standalone(
             }
             claims["command"] = json!(command);
         }
-        StandaloneLaunch::Snapshot => claims["snapshot"] = json!("build"),
+        StandaloneLaunch::Snapshot { project } => {
+            if project != config.project {
+                let response =
+                    dispatcher.post(PROJECTS_RESOLVE, json!({ "project": project }).to_string());
+                let resolved: ResolvedProjectPayload = match read_ok_object(response) {
+                    Ok(payload) => payload,
+                    Err(DispatcherError::Status(StatusCode::SERVICE_UNAVAILABLE)) => {
+                        bail!(
+                            "PROJECT must match the project in client.json (dispatcher has no project catalog configured)"
+                        );
+                    }
+                    Err(DispatcherError::Status(StatusCode::FORBIDDEN)) => {
+                        bail!("project {project} is not allowed by the project catalog");
+                    }
+                    Err(error) => return Err(error.for_operation("project resolution")),
+                };
+                ensure!(
+                    !resolved.project.name.trim().is_empty()
+                        && !resolved.project.compartment.trim().is_empty()
+                        && !resolved.policy_revision.trim().is_empty(),
+                    "Dispatcher project resolution returned blank launch bindings"
+                );
+                let repo = resolved
+                    .project
+                    .repositories
+                    .first()
+                    .filter(|r| valid_repository(r))
+                    .with_context(|| {
+                        format!(
+                            "resolved project '{}' has no valid GitHub owner/repo repository for snapshot build",
+                            resolved.project.name
+                        )
+                    })?;
+                claims["project"] = json!(resolved.project.name);
+                claims["compartment"] = json!(resolved.project.compartment);
+                claims["policy_revision"] = json!(resolved.policy_revision);
+                claims["repository"] = json!(repo);
+            }
+            claims["snapshot"] = json!("build");
+        }
     }
     let id = dispatcher.submit(SANDBOXES, &home.sign(claims, "JWT")?, "launch")?;
     match launch {
         StandaloneLaunch::Command { .. } => writeln!(io::stderr().lock(), "Sandbox: {id}")?,
-        StandaloneLaunch::Snapshot => writeln!(
+        StandaloneLaunch::Snapshot { .. } => writeln!(
             io::stderr().lock(),
             "Sandbox: {id}; use ap sandbox {id} to check status and output"
         )?,
     }
     let status = dispatcher.wait(&id, WAIT_LIMIT, true, None)?;
     match (&launch, &status) {
-        (StandaloneLaunch::Snapshot, SandboxStatus::Exited { exit_code: 0, .. }) => {
+        (StandaloneLaunch::Snapshot { .. }, SandboxStatus::Exited { exit_code: 0, .. }) => {
             writeln!(io::stderr().lock(), "Snapshot build succeeded.")?;
         }
-        (StandaloneLaunch::Snapshot, SandboxStatus::Exited { exit_code, .. }) => {
+        (StandaloneLaunch::Snapshot { .. }, SandboxStatus::Exited { exit_code, .. }) => {
             writeln!(
                 io::stderr().lock(),
                 "Snapshot build failed (exit code {exit_code})."
             )?;
         }
-        (StandaloneLaunch::Snapshot, SandboxStatus::Expired) => {
+        (StandaloneLaunch::Snapshot { .. }, SandboxStatus::Expired) => {
             bail!("snapshot build sandbox {id} expired without a result");
         }
         (
