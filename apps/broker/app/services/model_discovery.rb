@@ -4,6 +4,7 @@ require "uri"
 
 class ModelDiscovery
   CACHE_TTL_SECONDS = 300
+  FAILURE_CACHE_TTL_SECONDS = 30
   CONNECT_TIMEOUT_SECONDS = 3
   READ_TIMEOUT_SECONDS = 5
   MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -47,8 +48,9 @@ class ModelDiscovery
   SANITIZED_ROUTE_KEYS = %w[name provider inference_provider billing priority inference_policies allowed_harnesses status active].freeze
 
   class Cache
-    def initialize(ttl: CACHE_TTL_SECONDS)
+    def initialize(ttl: CACHE_TTL_SECONDS, failure_ttl: FAILURE_CACHE_TTL_SECONDS)
       @ttl = ttl
+      @failure_ttl = failure_ttl
       @mutex = Mutex.new
       @entries = {}
     end
@@ -64,6 +66,12 @@ class ModelDiscovery
     def store(key, models, now: Time.now.to_f)
       @mutex.synchronize do
         @entries[key] = {models: models.dup.freeze, expires_at: now + @ttl}
+      end
+    end
+
+    def store_failure(key, now: Time.now.to_f)
+      @mutex.synchronize do
+        @entries[key] = {models: [].freeze, expires_at: now + @failure_ttl}
       end
     end
 
@@ -170,6 +178,8 @@ class ModelDiscovery
         if models
           @cache.store(target[:cache_key], models)
           results[target[:name]] = models
+        else
+          @cache.store_failure(target[:cache_key])
         end
       end
     else
@@ -181,10 +191,12 @@ class ModelDiscovery
       end
       threads.each do |thread|
         target, models = thread.value
-        next unless models
-
-        @cache.store(target[:cache_key], models)
-        results[target[:name]] = models
+        if models
+          @cache.store(target[:cache_key], models)
+          results[target[:name]] = models
+        else
+          @cache.store_failure(target[:cache_key])
+        end
       end
     end
 

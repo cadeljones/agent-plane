@@ -24,6 +24,7 @@ use tempfile::NamedTempFile;
 pub const SMOLVM_VERSION: &str = "smolvm 1.41.0\n";
 pub const ENTRY: &str = "engine-entry";
 pub const IMAGE_CACHE: &str = "public-images";
+pub const IMAGE_SEEDS: &str = "image-seeds";
 const CLI: &str = "cli";
 const CLI_GUARD: &str = "cli-guard";
 const CLI_WORKER: &str = "cli-worker";
@@ -231,10 +232,16 @@ pub fn cache_path(home: &Path) -> PathBuf {
 pub fn link_image_cache(home: &Path) -> Result<()> {
     let cache = cache_path(home);
     fs::create_dir_all(&cache)?;
+    let root = env::current_dir()?;
     symlink(
-        env::current_dir()?.join(IMAGE_CACHE),
+        root.join(IMAGE_CACHE),
         cache.join("smolvm-image-archives"),
     )?;
+    let seeds = root.join(IMAGE_SEEDS);
+    fs::create_dir_all(&seeds)?;
+    let smolvm_cache = cache.join("smolvm");
+    fs::create_dir_all(&smolvm_cache)?;
+    symlink(seeds, smolvm_cache.join("image-seeds"))?;
     durable(&open_directory(&cache)?)?;
     if cfg!(target_os = "macos") {
         durable(&open_directory(&home.join("Library"))?)?;

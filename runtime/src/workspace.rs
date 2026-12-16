@@ -991,7 +991,7 @@ fn mark(job: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn acquire(job: &Path, lease: &Lease, space: &Workspace, prepared: bool) -> Result<PathBuf> {
+fn acquire(job: &Path, lease: &Lease, space: &Workspace, _prepared: bool) -> Result<PathBuf> {
     let _gate = engine::try_gate(job)?.context("workspace finalization in progress")?;
     ensure!(
         !ending(job)? && crate::lease::now()? < lease.exp,
@@ -1040,9 +1040,7 @@ fn acquire(job: &Path, lease: &Lease, space: &Workspace, prepared: bool) -> Resu
         let pending = TempDir::new_in(root)?;
         let vm = pending.path().join("vm");
         fs::create_dir(&vm)?;
-        if prepared {
-            engine::link_image_cache(&vm)?;
-        }
+        engine::link_image_cache(&vm)?;
         let placement = Placement {
             id: lease.sub.clone(),
             previous: None,
