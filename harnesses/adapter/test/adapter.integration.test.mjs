@@ -959,3 +959,56 @@ test('P3-BUG-001 & P3-BUG-006: agy stream-json init/step_update/result emit tool
   assert.deepEqual(texts, ['All done.']);
   assert.equal(out.filter(e => e.type === 'invocation_complete').length, 1);
 });
+
+test('codex adapter suppresses transient Reconnecting... N/M errors while preserving fatal errors', () => {
+  const frames = [
+    { type: 'thread.started', thread_id: 'thread_reconnect' },
+    { type: 'turn.started' },
+    { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion: 502 Bad Gateway)' },
+    { type: 'error', message: 'Reconnecting... 2/5 (retrying)' },
+    { type: 'item.completed', item: { id: 'item_1', type: 'agent_message', text: 'Recovered cleanly.' } },
+    { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 4 } },
+  ];
+
+  const out = runAdapterCli('codex', frames);
+  assert.equal(out.filter(e => e.type === 'error').length, 0);
+  assert.deepEqual(
+    out.filter(e => e.type === 'text_delta').map(e => e.text),
+    ['Recovered cleanly.'],
+  );
+  assert.equal(out.filter(e => e.type === 'invocation_complete').length, 1);
+
+  const fatalOut = runAdapterCli('codex', [
+    { type: 'turn.started' },
+    { type: 'error', message: 'Quota exceeded' },
+  ]);
+  const fatalErrors = fatalOut.filter(e => e.type === 'error');
+  assert.equal(fatalErrors.length, 1);
+  assert.equal(fatalErrors[0].message, 'Quota exceeded');
+});
+
+test('HL-BUG-002: pi adapter unwraps double-underscore MCP tool names like t3__html_render', () => {
+  const frames = [
+    {
+      type: 'tool_execution_start',
+      toolCallId: 'toolu_pi_html',
+      toolName: 't3__html_render',
+      args: { html: '<h1>HL_PI_RENDER_OK</h1>', title: 'HL PI', height: 150 },
+    },
+    {
+      type: 'tool_execution_end',
+      toolCallId: 'toolu_pi_html',
+      toolName: 't3__html_render',
+      result: JSON.stringify({ htmlRender: { attachmentId: 'att-pi-1', title: 'HL PI', height: 150 } }),
+      isError: false,
+    },
+  ];
+
+  const out = runAdapterCli('pi', frames);
+  const call = out.find(e => e.type === 'tool_call');
+  const res = out.find(e => e.type === 'tool_result');
+  assert.equal(call.tool, 'html_render');
+  assert.equal(call.toolkit, 't3');
+  assert.equal(res.tool, 'html_render');
+  assert.equal(res.toolkit, 't3');
+});

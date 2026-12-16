@@ -190,6 +190,13 @@ export function unwrapToolCall(rawTool, rawArgs = {}, explicitServer = undefined
     return unwrapToolCall(innerTool, argsObj, server);
   }
 
+  // Case 4b: Double-underscore delimited `<server>__<tool>` (e.g. Pi MCP adapter `t3__html_render`)
+  const dunder = /^([A-Za-z0-9-]+)__([A-Za-z0-9_.-]+)$/.exec(toolName);
+  if (dunder) {
+    const [, server, innerTool] = dunder;
+    return unwrapToolCall(innerTool, argsObj, server);
+  }
+
   // Case 5: Bare or aliased local sandbox / GUI tool
   const bare = canonicalBareTool(toolName);
   if (bare) {
@@ -871,12 +878,17 @@ export function createAdapter(harness) {
         events.push({ type: 'state_change', state: 'failed' });
         break;
 
-      case 'error':
+      case 'error': {
+        const msg = String(ev.message ?? ev.error?.message ?? ev.error ?? 'Unknown Codex error');
+        if (/^Reconnecting\.\.\.\s*\d+\/\d+/i.test(msg.trim())) {
+          break;
+        }
         events.push({
           type: 'error',
-          message: String(ev.message ?? ev.error?.message ?? ev.error ?? 'Unknown Codex error'),
+          message: msg,
         });
         break;
+      }
 
       default:
         break;
