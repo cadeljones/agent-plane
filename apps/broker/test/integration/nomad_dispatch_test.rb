@@ -411,7 +411,9 @@ class NomadDispatchTest < PlacementsTest
       assert_nil job["ParameterizedJob"]
       assert_equal id, job.fetch("Meta").fetch("placement")
       resources = job.fetch("TaskGroups").first.fetch("Tasks").first.fetch("Resources")
-      assert_equal({"CPU" => cpus * 1000, "MemoryMB" => memory_mib, "MemoryMaxMB" => 0}, resources)
+      expected_min_mem = [memory_mib, NomadDispatch::SANDBOX_MIN_MEMORY_MIB].min
+      expected_max_mem = memory_mib > expected_min_mem ? memory_mib : 0
+      assert_equal({"CPU" => NomadDispatch::SANDBOX_MIN_CPU_MHZ, "MemoryMB" => expected_min_mem, "MemoryMaxMB" => expected_max_mem}, resources)
     else
       request = @nomad.requests.pop(true)
       assert_equal ["POST", "/v1/job/#{parent}/dispatch?namespace=agent-plane&idempotency_token=#{id}"], [request.method, request.path]

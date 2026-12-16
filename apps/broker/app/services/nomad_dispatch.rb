@@ -12,6 +12,8 @@ class NomadDispatch
   NAME = /\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\z/
   DNS_LABEL = /\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
   SANDBOX_PROFILE = [1, 512].freeze
+  SANDBOX_MIN_CPU_MHZ = 100
+  SANDBOX_MIN_MEMORY_MIB = 256
   MAX_REPLY_BYTES = 4096
   MAX_JOB_BYTES = 65_536
   STRIPPED_JOB_FIELDS = %w[
@@ -226,7 +228,12 @@ class NomadDispatch
     meta = job["Meta"].is_a?(Hash) ? job["Meta"].dup : {}
     job["Meta"] = meta.merge("placement" => placement)
 
-    cpu_mhz = lease.cpus * 1000
+    # Template cpu/memory are enforced as upper limits (passed to smolvm and
+    # Nomad MemoryMaxMB); Nomad scheduling reservations use aggressive minimums
+    # to bin-pack and allow overcommit across I/O-bound agent workloads.
+    cpu_mhz = SANDBOX_MIN_CPU_MHZ
+    memory_min_mib = [lease.memory_mib, SANDBOX_MIN_MEMORY_MIB].min
+    memory_max_mib = lease.memory_mib > memory_min_mib ? lease.memory_mib : 0
     task_groups = job["TaskGroups"]
     raise ProvisionerClient::Unconfirmed unless task_groups.is_a?(Array) && !task_groups.empty?
     task_groups.each do |group|
@@ -237,8 +244,8 @@ class NomadDispatch
         resources = task["Resources"].is_a?(Hash) ? task["Resources"] : {}
         task["Resources"] = resources.merge(
           "CPU" => cpu_mhz,
-          "MemoryMB" => lease.memory_mib,
-          "MemoryMaxMB" => 0
+          "MemoryMB" => memory_min_mib,
+          "MemoryMaxMB" => memory_max_mib
         )
       end
     end
