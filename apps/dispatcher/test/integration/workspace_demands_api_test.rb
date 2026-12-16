@@ -246,6 +246,40 @@ class WorkspaceDemandsApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "SWARM-007: retries transient connection refused during Broker rollout and succeeds when Broker comes back" do
+    probe = TCPServer.new("127.0.0.1", 0)
+    port = probe.addr[1]
+    probe.close
+
+    body_json = JSON.generate(receipt("running"))
+    server_ready = Queue.new
+    server_thread = Thread.new do
+      sleep 0.15
+      srv = TCPServer.new("127.0.0.1", port)
+      server_ready << srv
+      client = srv.accept
+      request_line = client.gets
+      while (line = client.gets) && line != "\r\n"; end
+      if request_line&.include?("POST")
+        # drain body if Content-Length present (connection: close)
+      end
+      client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body_json.bytesize}\r\nConnection: close\r\n\r\n#{body_json}")
+      client.close
+    rescue IOError, Errno::EBADF
+      nil
+    ensure
+      srv&.close
+    end
+
+    configure("http://127.0.0.1:#{port}")
+    create_placement
+    demand
+    assert_response :ok
+    assert_equal({"sandbox_id" => SANDBOX_ID, "status" => "running"}, response.parsed_body)
+  ensure
+    server_thread&.join(3)
+  end
+
   private
 
   def create_placement(**overrides)

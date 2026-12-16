@@ -260,34 +260,50 @@ class BrokerClient
     body.slice("sandbox_id", "status")
   end
 
-  def exchange(method, uri, max_nesting: 4, timeout: nil, extra_headers: {}, **options)
-    transport = @socket ? {transport: "unix", addresses: [@socket]} : {}
-    session = HTTPX.plugin(:stream).with(
-      **transport, debug_level: 1, debug_redact: true, decompress_response_body: false,
-      http1_class: BoundedHttp1, max_response_body_size: MAX_REPLY_BYTES, ssl: {alpn_protocols: ["http/1.1"]},
-      timeout: timeout || {connect_timeout: 3, total_request_timeout: 25},
-      headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"}.merge(extra_headers)
-    )
-    stream = session.request(method, uri, stream: true, **options)
-    bytes = +"".b
-    begin
-      stream.each do |chunk|
-        raise Unconfirmed if bytes.bytesize + chunk.bytesize > MAX_REPLY_BYTES
-        bytes << chunk
-      end
-      response = stream.request.response
-    rescue HTTPX::HTTPError => error
-      response = error.response
-    end
-    raise Unconfirmed unless bytes.force_encoding(Encoding::UTF_8).valid_encoding?
-    body = JSON.parse(bytes, allow_comments: false, allow_duplicate_key: false, max_nesting: max_nesting)
-    raise Unconfirmed unless body.is_a?(Hash)
+  CONNECT_RETRY_DELAYS = [0.2, 0.4, 0.8, 1.2].freeze
 
-    [response.status, body]
-  rescue HTTPX::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, JSON::ParserError
-    raise Unconfirmed
-  ensure
-    response&.close
-    session&.close
+  def exchange(method, uri, max_nesting: 4, timeout: nil, extra_headers: {}, **options)
+    attempt = 0
+    begin
+      response = nil
+      session = nil
+      transport = @socket ? {transport: "unix", addresses: [@socket]} : {}
+      session = HTTPX.plugin(:stream).with(
+        **transport, debug_level: 1, debug_redact: true, decompress_response_body: false,
+        http1_class: BoundedHttp1, max_response_body_size: MAX_REPLY_BYTES, ssl: {alpn_protocols: ["http/1.1"]},
+        timeout: timeout || {connect_timeout: 3, total_request_timeout: 25},
+        headers: {"Authorization" => "Bearer #{@token}", "Accept" => "application/json", "Accept-Encoding" => "identity", "Connection" => "close"}.merge(extra_headers)
+      )
+      stream = session.request(method, uri, stream: true, **options)
+      bytes = +"".b
+      begin
+        stream.each do |chunk|
+          raise Unconfirmed if bytes.bytesize + chunk.bytesize > MAX_REPLY_BYTES
+          bytes << chunk
+        end
+        response = stream.request.response
+      rescue HTTPX::HTTPError => error
+        response = error.response
+      end
+      raise Unconfirmed unless bytes.force_encoding(Encoding::UTF_8).valid_encoding?
+      body = JSON.parse(bytes, allow_comments: false, allow_duplicate_key: false, max_nesting: max_nesting)
+      raise Unconfirmed unless body.is_a?(Hash)
+
+      [response.status, body]
+    rescue HTTPX::ConnectionError, Errno::ECONNREFUSED, Errno::ENOENT
+      response&.close
+      session&.close
+      delay = CONNECT_RETRY_DELAYS[attempt]
+      raise Unconfirmed unless delay
+
+      attempt += 1
+      sleep(delay)
+      retry
+    rescue HTTPX::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, JSON::ParserError
+      raise Unconfirmed
+    ensure
+      response&.close
+      session&.close
+    end
   end
 end

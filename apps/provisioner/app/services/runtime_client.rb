@@ -16,6 +16,7 @@ class RuntimeClient
   SANDBOX_OUTPUT_TRANSPORT = BOUNDED_TRANSPORT.merge(max_response_body_size: 4 * 1024 * 1024).freeze
   PANE_TRANSPORT = BOUNDED_TRANSPORT.merge(max_response_body_size: 64 * 1024).freeze
   SANDBOX_STATUSES = %w[starting running suspended archived exited].freeze
+  CONNECT_RETRY_DELAYS = [0.2, 0.4, 0.8, 1.2].freeze
 
   def initialize(configuration)
     @configuration = configuration
@@ -59,20 +60,32 @@ class RuntimeClient
       "Accept-Encoding" => "identity",
       "Connection" => "close"
     }
-    session = HTTPX.with(
-      transport: "unix", addresses: [@configuration.runtime_socket],
-      debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 10},
-      headers: headers,
-      **PANE_TRANSPORT
-    )
-    upstream = session.post("#{HARNESSES_PATH}/#{harness_id}/pane", body: body)
-    return failure(:runtime_unavailable) if upstream.is_a?(HTTPX::ErrorResponse)
+    attempt = 0
+    loop do
+      session = HTTPX.with(
+        transport: "unix", addresses: [@configuration.runtime_socket],
+        debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 10},
+        headers: headers,
+        **PANE_TRANSPORT
+      )
+      upstream = session.post("#{HARNESSES_PATH}/#{harness_id}/pane", body: body)
+      if upstream.is_a?(HTTPX::ErrorResponse)
+        if retryable_connect_error?(upstream.error) && (delay = CONNECT_RETRY_DELAYS[attempt])
+          upstream.close
+          session.close
+          attempt += 1
+          sleep(delay)
+          next
+        end
+        return failure(:runtime_unavailable)
+      end
 
-    content_type = upstream.headers["content-type"].to_s.split(";", 2).first
-    Response.new(upstream.status, upstream.to_s, (content_type == "application/json") ? content_type : "text/plain")
-  ensure
-    upstream&.close
-    session&.close
+      content_type = upstream.headers["content-type"].to_s.split(";", 2).first
+      return Response.new(upstream.status, upstream.to_s, (content_type == "application/json") ? content_type : "text/plain")
+    ensure
+      upstream&.close
+      session&.close
+    end
   end
 
   def connect_preview(body, preview_id:)
@@ -108,44 +121,63 @@ class RuntimeClient
     headers = {"Authorization" => @configuration.runtime_authorization, "Accept" => "application/json", "Connection" => "close"}
     headers["Accept-Encoding"] = "identity" if bounded
     headers["Content-Type"] = "application/json" if kind == :preview
-    session = HTTPX.with(
-      transport: "unix", addresses: [@configuration.runtime_socket],
-      debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 30},
-      headers: headers,
-      **transport
-    )
-    upstream = session.request(method, url, **options)
-    return failure(:runtime_unavailable) if upstream.is_a?(HTTPX::ErrorResponse)
-
-    if upstream.status == 200
-      body = upstream.to_s
-      return harness_success(body, resource_id) if kind == :harness
-      return preview_success(body, resource_id) if kind == :preview
-      return cancel_success(body, resource_id) if kind == :cancel
-      return nomad_sandbox_success(body, resource_id, details: sandbox_details, show: sandbox_show) if @configuration.nomad?
-      return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, resource_id, output: sandbox_show)
-
-      Response.new(200, body, "application/json")
-    elsif upstream.status == 202 && @configuration.nomad? && pending && upstream.to_s.empty?
-      if pending == :suspend
-        Response.new(503, JSON.generate(error: :operation_pending), "application/json")
-      else
-        id_key = (kind == :harness) ? :harness_id : :sandbox_id
-        queued_response(resource_id, id_key)
+    attempt = 0
+    loop do
+      session = HTTPX.with(
+        transport: "unix", addresses: [@configuration.runtime_socket],
+        debug_level: 1, debug_redact: true, timeout: {connect_timeout: 2, total_request_timeout: 30},
+        headers: headers,
+        **transport
+      )
+      upstream = session.request(method, url, **options)
+      if upstream.is_a?(HTTPX::ErrorResponse)
+        if retryable_connect_error?(upstream.error) && (delay = CONNECT_RETRY_DELAYS[attempt])
+          upstream.close
+          session.close
+          attempt += 1
+          sleep(delay)
+          next
+        end
+        return failure(:runtime_unavailable)
       end
-    elsif upstream.status == 404 && sandbox_show && @configuration.nomad? && upstream.to_s.empty?
-      Response.new(404, JSON.generate(error: :unknown_sandbox), "application/json")
-    elsif (400..599).cover?(upstream.status)
-      return rejection(upstream.status) if bounded
 
-      content_type = upstream.headers["content-type"].to_s.split(";", 2).first
-      Response.new(upstream.status, upstream.to_s, (content_type == "application/json") ? content_type : "text/plain")
-    else
-      failure(:invalid_runtime_response)
+      if upstream.status == 200
+        body = upstream.to_s
+        return harness_success(body, resource_id) if kind == :harness
+        return preview_success(body, resource_id) if kind == :preview
+        return cancel_success(body, resource_id) if kind == :cancel
+        return nomad_sandbox_success(body, resource_id, details: sandbox_details, show: sandbox_show) if @configuration.nomad?
+        return failure(:invalid_runtime_response) unless valid_sandbox_success?(body, resource_id, output: sandbox_show)
+
+        return Response.new(200, body, "application/json")
+      elsif upstream.status == 202 && @configuration.nomad? && pending && upstream.to_s.empty?
+        if pending == :suspend
+          return Response.new(503, JSON.generate(error: :operation_pending), "application/json")
+        else
+          id_key = (kind == :harness) ? :harness_id : :sandbox_id
+          return queued_response(resource_id, id_key)
+        end
+      elsif upstream.status == 404 && sandbox_show && @configuration.nomad? && upstream.to_s.empty?
+        return Response.new(404, JSON.generate(error: :unknown_sandbox), "application/json")
+      elsif (400..599).cover?(upstream.status)
+        return rejection(upstream.status) if bounded
+
+        content_type = upstream.headers["content-type"].to_s.split(";", 2).first
+        return Response.new(upstream.status, upstream.to_s, (content_type == "application/json") ? content_type : "text/plain")
+      else
+        return failure(:invalid_runtime_response)
+      end
+    ensure
+      upstream&.close
+      session&.close
     end
-  ensure
-    upstream&.close
-    session&.close
+  end
+
+  def retryable_connect_error?(error)
+    return false unless error
+
+    error.is_a?(HTTPX::ConnectionError) || error.is_a?(Errno::ECONNREFUSED) || error.is_a?(Errno::ENOENT) ||
+      (error.respond_to?(:cause) && retryable_connect_error?(error.cause))
   end
 
   def queued_response(resource_id, id_key)

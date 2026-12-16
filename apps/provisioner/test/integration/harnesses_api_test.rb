@@ -286,6 +286,35 @@ class HarnessesApiTest < ActionDispatch::IntegrationTest
     assert_equal :wait_readable, @server.accept_nonblock(exception: false)
   end
 
+  test "SWARM-011: retries pane exchange when runtime socket briefly disappears during ap-runtime rollout" do
+    pane_token = Base64.urlsafe_encode64(SecureRandom.random_bytes(64), padding: false)
+    pane_headers = {"Authorization" => "Bearer #{pane_token}", "Content-Type" => "application/json"}
+    payload = JSON.generate(offset: 0, input: "", eof: false)
+    frame = {"offset" => 0, "data" => "", "closed" => false}
+    frame_json = JSON.generate(frame)
+
+    socket_path = Rails.application.config.x.provisioner.runtime_socket
+    @server.close
+    File.delete(socket_path) if File.exist?(socket_path)
+
+    rebind_thread = Thread.new do
+      sleep 0.15
+      @server = UNIXServer.new(socket_path)
+      client = @server.accept
+      while (line = client.gets) && line != "\r\n"; end
+      client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{frame_json.bytesize}\r\nConnection: close\r\n\r\n#{frame_json}")
+      client.close
+    rescue IOError, Errno::EBADF
+      nil
+    end
+
+    post "#{PLACEMENT_PATH}/pane", params: payload, headers: pane_headers
+    assert_response :ok
+    assert_equal frame, response.parsed_body
+  ensure
+    rebind_thread&.join(3)
+  end
+
   private
 
   def chunked_reply(status, *chunks)
