@@ -77,8 +77,9 @@ EOF
       }
 
       resources {
-        cpu    = 1000
-        memory = 512
+        cpu        = 100
+        memory     = 256
+        memory_max = 512
       }
     }
   }
