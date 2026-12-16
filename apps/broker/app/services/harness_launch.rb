@@ -54,7 +54,7 @@ class HarnessLaunch
     lease.confirm!(@client.start_harness(lease))
   end
 
-  def suspend(lease, token)
+  def suspend(lease, token, suspend_workspace: false)
     claims = verify(token, "ap-host-suspend+jwt", [SUSPEND], 60)
     now = Time.now.to_i
     unless claims["sub"] == lease.harness_id && claims["session_id"] == lease.session_id &&
@@ -72,6 +72,7 @@ class HarnessLaunch
     grant = CompactJws.sign({"aud" => lease.runtime_id, "sub" => lease.harness_id, "iat" => now, "exp" => claims["exp"]},
       @settings.lease_key, type: "ap-harness-suspend+jwt")
     confirmed = lease.confirm!(@client.suspend_harness(lease, grant))
+    suspend_session_workspace(lease, now) if suspend_workspace
     SessionIdentityRevocation.revoke!(
       session_id: lease.session_id,
       settings: @settings,
@@ -84,6 +85,21 @@ class HarnessLaunch
   end
 
   private
+
+  def suspend_session_workspace(lease, now)
+    workspace = SandboxLease.current_workspace(lease.session_id)
+    return unless workspace && %w[starting running].include?(workspace.status) && workspace.expires_at > now
+
+    ws_grant = CompactJws.sign(
+      {"aud" => workspace.runtime_id, "sub" => workspace.sandbox_id, "iat" => now, "exp" => [now + 60, workspace.expires_at].min},
+      @settings.lease_key,
+      type: "ap-suspend+jwt"
+    )
+    status = @client.lifecycle(workspace, "suspend", ws_grant)
+    workspace.confirm!(status)
+  rescue ProvisionerClient::Unconfirmed, ProvisionerClient::Rejected => error
+    Rails.logger.warn("harness suspend workspace cleanup skipped session_id=#{lease.session_id} sandbox_id=#{workspace&.sandbox_id} error=#{error.class}")
+  end
 
   def id?(value)
     value.is_a?(String) && LaunchAuthorization::OPERATION_ID.match?(value)
