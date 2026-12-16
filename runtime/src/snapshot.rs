@@ -240,12 +240,9 @@ pub fn restore(job: &Path, state: &Path, lease: &Lease, disks: Option<[File; 2]>
             "cloned disk is not private"
         );
         cloned.set_permissions(fs::Permissions::from_mode(0o600))?;
-        durable(&cloned)?;
         let mut marker = File::create_new(target.join(format!("{name}.formatted")))?;
         marker.write_all(b"1")?;
-        durable(&marker)?;
     }
-    durable(&engine::open_directory(&target)?)?;
     Ok(())
 }
 

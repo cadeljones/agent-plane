@@ -467,7 +467,11 @@ func TestTokenSchemeStandInForGhCLI(t *testing.T) {
 	}))
 	defer upstream.Close()
 
+	var brokerRepo string
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		brokerRepo = payload["repository"]
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"authorized":    true,
@@ -489,7 +493,7 @@ func TestTokenSchemeStandInForGhCLI(t *testing.T) {
 	proxy := httptest.NewServer(h)
 	defer proxy.Close()
 
-	req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/api/graphql", strings.NewReader(`{"query":"{ viewer { login } }"}`))
+	req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/api/graphql", strings.NewReader(`{"query":"query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id}}","variables":{"owner":"puma","repo":"puma"}}`))
 	req.Header.Set("Authorization", "token "+standInToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -499,6 +503,9 @@ func TestTokenSchemeStandInForGhCLI(t *testing.T) {
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK for token scheme, got %d", resp.StatusCode)
+	}
+	if brokerRepo != "puma/puma" {
+		t.Fatalf("expected GraphQL repository puma/puma, got %q", brokerRepo)
 	}
 	if upstreamAuth != "Bearer "+realToken {
 		t.Fatalf("expected swapped Bearer token, got %q", upstreamAuth)

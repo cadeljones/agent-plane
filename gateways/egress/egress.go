@@ -377,7 +377,34 @@ func extractRepository(r *http.Request, reqPath string) string {
 		}
 	}
 
+	// GitHub GraphQL API (used by `gh issue list`, `gh pr list`, etc.):
+	// extract owner/repo from JSON variables while restoring r.Body for forwarding.
+	if (trimmed == "graphql" || trimmed == "api/graphql") && r.Method == http.MethodPost && r.Body != nil {
+		const maxGraphQLPeek = 256 * 1024
+		peek, err := io.ReadAll(io.LimitReader(r.Body, maxGraphQLPeek))
+		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), r.Body))
+		if err == nil && len(peek) > 0 {
+			var gql struct {
+				Variables map[string]any `json:"variables"`
+			}
+			if json.Unmarshal(peek, &gql) == nil && gql.Variables != nil {
+				owner, _ := gql.Variables["owner"].(string)
+				repoName, _ := gql.Variables["repo"].(string)
+				if repoName == "" {
+					repoName, _ = gql.Variables["name"].(string)
+				}
+				if validRepoPart(owner) && validRepoPart(repoName) {
+					return owner + "/" + repoName
+				}
+			}
+		}
+	}
+
 	return ""
+}
+
+func validRepoPart(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\ \t\r\n")
 }
 
 func (h *handler) authorizeWithBroker(ctx context.Context, standInToken, repo, host string) (brokerEgressResponse, int, error) {
