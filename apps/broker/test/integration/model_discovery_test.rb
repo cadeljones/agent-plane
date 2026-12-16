@@ -431,6 +431,114 @@ class ModelDiscoveryTest < PlacementsTest
     end
   end
 
+  test "SWARM-003: api_key route whose live /v1/models fails does not fall back to models.dev" do
+    failing_openai_url = start_stub_server do |_path, _headers|
+      [400, JSON.generate({"error" => {"message" => "invalid api key"}})]
+    end
+
+    models_dev = ModelsDevCatalog.new(data: {
+      "openai" => {"models" => {"gpt-5.4-mini" => {"family" => "gpt-5"}, "gpt-6.3-astra" => {"family" => "gpt-6"}}}
+    })
+
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "templates"))
+      File.write(File.join(dir, "routes.yml"), <<~YAML)
+        openai:
+          provider: openai
+          inference_provider: openai
+          auth_mode: api_key
+          priority: 20
+          allowed_harnesses: [pi, codex]
+          inference_policies: [unrestricted]
+      YAML
+      File.write(File.join(dir, "templates/default.yml"), <<~YAML)
+        name: default
+        scope: reusable
+        inference_policy: unrestricted
+        harnesses: [pi, codex]
+        model: gpt-6.3-astra
+        model_set: ["*"]
+      YAML
+      File.write(File.join(dir, "projects.yml"), <<~YAML)
+        default_template: default
+        projects:
+          - name: scratch
+            compartment: lab
+            inference_policy: unrestricted
+            repositories: []
+            default_template: default
+      YAML
+
+      env = @env.merge(
+        "BROKER_CATALOG_PATH" => dir,
+        "BROKER_CATALOG_REVISION" => "local",
+        "BROKER_ROUTE_OPENAI_API_KEY" => "not-a-valid-key",
+        "BROKER_ROUTE_OPENAI_MODELS_URL" => failing_openai_url
+      )
+      settings = BrokerSettings.new(env)
+      result = ModelDiscovery.new(settings, env: env, models_dev: models_dev).discover(compartment: "lab")
+      openai_models = result["models"].select { |m| m["route"] == "openai" }
+      assert_empty openai_models, "expected failed api_key route not to advertise models.dev fallback, got #{openai_models.inspect}"
+    end
+  end
+
+  test "SWARM-002: route allowed_models globs filter out unsupported models from discovery" do
+    models_dev = ModelsDevCatalog.new(data: {
+      "google" => {
+        "models" => {
+          "gemini-4-neon" => {"family" => "gemini-4"},
+          "gemini-4-hydrogen" => {"family" => "gemini-4"},
+          "gemini-3.8-flash" => {"family" => "gemini-3"}
+        }
+      },
+      "anthropic" => {
+        "models" => {
+          "claude-opus-5-5" => {"family" => "claude-opus"},
+          "claude-sonnet-5-5" => {"family" => "claude-sonnet"},
+          "claude-haiku-5-5" => {"family" => "claude-haiku"}
+        }
+      }
+    })
+
+    Dir.mktmpdir do |dir|
+      FileUtils.mkdir_p(File.join(dir, "templates"))
+      File.write(File.join(dir, "routes.yml"), <<~YAML)
+        agy:
+          provider: agy
+          inference_provider: google
+          models_providers: [google, anthropic]
+          allowed_models: ["gemini-4-*", "claude-opus-*", "claude-sonnet-*"]
+          auth_mode: host_auth
+          priority: 10
+          allowed_harnesses: [agy]
+          inference_policies: [unrestricted]
+      YAML
+      File.write(File.join(dir, "templates/default.yml"), <<~YAML)
+        name: default
+        scope: reusable
+        inference_policy: unrestricted
+        harnesses: [agy]
+        model: gemini-4-neon
+        model_set: ["*"]
+      YAML
+      File.write(File.join(dir, "projects.yml"), <<~YAML)
+        default_template: default
+        projects:
+          - name: scratch
+            compartment: lab
+            inference_policy: unrestricted
+            repositories: []
+            default_template: default
+      YAML
+
+      env = @env.merge("BROKER_CATALOG_PATH" => dir, "BROKER_CATALOG_REVISION" => "local")
+      settings = BrokerSettings.new(env)
+      result = ModelDiscovery.new(settings, env: env, models_dev: models_dev).discover(compartment: "lab")
+      agy_ids = result["models"].select { |m| m["route"] == "agy" }.map { |m| m["id"] }.sort
+      assert_equal %w[claude-opus-5-5 claude-sonnet-5-5 gemini-4-hydrogen gemini-4-neon], agy_ids
+    end
+  end
+
   private
 
   def start_stub_server(&handler)

@@ -388,6 +388,9 @@ class ModelDiscovery
     active_routes.each do |route_name, route|
       next if live_by_route.key?(route_name)
 
+      provider = route["provider"] || route["inference_provider"]
+      next if determine_auth_mode(route, provider) == "api_key"
+
       providers = route_discovery_providers(route)
       next if providers.empty?
 
@@ -445,6 +448,8 @@ class ModelDiscovery
       route_harnesses = route["allowed_harnesses"].is_a?(Array) && !route["allowed_harnesses"].empty? ? route["allowed_harnesses"] : nil
 
       discovered_ids.each do |model_id|
+        next unless route_allows_model?(route, model_id)
+
         key = [model_id, route_name]
         next if seen[key]
         seen[key] = true
@@ -481,6 +486,7 @@ class ModelDiscovery
     catalog_models.each do |entry|
       route_name = entry["route"]
       next unless active_routes.key?(route_name)
+      next unless route_allows_model?(active_routes[route_name], entry["id"])
 
       key = [entry["id"], route_name]
       next if seen[key]
@@ -490,6 +496,15 @@ class ModelDiscovery
     end
 
     merged
+  end
+
+  def route_allows_model?(route, model_id)
+    return true unless route.is_a?(Hash)
+
+    allowed = route["allowed_models"]
+    return true unless allowed.is_a?(Array) && !allowed.empty?
+
+    allowed.any? { |pattern| pattern.is_a?(String) && File.fnmatch?(pattern, model_id.to_s, File::FNM_CASEFOLD) }
   end
 
   def determine_auth_mode(route, provider)
