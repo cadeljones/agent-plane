@@ -534,19 +534,30 @@ async fn run(
         }
     };
     let control = UnixListener::bind(socket("control"))?;
-    let tools = if let Some(token) = &identity.tool_token {
-        let workspace = demand::Workspace::new(grant, &identity, config.broker_url.as_deref())?;
+    let (tools, workspace_prewarm) = if let Some(token) = &identity.tool_token {
+        let workspace = Arc::new(demand::Workspace::new(
+            grant,
+            &identity,
+            config.broker_url.as_deref(),
+        )?);
         fs::write(settings.join("session.token"), token)?;
-        Some(relay::tools(
+        let listener = relay::tools(
             &socket("sandbox"),
             job,
-            workspace,
+            Arc::clone(&workspace),
             token.clone(),
-        )?)
+        )?;
+        (Some(listener), Some(workspace))
     } else {
-        None
+        (None, None)
     };
-    let model = relay::model(&socket("model"), job, grant, identity.model_token)?;
+    let model = relay::model(
+        &socket("model"),
+        job,
+        grant,
+        identity.model_token,
+        workspace_prewarm.clone(),
+    )?;
     let mcp = if let Some(gateway_url) = config.mcp_gateway_url.as_deref()
         && (!identity.mcp_tokens.is_empty() || identity.mcp_token.is_some())
     {
@@ -657,6 +668,11 @@ async fn run(
             "guest stopped"
         );
         durable(&File::create_new(job.join("ready"))?)?;
+    }
+    if grant.harness == "agy"
+        && let Some(ws) = &workspace_prewarm
+    {
+        ws.prewarm();
     }
     tokio::select! {
         biased;
