@@ -280,7 +280,7 @@ func extractStandIn(header string) (authInfo, bool) {
 	}
 
 	switch scheme {
-	case "bearer":
+	case "bearer", "token":
 		if !validStandInToken(value) {
 			return authInfo{}, false
 		}
