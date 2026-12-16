@@ -29,6 +29,7 @@ services:
       retries: 30
 
   provisioner:
+    image: ap-blackbox-provisioner:ci
     build:
       context: ../../apps/provisioner
       dockerfile: Dockerfile
@@ -58,9 +59,7 @@ services:
       retries: 45
 
   provisioner-nomad:
-    build:
-      context: ../../apps/provisioner
-      dockerfile: Dockerfile
+    image: ap-blackbox-provisioner:ci
     network_mode: "service:vcr"
     depends_on:
       vcr:
@@ -87,6 +86,7 @@ services:
       retries: 45
 
   broker:
+    image: ap-blackbox-broker:ci
     build:
       context: ../../apps/broker
       dockerfile: Dockerfile
@@ -144,6 +144,7 @@ services:
       retries: 45
 
   dispatcher:
+    image: ap-blackbox-dispatcher:ci
     build:
       context: ../../apps/dispatcher
       dockerfile: Dockerfile
@@ -177,6 +178,7 @@ services:
       retries: 45
 
   model-gateway:
+    image: ap-blackbox-model-gateway:ci
     build:
       context: ../../gateways/model
       dockerfile: Dockerfile
@@ -193,6 +195,7 @@ services:
       - ap-sockets:/run/ap-sockets
 
   mcp-gateway:
+    image: ap-blackbox-mcp-gateway:ci
     build:
       context: ../../gateways/mcp
       dockerfile: Dockerfile

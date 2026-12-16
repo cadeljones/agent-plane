@@ -156,11 +156,18 @@ async function main() {
         fs.rmSync(stateDir, { recursive: true, force: true });
       };
 
-      console.log("[blackbox] building & booting Docker Compose stack (vcr, provisioner, broker, dispatcher, model-gateway, mcp-gateway)...");
-      const up = spawnSync("docker", ["compose", ...composeArgs, "up", "-d", "--build", "--wait"], {
-        cwd: REPO_ROOT,
-        stdio: "inherit",
-      });
+      const skipBuild = process.env.AP_BLACKBOX_SKIP_BUILD === "1";
+      console.log(
+        `[blackbox] ${skipBuild ? "booting prebuilt" : "building & booting"} Docker Compose stack (vcr, provisioner, broker, dispatcher, model-gateway, mcp-gateway)...`
+      );
+      const up = spawnSync(
+        "docker",
+        ["compose", ...composeArgs, "up", "-d", ...(skipBuild ? ["--no-build"] : ["--build"]), "--wait"],
+        {
+          cwd: REPO_ROOT,
+          stdio: "inherit",
+        }
+      );
       if (up.status !== 0) {
         spawnSync("docker", ["compose", ...composeArgs, "logs", "--tail=80"], {
           cwd: REPO_ROOT,

@@ -220,7 +220,15 @@ jobs:
         with:
           fetch-depth: 0
       - uses: jdx/mise-action@v2
-      - run: bundle install
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-root-${{ hashFiles('Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-root-
+      - run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
       - run: mise run --force test
 
   rust:
@@ -229,6 +237,10 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker: false
+          apt: false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -247,11 +259,24 @@ jobs:
     if: needs.changes.outputs.rails_broker == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker: false
+          apt: false
       - uses: actions/checkout@v4
+      - uses: lockyer-labs/setup-eatmydata@v0.1.0
       - uses: jdx/mise-action@v2
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-broker-${{ hashFiles('apps/broker/Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-broker-
       - name: Install gems
         working-directory: apps/broker
-        run: bundle install
+        run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
       - name: Run Rails tests
         working-directory: apps/broker
         env:
@@ -264,11 +289,24 @@ jobs:
     if: needs.changes.outputs.rails_dispatcher == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker: false
+          apt: false
       - uses: actions/checkout@v4
+      - uses: lockyer-labs/setup-eatmydata@v0.1.0
       - uses: jdx/mise-action@v2
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-dispatcher-${{ hashFiles('apps/dispatcher/Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-dispatcher-
       - name: Install gems
         working-directory: apps/dispatcher
-        run: bundle install
+        run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
       - name: Run Rails tests
         working-directory: apps/dispatcher
         env:
@@ -281,11 +319,24 @@ jobs:
     if: needs.changes.outputs.rails_provisioner == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker: false
+          apt: false
       - uses: actions/checkout@v4
+      - uses: lockyer-labs/setup-eatmydata@v0.1.0
       - uses: jdx/mise-action@v2
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-provisioner-${{ hashFiles('apps/provisioner/Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-provisioner-
       - name: Install gems
         working-directory: apps/provisioner
-        run: bundle install
+        run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
       - name: Run Rails tests
         working-directory: apps/provisioner
         env:
@@ -345,6 +396,9 @@ jobs:
       matrix:
         harness: ${{ fromJson(needs.changes.outputs.harnesses) }}
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker-ram-disk: true
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -372,7 +426,12 @@ jobs:
     if: needs.changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker: false
+          apt: false
       - uses: actions/checkout@v4
+      - uses: lockyer-labs/setup-eatmydata@v0.1.0
       - uses: jdx/mise-action@v2
       - uses: actions/setup-go@v5
         with:
@@ -384,10 +443,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ap -> target
-      - run: bundle install
-      - run: |
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-e2e-${{ hashFiles('Gemfile.lock', 'apps/*/Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-e2e-
+      - name: Install gems
+        run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
           for app in apps/broker apps/dispatcher apps/provisioner; do
-            (cd "$app" && bundle install)
+            (cd "$app" && bundle install --jobs 4 --retry 3)
           done
       - run: (cd ap && cargo build)
       - run: bundle exec ruby test/e2e/control_plane_e2e_test.rb
@@ -401,6 +468,9 @@ jobs:
     if: needs.changes.outputs.blackbox_e2e == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
+        with:
+          docker-ram-disk: true
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2
       - uses: actions/setup-node@v4
@@ -410,12 +480,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ap -> target
-      - run: bundle install
+      - uses: docker/setup-buildx-action@v3
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-root-${{ hashFiles('Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-root-
+      - name: Install gems
+        run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
       - run: (cd ap && cargo build)
+      - name: Build black-box Compose images
+        uses: docker/bake-action@v6
+        with:
+          files: test/blackbox/docker-bake.hcl
+          load: true
+        env:
+          CACHE_TO_MODE: max
       - run: node --test test/blackbox/vcr/vcr.test.mjs
       - name: Run full-stack Docker Compose black-box E2E suite (VCR replay)
         env:
           VCR_MODE: replay
+          AP_BLACKBOX_SKIP_BUILD: "1"
         run: node test/blackbox/run.mjs
       - name: Verify Varar oaths against black-box results
         env:
@@ -429,7 +517,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - uses: lockyer-labs/github-actions-hacks@v0.6.0
       - uses: actions/checkout@v4
+      - uses: lockyer-labs/setup-eatmydata@v0.1.0
       - uses: jdx/mise-action@v2
       - uses: actions/setup-node@v4
         with:
@@ -440,28 +530,29 @@ jobs:
           workspaces: |
             ap -> target
             runtime -> target
+      - uses: docker/setup-buildx-action@v3
       - name: Enable nested /dev/kvm access
         run: |
           ls -la /dev/kvm
           sudo chmod 666 /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
-      - name: Cache smolvm 1.41.0
+      - name: Cache smolvm 1.41.0 tarball
         id: cache-smolvm
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ap-kvm/smolvm-1.41.0
-          key: smolvm-linux-x86_64-1.41.0
-      - name: Install smolvm 1.41.0
+          path: ~/.cache/ap-kvm/smolvm-1.41.0.tar.gz
+          key: smolvm-tgz-linux-x86_64-1.41.0
+      - name: Download smolvm 1.41.0 tarball
         if: steps.cache-smolvm.outputs.cache-hit != 'true'
         run: |
-          mkdir -p "$HOME/.cache/ap-kvm/smolvm-1.41.0"
-          curl -fsSL "https://github.com/smol-machines/smolvm/releases/download/v1.41.0/smolvm-1.41.0-linux-x86_64.tar.gz" -o /tmp/smolvm.tgz
-          echo "18801df0c293ca3302691dbf98fec398f6fd779c9dce30f637fadfede719a8e2  /tmp/smolvm.tgz" | sha256sum -c -
-          tar -xzf /tmp/smolvm.tgz -C "$HOME/.cache/ap-kvm/smolvm-1.41.0" --strip-components=1
-          rm -f /tmp/smolvm.tgz
-      - name: Verify smolvm binary
+          mkdir -p "$HOME/.cache/ap-kvm"
+          curl -fsSL "https://github.com/smol-machines/smolvm/releases/download/v1.41.0/smolvm-1.41.0-linux-x86_64.tar.gz" -o "$HOME/.cache/ap-kvm/smolvm-1.41.0.tar.gz"
+          echo "18801df0c293ca3302691dbf98fec398f6fd779c9dce30f637fadfede719a8e2  $HOME/.cache/ap-kvm/smolvm-1.41.0.tar.gz" | sha256sum -c -
+      - name: Extract and verify smolvm 1.41.0
         run: |
-          "$HOME/.cache/ap-kvm/smolvm-1.41.0/smolvm" --version
+          mkdir -p /tmp/smolvm-1.41.0
+          tar -xzf "$HOME/.cache/ap-kvm/smolvm-1.41.0.tar.gz" -C /tmp/smolvm-1.41.0 --strip-components=1
+          /tmp/smolvm-1.41.0/smolvm --version
       - name: Cache sandbox base image archive
         id: cache-sandbox-tar
         uses: actions/cache@v4
@@ -481,17 +572,38 @@ jobs:
           docker build -t ap-kvm-sandbox:v1 /tmp/ap-sandbox-img
           docker save ap-kvm-sandbox:v1 -o "$HOME/.cache/ap-kvm/sandbox-v1.tar"
           rm -rf /tmp/ap-sandbox-img
-      - run: bundle install
+      - name: Cache prepared sandbox base
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-kvm/sandbox-base-v1.tar.zst
+          key: ap-kvm-sandbox-base-v1-bookworm-slim-smolvm-1.41.0-${{ hashFiles('runtime/src/base.rs', 'runtime/src/workspace.rs', 'runtime/src/snapshot.rs') }}
+      - name: Cache Bundler gems
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ap-bundle
+          key: bundle-ruby4.0.7-root-${{ hashFiles('Gemfile.lock') }}
+          restore-keys: bundle-ruby4.0.7-root-
+      - name: Install gems
+        run: |
+          bundle config set --global path "$HOME/.cache/ap-bundle"
+          bundle install --jobs 4 --retry 3
       - run: |
           (cd ap && cargo build)
           (cd runtime && cargo build)
+      - name: Build black-box Compose images
+        uses: docker/bake-action@v6
+        with:
+          files: test/blackbox/docker-bake.hcl
+          load: true
       - name: Run full-stack KVM + smolvm black-box E2E suite (VCR replay)
         env:
           VCR_MODE: replay
           AP_E2E_KVM: "1"
+          AP_BLACKBOX_SKIP_BUILD: "1"
         run: |
-          export AP_SMOLVM_BIN="$HOME/.cache/ap-kvm/smolvm-1.41.0/smolvm"
+          export AP_SMOLVM_BIN="/tmp/smolvm-1.41.0/smolvm"
           export AP_SANDBOX_TAR="$HOME/.cache/ap-kvm/sandbox-v1.tar"
+          export AP_SANDBOX_BASE_ARCHIVE="$HOME/.cache/ap-kvm/sandbox-base-v1.tar.zst"
           node test/blackbox/run.mjs
       - name: Verify Varar oaths against KVM black-box results
         env:
