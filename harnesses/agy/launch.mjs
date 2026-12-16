@@ -117,6 +117,9 @@ if (session.project || session.repository) {
   if (session.project) ctx.push(`Project: ${session.project}`);
   if (session.repository) ctx.push(`Repository: ${session.repository}`);
   ctx.push('Repository files live under /workspace/repo in the remote sandbox.');
+  ctx.push(
+    'Local shell and file tools (run_command, read_file, write_file) are disabled on this harness host. Always use the sandbox MCP server tools (sandbox/*) to run commands and inspect or edit files in /workspace/repo.',
+  );
   ctx.push('</workspace_context>');
   agyAgentsParts.push(ctx.join('\n'));
 }

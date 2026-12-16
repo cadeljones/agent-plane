@@ -452,3 +452,58 @@ func TestHealthEndpoint(t *testing.T) {
 		t.Fatalf("expected POST /health without auth to be 403, got %d", postResp.StatusCode)
 	}
 }
+
+func TestTokenSchemeStandInForGhCLI(t *testing.T) {
+	const standInToken = "ap_si_ghtoken1234567890"
+	const realToken = "ghs_real_upstream_token_for_gh"
+
+	var upstreamAuth string
+	var upstreamPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamAuth = r.Header.Get("Authorization")
+		upstreamPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"repository":{"milestones":{"nodes":[]}}}}`)
+	}))
+	defer upstream.Close()
+
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authorized":    true,
+			"authorization": "Bearer " + realToken,
+			"expires_at":    "2026-12-16T12:00:00Z",
+		})
+	}))
+	defer broker.Close()
+
+	h, err := egress.NewHandler(egress.Config{
+		BrokerURL:   broker.URL,
+		BrokerToken: "broker-egress-service-token-0123456789abcdef",
+		UpstreamURL: upstream.URL,
+		Logger:      log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	proxy := httptest.NewServer(h)
+	defer proxy.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/api/graphql", strings.NewReader(`{"query":"{ viewer { login } }"}`))
+	req.Header.Set("Authorization", "token "+standInToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for token scheme, got %d", resp.StatusCode)
+	}
+	if upstreamAuth != "Bearer "+realToken {
+		t.Fatalf("expected swapped Bearer token, got %q", upstreamAuth)
+	}
+	if upstreamPath != "/api/graphql" {
+		t.Fatalf("expected /api/graphql path, got %q", upstreamPath)
+	}
+}

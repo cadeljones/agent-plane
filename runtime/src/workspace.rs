@@ -24,7 +24,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -169,6 +172,7 @@ struct Guest {
     job: PathBuf,
     token: Option<String>,
     env: Vec<(String, String)>,
+    gh_tls_proxy: AtomicBool,
     deadline: SystemTime,
     busy: RwLock<()>,
 }
@@ -319,6 +323,7 @@ impl Guest {
             job: job.to_owned(),
             token: None,
             env: Vec::new(),
+            gh_tls_proxy: AtomicBool::new(false),
             deadline,
             busy: RwLock::new(()),
         }
@@ -360,6 +365,10 @@ impl Guest {
         cmd.args(["-i", "-w", dir, "--timeout", &format!("{left}s")]);
         for (key, value) in &self.env {
             cmd.args(["-e", &format!("{key}={value}")]);
+        }
+        if self.gh_tls_proxy.load(Ordering::Acquire) {
+            cmd.args(["-e", "GH_HOST=127.0.0.1:18443"]);
+            cmd.args(["-e", "SSL_CERT_FILE=/tmp/ap-gh-ca.pem"]);
         }
         let mut child = cmd
             .arg("--")
@@ -588,6 +597,7 @@ printf '%s\n' "$new""#,
             self.configure_git(git).await?;
         }
         self.start_services().await?;
+        self.start_gh_tls_proxy(config).await;
         self.hook(
             crate::scripts::DEFAULT_RESUME_PATH,
             lease.resume_script.as_deref(),
@@ -663,6 +673,76 @@ printf '%s\n' "$new""#,
             return Err(PrepareFailure::from_output("workspace services", &result, None).into());
         }
         Ok(())
+    }
+
+    /// Starts a lightweight loopback HTTPS->HTTP forwarder on 127.0.0.1:18443
+    /// pointing at `egress_gateway_url` so `gh` CLI (which only speaks HTTPS for
+    /// `GH_HOST`) routes REST (`/api/v3/...`) and GraphQL (`/api/graphql`) calls
+    /// through the egress gateway with stand-in token substitution.
+    async fn start_gh_tls_proxy(&self, config: &crate::Config) {
+        if !self.env.iter().any(|(k, _)| k == "GH_TOKEN") {
+            return;
+        }
+        let Some(gateway_url) = config.egress_gateway_url.as_deref() else {
+            return;
+        };
+        let Some(rest) = gateway_url.strip_prefix("http://") else {
+            return;
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !p.is_empty() => (h, p),
+            _ if !authority.is_empty() => (authority, "80"),
+            _ => return,
+        };
+        let script = r#"
+command -v openssl >/dev/null 2>&1 || exit 1
+command -v ruby >/dev/null 2>&1 || exit 1
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout /tmp/ap-gh-proxy.key -out /tmp/ap-gh-proxy.crt \
+  -days 2 -subj /CN=127.0.0.1 \
+  -addext subjectAltName=IP:127.0.0.1,DNS:localhost >/dev/null 2>&1
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+  cat /etc/ssl/certs/ca-certificates.crt /tmp/ap-gh-proxy.crt > /tmp/ap-gh-ca.pem
+else
+  cp /tmp/ap-gh-proxy.crt /tmp/ap-gh-ca.pem
+fi
+cat > /tmp/ap-gh-proxy.rb <<'RUBY'
+require "socket"
+require "openssl"
+ctx = OpenSSL::SSL::SSLContext.new
+ctx.cert = OpenSSL::X509::Certificate.new(File.read("/tmp/ap-gh-proxy.crt"))
+ctx.key = OpenSSL::PKey.read(File.read("/tmp/ap-gh-proxy.key"))
+srv = OpenSSL::SSL::SSLServer.new(TCPServer.new("127.0.0.1", 18443), ctx)
+loop do
+  c = srv.accept rescue next
+  Thread.new(c) do |cli|
+    up = nil
+    begin
+      up = TCPSocket.new(ARGV[0], ARGV[1].to_i)
+      t1 = Thread.new { IO.copy_stream(cli, up) rescue nil; up.close_write rescue nil }
+      t2 = Thread.new { IO.copy_stream(up, cli) rescue nil; cli.close_write rescue nil }
+      t1.join
+      t2.join
+    rescue StandardError
+      nil
+    ensure
+      up&.close rescue nil
+      cli.close rescue nil
+    end
+  end
+end
+RUBY
+nohup ruby /tmp/ap-gh-proxy.rb "$1" "$2" </dev/null >/dev/null 2>&1 &
+ruby -rsocket -e '20.times { begin; TCPSocket.new("127.0.0.1", 18443).close; exit 0; rescue SystemCallError; sleep 0.1; end }; exit 1'
+"#;
+        if let Ok(out) = self
+            .exec_with_timeout("/", &["/bin/sh", "-ec", script, "sh", host, port], vec![], 15)
+            .await
+            && out.exit_code == 0
+        {
+            self.gh_tls_proxy.store(true, Ordering::Release);
+        }
     }
 
     async fn stop(&self) -> Result<()> {
@@ -1207,6 +1287,9 @@ pub async fn run(
         guest_env.push(("GITHUB_TOKEN".to_owned(), token.to_owned()));
         guest_env.push(("GH_ENTERPRISE_TOKEN".to_owned(), token.to_owned()));
         guest_env.push(("GITHUB_API_URL".to_owned(), api_base));
+        if lease.repository.contains('/') {
+            guest_env.push(("GH_REPO".to_owned(), lease.repository.clone()));
+        }
     }
     let guest = Arc::new(Guest {
         smolvm: config.smolvm.clone(),
@@ -1214,6 +1297,7 @@ pub async fn run(
         job: job.to_owned(),
         token: Some(space.token_sha256.clone()),
         env: guest_env,
+        gh_tls_proxy: AtomicBool::new(false),
         deadline,
         busy: RwLock::new(()),
     });
