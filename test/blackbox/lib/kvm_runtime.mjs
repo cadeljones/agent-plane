@@ -212,16 +212,76 @@ export async function startKvmRuntime({ stateDir, stack }) {
     config.sandbox_base = true;
     fs.writeFileSync(path.join(runtimeDir, "runtime.json"), JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 
-    console.log(`[blackbox-kvm] preparing & sealing sandbox base from ${sandboxTarSrc} (sha256=${digest.slice(0, 12)}...)...`);
-    const prep = spawnSync(runtimeBin, [runtimeDir, "prepare-sandbox-base"], {
-      cwd: REPO_ROOT,
-      stdio: "inherit",
-      timeout: 180_000,
-    });
-    if (prep.status !== 0) {
-      throw new Error(`ap-runtime prepare-sandbox-base failed with exit code ${prep.status}`);
+    const baseArchivePath = process.env.AP_SANDBOX_BASE_ARCHIVE;
+    let sealedFromCache = false;
+    if (baseArchivePath && fs.existsSync(baseArchivePath)) {
+      console.log(
+        `[blackbox-kvm] restoring cached sandbox base from ${baseArchivePath} (sha256=${digest.slice(0, 12)}...)...`
+      );
+      const imageCacheDir = path.join(runtimeDir, "public-images");
+      const shareDir = path.join(imageCacheDir, digest);
+      fs.mkdirSync(shareDir, { recursive: true, mode: 0o700 });
+      fs.renameSync(tarDest, path.join(shareDir, "archive.tar"));
+      fs.chmodSync(shareDir, 0o500);
+
+      const extract = spawnSync("tar", ["--zstd", "-xSf", baseArchivePath, "-C", runtimeDir], {
+        cwd: REPO_ROOT,
+        stdio: "inherit",
+      });
+      const seal =
+        extract.status === 0
+          ? spawnSync(runtimeBin, [runtimeDir, "seal-sandbox-base"], {
+              cwd: REPO_ROOT,
+              stdio: "inherit",
+              timeout: 60_000,
+            })
+          : { status: 1 };
+
+      if (seal.status === 0) {
+        sealedFromCache = true;
+        console.log("[blackbox-kvm] cached sandbox base restored and sealed!");
+      } else {
+        console.warn("[blackbox-kvm] cached sandbox base restore/seal failed; falling back to full prepare-sandbox-base");
+        fs.chmodSync(shareDir, 0o700);
+        fs.rmSync(imageCacheDir, { recursive: true, force: true });
+        fs.rmSync(path.join(runtimeDir, "sandbox-base"), { recursive: true, force: true });
+        fs.copyFileSync(sandboxTarSrc, tarDest);
+        fs.chmodSync(tarDest, 0o400);
+      }
     }
-    console.log("[blackbox-kvm] sandbox base prepared and sealed!");
+
+    if (!sealedFromCache) {
+      console.log(`[blackbox-kvm] preparing & sealing sandbox base from ${sandboxTarSrc} (sha256=${digest.slice(0, 12)}...)...`);
+      const prep = spawnSync(runtimeBin, [runtimeDir, "prepare-sandbox-base"], {
+        cwd: REPO_ROOT,
+        stdio: "inherit",
+        timeout: 180_000,
+      });
+      if (prep.status !== 0) {
+        throw new Error(`ap-runtime prepare-sandbox-base failed with exit code ${prep.status}`);
+      }
+      console.log("[blackbox-kvm] sandbox base prepared and sealed!");
+
+      if (baseArchivePath) {
+        fs.mkdirSync(path.dirname(baseArchivePath), { recursive: true });
+        const tmpArchive = `${baseArchivePath}.tmp.${process.pid}`;
+        const pack = spawnSync(
+          "tar",
+          ["--zstd", "-cSf", tmpArchive, "-C", runtimeDir, "--exclude=sandbox-base/seal", "sandbox-base"],
+          {
+            cwd: REPO_ROOT,
+            stdio: "inherit",
+          }
+        );
+        if (pack.status === 0) {
+          fs.renameSync(tmpArchive, baseArchivePath);
+          console.log(`[blackbox-kvm] saved sparse sandbox base archive to ${baseArchivePath}`);
+        } else {
+          fs.rmSync(tmpArchive, { force: true });
+          console.warn("[blackbox-kvm] failed to pack sandbox base cache archive (non-fatal)");
+        }
+      }
+    }
   } else {
     fs.writeFileSync(path.join(runtimeDir, "runtime.json"), JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
   }
