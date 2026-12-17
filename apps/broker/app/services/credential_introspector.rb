@@ -30,15 +30,18 @@ class CredentialIntrospector
   private
 
   def introspect_one(credential, expected_raw:, now:)
-    declared = flatten_scopes(credential.declared_scopes)
-    expired = credential.expired?(now)
+    provider = credential.respond_to?(:provider) ? credential.provider : credential.service
+    raw_declared = credential.respond_to?(:declared_scopes) ? credential.declared_scopes : connection_declared_scopes(credential)
+    declared = flatten_scopes(raw_declared)
+    expired = credential.respond_to?(:expired?) ? credential.expired?(now) : connection_expired?(credential, now)
+    introspection_url = credential.respond_to?(:introspection_url) ? credential.introspection_url : credential.metadata["introspection_url"]
     introspection_checked = false
     introspection_error = nil
     live_scopes = nil
 
-    if credential.introspection_url.present?
+    if introspection_url.present?
       introspection_checked = true
-      live_result = call_introspection_endpoint(credential)
+      live_result = call_introspection_endpoint(credential, provider: provider, introspection_url: introspection_url)
       if live_result[:error]
         introspection_error = live_result[:error]
       else
@@ -89,7 +92,7 @@ class CredentialIntrospector
 
     {
       "name" => credential.name,
-      "provider" => credential.provider,
+      "provider" => provider,
       "kind" => credential.kind,
       "status" => status,
       "expired" => expired,
@@ -103,8 +106,8 @@ class CredentialIntrospector
     }
   end
 
-  def call_introspection_endpoint(credential)
-    uri = URI.parse(credential.introspection_url)
+  def call_introspection_endpoint(credential, provider:, introspection_url:)
+    uri = URI.parse(introspection_url)
     http = Net::HTTP.new(uri.host, uri.port)
     http.use_ssl = (uri.scheme == "https")
     http.open_timeout = HTTP_TIMEOUT_SECONDS
@@ -117,7 +120,7 @@ class CredentialIntrospector
     req["Authorization"] = "Bearer #{token}" if token.present?
     req.body = JSON.generate({
       "credential" => credential.name,
-      "provider" => credential.provider
+      "provider" => provider
     })
 
     res = http.request(req)
@@ -153,6 +156,25 @@ class CredentialIntrospector
     result
   rescue StandardError => e
     {error: e.message}
+  end
+
+  def connection_declared_scopes(connection)
+    meta = connection.metadata
+    return {} unless meta.is_a?(Hash)
+
+    meta.slice("scopes", "permissions", "repositories", "tools", "branches")
+  end
+
+  def connection_expired?(connection, now)
+    meta = connection.metadata
+    return false unless meta.is_a?(Hash)
+
+    raw = meta["expires_at"]
+    return false unless raw.is_a?(String) && !raw.strip.empty?
+
+    Time.iso8601(raw) <= now
+  rescue ArgumentError
+    false
   end
 
   def flatten_scopes(raw)

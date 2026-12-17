@@ -265,6 +265,7 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
     // 5.5 Optional operator client.json connectivity & config check when --home has client.json
     let mut home_broker_url: Option<String> = None;
     let mut home_broker_token: Option<String> = None;
+    let mut home_compartment: Option<String> = None;
     let mut remote_checked = opts.mcp_url.is_some();
 
     if let Some(home_dir) = opts.home {
@@ -294,22 +295,77 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
             {
                 Ok((client_home, config)) => {
                     match crate::client::Dispatcher::open(&client_home, &config) {
-                        Ok(dispatcher) => match dispatcher.get("/health", Duration::from_secs(5)) {
-                            Ok(resp) if resp.status().is_success() => {}
-                            Ok(resp) => {
-                                report.errors.push(format!(
-                                    "dispatcher health check at {} returned HTTP {}",
-                                    config.dispatcher_url,
-                                    resp.status().as_u16()
-                                ));
+                        Ok(dispatcher) => {
+                            let mut dispatcher_healthy = false;
+                            match dispatcher.get("/health", Duration::from_secs(5)) {
+                                Ok(resp) if resp.status().is_success() => {
+                                    dispatcher_healthy = true;
+                                }
+                                Ok(resp) => {
+                                    report.errors.push(format!(
+                                        "dispatcher health check at {} returned HTTP {}",
+                                        config.dispatcher_url,
+                                        resp.status().as_u16()
+                                    ));
+                                }
+                                Err(err) => {
+                                    report.errors.push(format!(
+                                        "dispatcher health check failed for {}: {err}",
+                                        config.dispatcher_url
+                                    ));
+                                }
                             }
-                            Err(err) => {
-                                report.errors.push(format!(
-                                    "dispatcher health check failed for {}: {err}",
-                                    config.dispatcher_url
-                                ));
+
+                            if dispatcher_healthy
+                                && report.projects_checked == 0
+                                && report.templates_checked == 0
+                            {
+                                match dispatcher.get("/v1/projects", Duration::from_secs(5)) {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        match resp.json::<serde_json::Value>() {
+                                            Ok(payload) => {
+                                                if let Some(projects) =
+                                                    payload.get("projects").and_then(|p| p.as_array())
+                                                {
+                                                    report.projects_checked = projects.len();
+                                                    let mut remote_templates = BTreeSet::new();
+                                                    for project in projects {
+                                                        if let Some(tmpl) = project
+                                                            .get("default_template")
+                                                            .or_else(|| project.get("template"))
+                                                            .and_then(|v| v.as_str())
+                                                            .filter(|s| !s.trim().is_empty())
+                                                        {
+                                                            remote_templates.insert(tmpl.to_owned());
+                                                        }
+                                                    }
+                                                    report.templates_checked = remote_templates.len();
+                                                }
+                                            }
+                                            Err(err) => {
+                                                report.errors.push(format!(
+                                                    "failed to parse remote projects from {}: {err}",
+                                                    config.dispatcher_url
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Ok(resp) => {
+                                        report.errors.push(format!(
+                                            "dispatcher projects check at {} returned HTTP {}",
+                                            config.dispatcher_url,
+                                            resp.status().as_u16()
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        report.errors.push(format!(
+                                            "dispatcher projects check failed for {}: {err}",
+                                            config.dispatcher_url
+                                        ));
+                                    }
+                                }
                             }
-                        },
+                        }
                         Err(err) => {
                             report.errors.push(format!(
                                 "invalid dispatcher configuration in {}: {err}",
@@ -318,9 +374,52 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
                         }
                     }
 
+                    home_compartment = Some(config.compartment.clone());
                     if let Some(broker_url) = config.broker_url.clone() {
-                        home_broker_url = Some(broker_url);
+                        home_broker_url = Some(broker_url.clone());
                         home_broker_token = client_home.read_broker_token();
+                        if report.routes_checked == 0 {
+                            match crate::client::Dispatcher::open_broker(&client_home, &config) {
+                                Ok(broker_api) => {
+                                    match broker_api.get("/v1/routes", Duration::from_secs(5)) {
+                                        Ok(resp) if resp.status().is_success() => {
+                                            match resp.json::<serde_json::Value>() {
+                                                Ok(payload) => {
+                                                    if let Some(routes) = payload
+                                                        .get("routes")
+                                                        .and_then(|r| r.as_array())
+                                                    {
+                                                        report.routes_checked = routes.len();
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    report.errors.push(format!(
+                                                        "failed to parse remote routes from {broker_url}: {err}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Ok(resp) => {
+                                            report.errors.push(format!(
+                                                "broker routes check at {broker_url} returned HTTP {}",
+                                                resp.status().as_u16()
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            report.errors.push(format!(
+                                                "broker routes check failed for {broker_url}: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    report.errors.push(format!(
+                                        "invalid broker configuration in {}: {err}",
+                                        home_dir.join("client.json").display()
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -351,7 +450,11 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
     }
 
     if let Some(broker_url) = effective_broker_url {
-        match introspect_broker_credentials(broker_url, effective_broker_token) {
+        match introspect_broker_credentials(
+            broker_url,
+            effective_broker_token,
+            home_compartment.as_deref(),
+        ) {
             Ok(resp) => {
                 report.credentials_checked = Some(resp.checked);
                 for entry in resp.credentials {
@@ -399,13 +502,21 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
     if report.templates_checked == 0
         && report.projects_checked == 0
         && report.routes_checked == 0
-        && !remote_checked
+        && report.credentials_checked.unwrap_or(0) == 0
+        && report.live_mcp_tools.is_none()
         && report.errors.is_empty()
     {
-        report.errors.push(format!(
-            "no catalog files found in {} and no client.json configured (pass --catalog or --home)",
-            catalog_dir.display()
-        ));
+        if !remote_checked {
+            report.errors.push(format!(
+                "no catalog files found in {} and no client.json configured (pass --catalog or --home)",
+                catalog_dir.display()
+            ));
+        } else {
+            report.warnings.push(
+                "remote health checks succeeded but reported 0 templates, 0 projects, 0 routes, and 0 broker credentials"
+                    .to_owned(),
+            );
+        }
     }
 
     if opts.json {
@@ -1010,6 +1121,7 @@ fn is_unscoped_static_token(entry: &Mapping) -> bool {
 fn introspect_broker_credentials(
     broker_url: &str,
     broker_token: Option<&str>,
+    compartment: Option<&str>,
 ) -> Result<BrokerIntrospectionResponse> {
     let url = format!("{}/v1/credentials/introspect", broker_url.trim_end_matches('/'));
     let client = reqwest::blocking::Client::builder()
@@ -1018,11 +1130,15 @@ fn introspect_broker_credentials(
         .build()
         .context("building HTTP client")?;
 
+    let payload = match compartment {
+        Some(c) if !c.trim().is_empty() => serde_json::json!({ "compartment": c }).to_string(),
+        _ => "{}".to_owned(),
+    };
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .body("{}");
+        .body(payload);
     if let Some(token) = broker_token {
         req = req.header("Authorization", format!("Bearer {token}"));
     }

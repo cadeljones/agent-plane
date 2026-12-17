@@ -247,6 +247,15 @@ if File.file?(stand_ins_controller_file)
   end
 end
 
+# 17. Broker CredentialsController#introspect must introspect both RegisteredCredential and Connection records.
+credentials_controller_file = "apps/broker/app/controllers/credentials_controller.rb"
+if File.file?(credentials_controller_file)
+  cred_src = File.read(credentials_controller_file)
+  unless cred_src.include?("RegisteredCredential.active") && cred_src.include?("Connection.active")
+    errors << "#{credentials_controller_file}: introspect must cover both RegisteredCredential.active and Connection.active so ap doctor never reports 0 credentials when active connections exist"
+  end
+end
+
 unless errors.empty?
   errors.each { |e| warn "poka-yoke error: #{e}" }
   exit 1
