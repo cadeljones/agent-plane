@@ -195,7 +195,7 @@ class HarnessLease < ActiveRecord::Base
           next
         end
 
-        upstream_url = entry["upstream_url"].presence || connection.metadata["upstream_url"].presence
+        upstream_url = McpToken.env_upstream_url(toolkit) || entry["upstream_url"].presence || connection.metadata["upstream_url"].presence
         if upstream_url.blank?
           Rails.logger.warn(
             "harness_lease mcp grant skipped reason=missing_upstream_url toolkit=#{toolkit} " \

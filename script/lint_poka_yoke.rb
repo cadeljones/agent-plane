@@ -287,6 +287,15 @@ if File.file?(harnesses_controller_file)
   end
 end
 
+# 20. Broker McpController#authorize must honor McpToken.env_upstream_url so Nomad service discovery overrides stale ephemeral MCP ports.
+mcp_controller_file = "apps/broker/app/controllers/mcp_controller.rb"
+if File.file?(mcp_controller_file)
+  mc_src = File.read(mcp_controller_file)
+  unless mc_src.include?("McpToken.env_upstream_url")
+    errors << "#{mcp_controller_file}: authorize must call McpToken.env_upstream_url so dynamic Nomad MCP service addresses override stale ephemeral ports"
+  end
+end
+
 unless errors.empty?
   errors.each { |e| warn "poka-yoke error: #{e}" }
   exit 1

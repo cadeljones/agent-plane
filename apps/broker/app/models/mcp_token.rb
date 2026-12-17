@@ -170,6 +170,13 @@ class McpToken < ActiveRecord::Base
     [mcp_token, raw_token]
   end
 
+  def self.env_upstream_url(toolkit)
+    slug = toolkit.to_s.strip.upcase.gsub(/[^A-Z0-9]+/, "_")
+    return nil if slug.empty?
+
+    ENV["BROKER_MCP_UPSTREAM_#{slug}"]&.strip.presence
+  end
+
   def self.authenticate(token)
     return nil unless token.is_a?(String) && token.start_with?(TOKEN_PREFIX)
 

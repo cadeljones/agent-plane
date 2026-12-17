@@ -427,6 +427,42 @@ class McpAuthorizeAndEncryptionTest < PlacementsTest
     assert_response :unprocessable_entity
   end
 
+  test "SWARM2-008: BROKER_MCP_UPSTREAM_<TOOLKIT> env var overrides stale ephemeral upstream_url during authorize" do
+    post "/v1/connections",
+      params: JSON.generate(
+        name: "acme-ynab-override",
+        kind: "static_token",
+        service: "ynab",
+        metadata: {"upstream_url" => "http://100.69.122.122:20984/mcp"},
+        secret: "ynab_pat_secret"
+      ),
+      headers: headers
+    assert_response :created
+    post "/v1/mcp/tokens",
+      params: JSON.generate(
+        session_id: "sess-ynab-override",
+        toolkit: "ynab",
+        connection_name: "acme-ynab-override",
+        upstream_url: "http://100.69.122.122:20984/mcp",
+        allowed_tools: ["*"]
+      ),
+      headers: headers
+    assert_response :created
+    tok = response.parsed_body.fetch("token")
+
+    prev = ENV["BROKER_MCP_UPSTREAM_YNAB"]
+    ENV["BROKER_MCP_UPSTREAM_YNAB"] = "http://100.117.23.108:23023/mcp"
+    begin
+      post "/v1/mcp/authorize",
+        params: JSON.generate(mcp_token: tok, toolkit: "ynab", method: "tools/list"),
+        headers: headers(@gateway_token)
+      assert_response :ok
+      assert_equal "http://100.117.23.108:23023/mcp", response.parsed_body["upstream_url"]
+    ensure
+      prev.nil? ? ENV.delete("BROKER_MCP_UPSTREAM_YNAB") : ENV["BROKER_MCP_UPSTREAM_YNAB"] = prev
+    end
+  end
+
   private
 
   def start_mock_oauth_server(captured_requests, replies)
