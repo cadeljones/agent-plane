@@ -307,6 +307,30 @@ module ProvisionerSteps
         "apps/provisioner/test/integration/compute_surface_contract_and_plugin_test.rb"
       ],
       note: "ComputeSurfaceContract, ComputeSurfaceAdapter, and JsonRpcSurfacePluginDriver implement the uniform mandatory+optional contract for built-in and JSON-RPC plugin surfaces, filter placement by required_operations, gate unadvertised optional operations as unsupported_operation, and emit sanitized StructuredErrors."
+    ),
+    Rule.new(
+      id: "PROV-SANDBOX-COMPUTE-TOOLS-API",
+      spec: "spec/3_provisioner.md#sandbox-compute-tools",
+      sentences: [
+        "Every sandbox—whether a session's default interactive workspace or an additional one-shot sandbox—is managed and used through the single sandbox capability API provided by the provisioner and authorized by the access broker.",
+        "Start an interactive or one-shot sandbox (`command`, `ref`, optional `name`, `features`, `resources`, `priority`, `artifacts`, `supersede_key`, and `wait_seconds` to return inline if fast).",
+        "If `supersede_key` is set, cancels any older queued or running sandbox in the same session with that key.",
+        "List active and recent sandboxes belonging to the calling session (optionally filtered by state).",
+        "Cancel or destroy a queued or running sandbox and close its identity.",
+        "Run a command inside an interactive sandbox via its sandbox endpoint.",
+        "Read a file from an interactive sandbox workspace via its sandbox endpoint.",
+        "Write or edit a file in an interactive sandbox workspace via its sandbox endpoint.",
+        "Block until one or more sandboxes reach a terminal state (`finished`, `failed`, `cancelled`) so agents never poll.",
+        "Read live or completed output from a sandbox, with optional `tail`/`offset` and `until` pattern matching.",
+        "Read a file captured from a sandbox's declared `artifacts` before teardown."
+      ],
+      status: :implemented,
+      files: [
+        "apps/provisioner/app/services/sandbox_mcp_service.rb",
+        "apps/provisioner/test/integration/sandbox_mcp_test.rb",
+        "test/e2e/unified_sandbox_capability_e2e_test.rb"
+      ],
+      note: "SandboxMcpService exposes all 9 unified sandbox capability tools (create_sandbox with supersede_key/wait_seconds, list_sandboxes, cancel_sandbox, exec, read_file, write_file, wait_sandbox, sandbox_logs with tail/offset/until, and read_sandbox_artifact)."
     )
   ])
 end

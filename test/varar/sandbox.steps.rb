@@ -271,6 +271,21 @@ module SandboxSteps
         "ap/src/client/preview.rs"
       ],
       note: "Implemented end-to-end across gateways/preview, apps/broker, runtime/src/preview.rs, and ap CLI."
+    ),
+    Rule.new(
+      id: "SANDBOX-PREVIEW-ORIGIN-AND-REVOCATION",
+      spec: "spec/5_sandbox.md#preview-tunnels",
+      sentences: [
+        "Because preview URLs serve untrusted sandbox content, the preview gateway runs on loopback on a single machine or behind an operator-managed HTTPS reverse proxy on a dedicated wildcard domain (for example `*.preview.example.com`)—never on the same root domain or origin as the access broker's operator interface or the dispatcher.",
+        "Revoking an operator, a device, or a preview tunnel stops forwarding and invalidates active preview browser sessions within one minute."
+      ],
+      status: :todo,
+      files: [
+        "gateways/preview/browser.go",
+        "gateways/preview/browser_test.go",
+        "apps/broker/app/services/preview_launch.rb"
+      ],
+      note: "Dedicated preview origin binding and per-tunnel revocation exist; operator/device revocation invalidating active preview browser sessions within 1 minute still needs multi-operator revocation wiring."
     )
   ])
 end

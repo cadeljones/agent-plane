@@ -22,6 +22,20 @@
       ]
     },
     {
+      "name": "Install locally (60 second quickstart)",
+      "status": "passed",
+      "lines": [
+        39
+      ]
+    },
+    {
+      "name": "Install in k8s or Nomad",
+      "status": "passed",
+      "lines": [
+        51
+      ]
+    },
+    {
       "name": "Templates: deploy an agent with one file",
       "status": "passed",
       "lines": [
@@ -32,7 +46,9 @@
       "name": "Upgrading `agent-plane`",
       "status": "passed",
       "lines": [
-        114
+        114,
+        116,
+        118
       ]
     }
   ]

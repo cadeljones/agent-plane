@@ -4,9 +4,17 @@
   "sourceHash": "fnv1a:43b1d5b9",
   "examples": [
     {
-      "name": "Trust",
+      "name": "Trust › The access broker is the one trusted component",
       "status": "passed",
       "lines": [
+        30
+      ]
+    },
+    {
+      "name": "Trust › Notification services only say that a request is waiting",
+      "status": "passed",
+      "lines": [
+        37,
         39
       ]
     },
@@ -85,6 +93,15 @@
       "lines": [
         113,
         114
+      ]
+    },
+    {
+      "name": "Deployment and exposure boundaries",
+      "status": "passed",
+      "lines": [
+        118,
+        128,
+        130
       ]
     }
   ]

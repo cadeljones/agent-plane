@@ -52,7 +52,39 @@ module ReadmeSteps
       "OP-UPGRADE-SINGLE-MACHINE",
       spec: "README.md#upgrading-agent-plane",
       sentences: [
-        "You can upgrade your `agent-plane` control plane at any time without killing a running sandbox or harness session."
+        "You can upgrade your `agent-plane` control plane at any time without killing a running sandbox or harness session.",
+        "If you're running `agent-plane` without Nomad or K8s, you can just run `ap upgrade` and we'll run migrations and restart control-plane services.",
+        "Your active sandboxes and harness sessions won't be interrupted."
+      ]
+    ),
+    SpecRules.alias_rule(
+      "OP-UPGRADE-CLUSTER-ROLLING",
+      spec: "README.md#upgrading-agent-plane",
+      sentences: [
+        "For users running `agent-plane` inside of orchestration, you'll just use our published OCI images to bump the tag and do a normal deploy.",
+        "`agent-plane` handles its own database migrations, and we publish `/health` endpoints.",
+        "`agent-plane`'s control-plane workloads and sandbox workloads are separate, so upgrading the control plane doesn't nuke your sandboxes."
+      ]
+    ),
+    SpecRules.alias_rule(
+      "OP-ROUTE-ADD-SUBSCRIPTION",
+      spec: "README.md#install-locally-60-second-quickstart",
+      sentences: [
+        "`agent-plane` swaps in Claude subscription tokens in a manner consistent with Anthropic's ToS, when using Claude Code as an underlying harness."
+      ]
+    ),
+    SpecRules.alias_rule(
+      "OP-NOMAD-INSTALL",
+      spec: "README.md#install-in-k8s-or-nomad",
+      sentences: [
+        "Run `ap install --nomad <nomad-config.json>` (or deploy the control-plane OCI images to Kubernetes) to place the `dispatcher`, `access broker`, `provisioner`, and gateways in a dedicated `services` namespace, while giving the broker a separate least-privilege token restricted solely to dispatching workloads in a `sandboxes` namespace."
+      ]
+    ),
+    SpecRules.alias_rule(
+      "OP-NOMAD-COMPUTE-HOST-ENROLL",
+      spec: "README.md#install-in-k8s-or-nomad",
+      sentences: [
+        "Dedicated Linux KVM compute hosts enroll via `ap install --runtime-only` under an unprivileged account with no cluster management credentials, and your team points the plane at a reviewed Git repository for its template catalog."
       ]
     )
   ].freeze
