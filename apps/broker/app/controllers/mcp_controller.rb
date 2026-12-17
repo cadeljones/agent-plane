@@ -230,7 +230,7 @@ class McpController < ActionController::API
     render json: {
       authorized: true,
       toolkit: mcp_token.toolkit,
-      upstream_url: mcp_token.upstream_url,
+      upstream_url: McpToken.env_upstream_url(mcp_token.toolkit) || mcp_token.upstream_url,
       authorization: authorization,
       allowed_tools: mcp_token.allowed_tools,
       forbidden_tools: mcp_token.forbidden_tools
