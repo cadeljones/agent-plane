@@ -531,6 +531,8 @@ class SessionLifecycleService
 
       latest_ids = scope.group(:session_id).pluck(Arel.sql("MAX(id)"))
       placements = scope.where(id: latest_ids).to_a
+      stopping_placements = placements.select { |p| p.status == "stopping" && p.transitional? }
+      HostedPlacement.reconcile_transitional!(stopping_placements, broker: broker)
       active_keys = if placements.empty?
         Set.new
       else

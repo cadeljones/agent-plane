@@ -3,6 +3,7 @@ class HostedPlacement < ActiveRecord::Base
   METADATA_FIELDS = %w[session_id harness_id status harness interface model_id sandbox_id resume_from].freeze
   ARCHIVED = "archived".freeze
   TERMINAL_STATUSES = %w[suspended exited expired].freeze
+  TRANSITIONAL_STATUSES = %w[starting stopping].freeze
   STATUS_ADVANCES = {
     "starting" => %w[running stopping archived] + TERMINAL_STATUSES,
     "running" => %w[stopping archived] + TERMINAL_STATUSES,
@@ -92,6 +93,28 @@ class HostedPlacement < ActiveRecord::Base
 
   def archived?
     status == ARCHIVED
+  end
+
+  def transitional?
+    TRANSITIONAL_STATUSES.include?(status) && !archived? && !ended? && harness_id.present?
+  end
+
+  def self.reconcile_transitional!(records, broker:)
+    return records unless broker
+
+    Array(records).each do |record|
+      next unless record.transitional?
+
+      begin
+        record.record_result!(broker.show_harness(record.harness_id))
+      rescue BrokerClient::Unconfirmed => error
+        Rails.logger.warn("Skipped transitional status reconciliation for session=#{record.session_id} harness=#{record.harness_id}: #{error.message}")
+        break if error.retryable
+      rescue BrokerClient::RequestRejected, Conflict => error
+        Rails.logger.warn("Skipped transitional status reconciliation for session=#{record.session_id} harness=#{record.harness_id}: #{error.message}")
+      end
+    end
+    records
   end
 
   def ended?

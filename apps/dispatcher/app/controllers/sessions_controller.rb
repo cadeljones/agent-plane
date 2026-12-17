@@ -191,6 +191,7 @@ class SessionsController < OperatorController
       next_after = page.last.first
     end
     records = scope.find(page.map(&:last))
+    HostedPlacement.reconcile_transitional!(records, broker: broker)
     session_ids = records.map(&:session_id)
     usages = SessionUsage.where(owner: @owner, broker_id: configuration.broker_id, session_id: session_ids)
       .index_by(&:session_id)

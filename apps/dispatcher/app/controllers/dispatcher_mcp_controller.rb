@@ -247,6 +247,7 @@ class DispatcherMcpController < ActionController::API
 
     by_session = {}
     scope.each { |p| by_session[p.session_id] ||= p }
+    HostedPlacement.reconcile_transitional!(by_session.values, broker: broker)
 
     states_by_session = if by_session.empty?
       {}
@@ -295,6 +296,7 @@ class DispatcherMcpController < ActionController::API
 
   def handle_get_session(arguments)
     p = latest_placement_for!(arguments["session_id"])
+    HostedPlacement.reconcile_transitional!([p], broker: broker)
     state_record = SessionState.find_by(session_id: p.session_id, broker_id: configuration.broker_id)
     latest_inv = SessionInvocation.where(session_id: p.session_id, broker_id: configuration.broker_id).order(:id).last
     sandboxes = SandboxOperation.where(session_id: p.session_id, broker_id: configuration.broker_id).order(:id).map do |sb|

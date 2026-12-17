@@ -473,6 +473,46 @@ class SessionsApiTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "SWARM2-001: GET /v1/sessions reconciles transitional starting/stopping placements with broker to match inspect" do
+    with_broker do
+      reply 200, receipt("starting")
+      submit(sign_hosted)
+      assert_response :ok
+      assert_equal "starting", response.parsed_body.fetch("status")
+      @broker_requests.clear
+
+      # Broker has already transitioned the harness to running; GET /v1/sessions must reconcile it
+      reply 200, receipt("running")
+      get PATH, headers: AUTH
+      assert_response :ok
+      listed = response.parsed_body.fetch("sessions").sole
+      assert_equal "running", listed.fetch("status")
+      assert_equal "running", HostedPlacement.confirmed.sole.status
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+
+      # Subsequent GET /v1/sessions for non-transitional running session does not hit broker
+      get PATH, headers: AUTH
+      assert_response :ok
+      assert_equal "running", response.parsed_body.fetch("sessions").sole.fetch("status")
+      assert @broker_requests.empty?
+
+      # Suspend leaves placement in transitional 'stopping'
+      reply 200, receipt("stopping")
+      suspend(sign_suspend)
+      assert_response :ok
+      assert_equal "stopping", response.parsed_body.fetch("status")
+      @broker_requests.clear
+
+      # Broker finishes suspending; GET /v1/sessions must report 'suspended' (agreeing with inspect)
+      reply 200, receipt("suspended")
+      get PATH, headers: AUTH
+      assert_response :ok
+      assert_equal "suspended", response.parsed_body.fetch("sessions").sole.fetch("status")
+      assert_equal "suspended", HostedPlacement.confirmed.sole.status
+      assert_forwarded("GET", "#{BROKER_PATH}/#{HARNESS_ID}")
+    end
+  end
+
   private
 
   def hosted_claims(now = Time.now.to_i)

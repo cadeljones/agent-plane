@@ -256,6 +256,16 @@ if File.file?(credentials_controller_file)
   end
 end
 
+# 18. Dispatcher session listing and idle sweep must reconcile transitional (starting/stopping) placements with Broker.
+%w[
+  apps/dispatcher/app/controllers/sessions_controller.rb
+  apps/dispatcher/app/services/session_lifecycle_service.rb
+].each do |file|
+  if File.file?(file) && !File.read(file).include?("HostedPlacement.reconcile_transitional!")
+    errors << "#{file}: must call HostedPlacement.reconcile_transitional! so starting/stopping sessions do not stay permanently stale relative to inspect"
+  end
+end
+
 unless errors.empty?
   errors.each { |e| warn "poka-yoke error: #{e}" }
   exit 1
