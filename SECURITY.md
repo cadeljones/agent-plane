@@ -7,7 +7,7 @@ The threat model for agent-plane as the [spec](spec/) describes it. It says what
 - **Every agent is hostile.** Any session may be prompt-injected or misaligned at any moment, and keeps trying after it is refused. Instructions to an agent are defense in depth, never a control.
 - **All code in a sandbox is hostile.** Repositories, dependencies, installers and tools that run in a sandbox can be malicious, and can act with everything the sandbox holds.
 - **A harness is trusted code running hostile instructions.** The harness program is a supported release, vetted like any other dependency of the plane. What the agent writes reaches the world only as the harness's tool calls, so the harness's grants bound it.
-- **One tenant.** One organization runs agent-plane. Its operators, the people who start sessions and decide access requests, may be several, and none is defended against.
+- **One tenant.** One organization runs agent-plane. Its operators, the people who start sessions and decide access requests, may be several, and none is defended against. All operators share visibility across sessions and previews and hold equal launch and approval authority; multi-operator identities exist for audit attribution, collaboration, and device or operator revocation.
 
 ## Terms
 
@@ -40,7 +40,7 @@ The broker verifies launch authority and policy independently of the dispatcher.
 
 A harness is trusted to carry out the agent's requests only as tool calls, and to keep its identity out of the sandbox. A harness that does not, through a malicious release or a bug, can do whatever its session's grants allow, and no more.
 
-A client, whether an operator's device or their account on a message service such as Slack, acts with its operator's full authority, within that operator's launch permissions, until its sign-in expires or is revoked. agent-plane sets no rules for clients, so the tenant must secure every device and message account its operators use as one.
+A client, whether an operator's device or their account on a message service such as Slack, acts with its operator's full authority until its sign-in expires or is revoked. agent-plane sets no rules for clients, so the tenant must secure every device and message account its operators use as one.
 
 ## Threats
 
@@ -120,8 +120,8 @@ agent-plane separates strictly internal listeners from listeners intended to be 
 | Listener / service | Intended exposure | Never expose to | Operator / edge requirements |
 |---|---|---|---|
 | `access broker` API, `provisioner`, `runtime`, `model` and `MCP` gateways, `ap daemon` | Strictly internal: private `0600` Unix sockets on a laptop, or VPC / cluster-internal mTLS only on Kubernetes and Nomad | Never `0.0.0.0` on a laptop; never on a client ingress or the public internet | Private `0700` home directory locally; cluster-internal mTLS and firewall / `NetworkPolicy` isolation on clusters |
-| `access broker` operator UI | Operators only: loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet; never the same origin or ingress as `dispatcher` or `preview` | Private network + HTTPS + enrolled WebAuthn hardware authenticator |
-| `dispatcher` (session API and pane tunnel) | Clients only: Unix socket or loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet directly without an authenticating edge | HTTPS + operator sign-in + Ed25519-signed launches |
+| `access broker` operator UI & launch-ticket ingress | Operators only: `0600` Unix socket or loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet; never the same origin or ingress as `dispatcher` or `preview` | Private network + HTTPS; silent operator auth (local socket, Tailscale `WhoIs` / trusted proxy header, or `HttpOnly` cookie) for launch tickets; enrolled WebAuthn hardware authenticator for approvals and broker admin |
+| `dispatcher` (session API and pane tunnel) | Clients only: Unix socket or loopback on a laptop, or private VPN / tailnet on a cluster | Never the public internet directly without an authenticating edge | HTTPS + operator sign-in + single-use broker launch ticket or Ed25519-signed launch |
 | `preview` gateway | Intentionally browser-facing: loopback on a laptop, or behind an operator-managed HTTPS reverse proxy | Never on the same root domain or origin as the `access broker` operator UI or `dispatcher` | Dedicated wildcard domain (for example `*.preview.example.com`) for origin isolation, built-in Ed25519 challenge-response login (`ap preview login`), and edge TLS termination, rate limiting, and optional edge SSO (such as Cloudflare Access, Tailscale, or SSO reverse proxy) |
 | Inbound webhooks and channel adapters *(when enabled)* | Public HTTPS behind a reverse proxy | Never directly on `dispatcher` without signature checks | Upstream HMAC / Ed25519 signature verification, replay fencing, and explicit project/template allowlist |
 

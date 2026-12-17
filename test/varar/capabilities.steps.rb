@@ -258,11 +258,12 @@ module CapabilitiesSteps
       id: "CAP-HARDWARE-AUTH-AND-REVOCATION",
       spec: "spec/6_capabilities.md#access-broker",
       sentences: [
+        "The access broker keeps the minimal self-contained registry of operators, enrolled devices/keys, and WebAuthn hardware authenticators.",
         "Enrolling or revoking a hardware authenticator in the access broker requires a fresh hardware authenticator assertion directly in the broker.",
         "Revoking an operator or device causes the dispatcher to end all running sessions started by that key and causes the broker to reject new launches and close all of its session and sandbox identities within one minute."
       ],
-      status: :someday,
-      note: "Needs WebAuthn/FIDO2 authenticator enrollment and operator/device revocation teardown."
+      status: :todo,
+      note: "Needs self-contained broker operator/device/passkey registry, WebAuthn/FIDO2 authenticator enrollment, and 1-minute operator/device revocation teardown."
     ),
     Rule.new(
       id: "CAP-SCOPED-GRANTS-AND-LIFETIME",
@@ -426,8 +427,8 @@ module CapabilitiesSteps
       id: "CAP-ED25519-LAUNCH-VERIFICATION",
       spec: "spec/6_capabilities.md#who-grants",
       sentences: [
-        "Before opening identities the broker verifies the initiating authority and its allowed project, compartment and template against broker-held launch permissions.",
-        "It requires evidence independent of the dispatcher: a single-use Ed25519-signed launch from a client or a broker-authorized follow-up bound to those choices.",
+        "Before opening identities the broker verifies the initiating operator and the requested project, compartment and template.",
+        "It requires evidence independent of the dispatcher: a single-use broker-minted launch ticket (issued at the broker's private operator ingress from local socket, private-network/edge identity, or `HttpOnly` browser session), a single-use Ed25519-signed launch from an enrolled CLI or API client, or a broker-authorized follow-up bound to those choices.",
         "The broker consumes the launch authorization once; missing or mismatched bindings fail closed."
       ],
       status: :implemented,
@@ -436,7 +437,7 @@ module CapabilitiesSteps
         "lib/agent_plane_shared/compact_jws.rb",
         "apps/dispatcher/app/services/operator_jws.rb"
       ],
-      note: "Broker independently verifies single-use Ed25519 JWS operator launch tokens with jti replay fencing."
+      note: "Broker independently verifies single-use Ed25519 JWS operator launch tokens with jti replay fencing; broker operator ingress for minting launch tickets from local socket / private-network identity / HttpOnly cookie is tracked by CLI-FLAT-MULTIPLAYER-SILENT-AUTH."
     ),
     Rule.new(
       id: "CAP-FOLLOWUP-AND-REPO-ONLY-LAUNCH-BINDING",

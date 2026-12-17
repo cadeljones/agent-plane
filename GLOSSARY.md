@@ -118,7 +118,7 @@ The candidate models for a launch using a template, chosen from the models the m
 
 **Operator**
 
-A person who starts sessions through clients and decides access requests. One tenant may have several.
+A trusted person who starts, watches, co-steers, or forks sessions through clients and decides access requests. One tenant may have several; all operators share visibility across sessions and previews and hold equal launch and approval authority.
 
 **Project**
 
