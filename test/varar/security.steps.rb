@@ -257,7 +257,7 @@ module SecuritySteps
         "Only an operator can change ceilings or enrolled authenticators, directly in the broker with the same assertion as an approval.",
         "No session, gateway, dispatcher or catalog edit can widen a live grant or decide an access request."
       ],
-      status: :someday,
+      status: :todo,
       note: "Needs hardware-authenticated broker administration for ceilings/authenticators, compartment requestable ceilings, and pinned policy enforcement."
     ),
     Rule.new(
@@ -515,7 +515,7 @@ module SecuritySteps
         "Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute.",
         "It also invalidates any active preview tunnels and preview browser sessions that operator or device opened within one minute."
       ],
-      status: :someday,
+      status: :todo,
       note: "Needs multi-operator/device revocation endpoint, active-session teardown, and 1-minute preview tunnel/browser-session invalidation."
     ),
     Rule.new(

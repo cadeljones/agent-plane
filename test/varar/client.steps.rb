@@ -32,8 +32,18 @@ module ClientSteps
         "A client acts with its operator's authority until its sign-in expires or is revoked.",
         "Revoking an operator, a device, or a message link makes the dispatcher end every session it started, closing all session and sandbox identities within one minute and opening no new ones."
       ],
-      status: :someday,
+      status: :todo,
       note: "Needs multi-operator/device revocation and 1-minute identity/session teardown."
+    ),
+    Rule.new(
+      id: "CLI-FLAT-MULTIPLAYER-SILENT-AUTH",
+      spec: "spec/1_client.md#client",
+      sentences: [
+        "Operators are trusted members of one tenant with no inter-operator privacy or per-operator compartment ACLs: every operator can list, watch, co-steer, and fork any session, view any preview, launch in any compartment or project, and approve any pending access request.",
+        "Normal client operations and launches never require a hardware authenticator touch per action; clients authenticate silently as an operator through the access broker's private operator ingress (local `0600` Unix socket or `localhost` cookie on a laptop, private-network/edge identity such as Tailscale `WhoIs` or a trusted proxy header plus optional `HttpOnly` browser cookie on a cluster, or an enrolled revocable key for CLI and API clients)."
+      ],
+      status: :todo,
+      note: "Needs broker operator ingress for silent launch tickets (local socket, Tailscale WhoIs / trusted proxy header, HttpOnly cookie) and flat multi-operator visibility/co-steering/preview access."
     ),
     Rule.new(
       id: "CLI-APPROVALS-OUTSIDE-CLIENT",

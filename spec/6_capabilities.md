@@ -48,7 +48,7 @@ Closing an identity ends its access within one minute.
 
 The broker records every brokered request, refusal, access request, and decision in an append-only, hash-chained audit log attributed to the session that made it, which no compromised gateway or dispatcher can update or delete, and which never records raw credentials.
 
-Enrolling or revoking a hardware authenticator in the access broker requires a fresh hardware authenticator assertion directly in the broker. Revoking an operator or device causes the dispatcher to end all running sessions started by that key and causes the broker to reject new launches and close all of its session and sandbox identities within one minute.
+The access broker keeps the minimal self-contained registry of operators, enrolled devices/keys, and WebAuthn hardware authenticators. Enrolling or revoking a hardware authenticator in the access broker requires a fresh hardware authenticator assertion directly in the broker. Revoking an operator or device causes the dispatcher to end all running sessions started by that key and causes the broker to reject new launches and close all of its session and sandbox identities within one minute.
 
 ### Grants, stand-ins, and minted credentials
 
@@ -101,7 +101,7 @@ Each capability defines its scope dimensions using the upstream's native names (
 
 The broker obtains the current reviewed catalog revision independently of the dispatcher. It refuses unknown or superseded revisions for new launches. The dispatcher supplies a reference, never a list of grants.
 
-Before opening identities the broker verifies the initiating authority and its allowed project, compartment and template against broker-held launch permissions. It requires evidence independent of the dispatcher: a single-use Ed25519-signed launch from a client or a broker-authorized follow-up bound to those choices. A follow-up stays in the caller's compartment. For repository-only launches the broker checks the declared project or first matching project rule and default template in that revision. The broker consumes the launch authorization once; missing or mismatched bindings fail closed.
+Before opening identities the broker verifies the initiating operator and the requested project, compartment and template. It requires evidence independent of the dispatcher: a single-use broker-minted launch ticket (issued at the broker's private operator ingress from local socket, private-network/edge identity, or `HttpOnly` browser session), a single-use Ed25519-signed launch from an enrolled CLI or API client, or a broker-authorized follow-up bound to those choices. A follow-up stays in the caller's compartment. For repository-only launches the broker checks the declared project or first matching project rule and default template in that revision. The broker consumes the launch authorization once; missing or mismatched bindings fail closed.
 
 The broker resolves reusable policies against the verified project and repositories and derives the effective inference policy from the verified project and template. It grants inference only for models in the template's model set on routes that accept that policy and permit the selected harness via `allowed_harnesses`.
 

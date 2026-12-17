@@ -4,6 +4,8 @@ A client starts, watches and steers sessions. It owns no session state and talks
 
 Each client signs in as one operator. A message client is linked to the operator's account on its message service, and its channel adapter acts only on messages from that account. A client acts with its operator's authority until its sign-in expires or is revoked. Revoking an operator, a device, or a message link makes the dispatcher end every session it started, closing all session and sandbox identities within one minute and opening no new ones.
 
+Operators are trusted members of one tenant with no inter-operator privacy or per-operator compartment ACLs: every operator can list, watch, co-steer, and fork any session, view any preview, launch in any compartment or project, and approve any pending access request. Normal client operations and launches never require a hardware authenticator touch per action; clients authenticate silently as an operator through the access broker's private operator ingress (local `0600` Unix socket or `localhost` cookie on a laptop, private-network/edge identity such as Tailscale `WhoIs` or a trusted proxy header plus optional `HttpOnly` browser cookie on a cluster, or an enrolled revocable key for CLI and API clients).
+
 A person decides access requests through the [access broker's configured approval provider](6_capabilities.md#access-requests), never inside a client's UI; a client may surface the approval URL to the operator.
 
 ## Kinds

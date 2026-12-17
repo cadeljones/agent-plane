@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "SECURITY.md",
-  "sourceHash": "fnv1a:43b1d5b9",
+  "sourceHash": "fnv1a:e1dfe01f",
   "examples": [
     {
       "name": "Trust › The access broker is the one trusted component",
