@@ -278,6 +278,15 @@ end
   end
 end
 
+# 19. Broker HarnessesController#show must rescue ProvisionerClient::Absent so purged Nomad harnesses transition to suspended/exited instead of 502.
+harnesses_controller_file = "apps/broker/app/controllers/harnesses_controller.rb"
+if File.file?(harnesses_controller_file)
+  hc_src = File.read(harnesses_controller_file)
+  unless hc_src.include?("rescue ProvisionerClient::Absent")
+    errors << "#{harnesses_controller_file}: show must rescue ProvisionerClient::Absent so purged harnesses transition cleanly to suspended/exited instead of returning 502 forever"
+  end
+end
+
 unless errors.empty?
   errors.each { |e| warn "poka-yoke error: #{e}" }
   exit 1

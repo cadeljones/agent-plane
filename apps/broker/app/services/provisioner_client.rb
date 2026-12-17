@@ -137,7 +137,8 @@ class ProvisionerClient
     if @nomad && reply.status == 202 && (nomad_create || method == :get)
       return queued_placement(reply, lease, dispatch: nomad_create)
     end
-    if method == :get && reply.status == 404 && (reply.to_s.empty? || CompactJws.parse_json(reply.to_s) == {"error" => "unknown_sandbox"})
+    if method == :get && reply.status == 404 &&
+        (reply.to_s.empty? || %w[unknown_sandbox unknown_harness runtime_rejected].include?(extract_error_code(reply.to_s)))
       raise Absent
     end
     unless reply.status == 200
