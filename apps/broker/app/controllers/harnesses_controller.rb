@@ -70,7 +70,11 @@ class HarnessesController < PlacementsController
 
   def show
     if HarnessLease::ACTIVE.include?(@lease.status)
-      @lease.confirm!(ProvisionerClient.new(settings).inspect_harness(@lease))
+      begin
+        @lease.confirm!(ProvisionerClient.new(settings).inspect_harness(@lease))
+      rescue ProvisionerClient::Absent
+        @lease.confirm!(@lease.status == "stopping" ? "suspended" : "exited")
+      end
     end
     report(@lease)
   end

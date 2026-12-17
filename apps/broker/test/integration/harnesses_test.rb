@@ -363,6 +363,34 @@ class HarnessesTest < PlacementsTest
     assert @provider.requests.empty?
   end
 
+  test "SWARM2-001: GET /v1/harnesses/:id transitions purged/404 stopping harness to suspended and starting harness to exited" do
+    provider_status("running")
+    place(hosted)
+    assert_response :ok
+    stopping_lease = HarnessLease.sole
+    stopping_lease.update_columns(status: "stopping")
+    @provider.requests.pop(true)
+
+    @provider.replies << ->(_) { ["404 Not Found", JSON.generate(error: "runtime_rejected")] }
+    get "/v1/harnesses/#{stopping_lease.harness_id}", headers: headers
+    assert_response :ok
+    assert_equal "suspended", response.parsed_body.fetch("status")
+    assert_equal "suspended", stopping_lease.reload.status
+
+    @session_id = SecureRandom.hex(16)
+    provider_status("starting")
+    place(hosted)
+    assert_response :ok
+    starting_lease = HarnessLease.where(session_id: @session_id).sole
+    @provider.requests.pop(true)
+
+    @provider.replies << ->(_) { ["404 Not Found", JSON.generate(error: "runtime_rejected")] }
+    get "/v1/harnesses/#{starting_lease.harness_id}", headers: headers
+    assert_response :ok
+    assert_equal "exited", response.parsed_body.fetch("status")
+    assert_equal "exited", starting_lease.reload.status
+  end
+
   test "model grants require both identities and are bound to one call and the live session budget" do
     lease = start_inference
     assert_raises(ArgumentError) { BrokerSettings.new(@env.merge("BROKER_GATEWAY_TOKEN" => "x" * 64)) }
