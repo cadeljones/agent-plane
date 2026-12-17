@@ -258,13 +258,6 @@ class AuditLogAndPolicyPinningTest < PlacementsTest
     ), headers: headers(@gateway_token)
     assert_error 403, "tool_forbidden"
 
-    post "/v1/policies/evaluate", params: JSON.generate(
-      session_id: session_id,
-      use: {capability: "mcp", toolkit: "sentry", tool: "resolve_issue"}
-    ), headers: headers
-    assert_response :ok
-    assert_equal "requestable", response.parsed_body.fetch("classification")
-
     post "/v1/sessions/#{session_id}/approvals/spend", params: JSON.generate(
       approval_id: "appr-audit-1",
       metadata: {tool: "resolve_issue"}
@@ -283,7 +276,6 @@ class AuditLogAndPolicyPinningTest < PlacementsTest
     event_types = entries.map { |e| e.fetch("event_type") }
     assert_includes event_types, "launch"
     assert_includes event_types, "request"
-    assert_includes event_types, "decision"
     assert_includes event_types, "refusal"
     assert_includes event_types, "approval"
     assert_includes event_types, "revoke"

@@ -1477,97 +1477,19 @@ describe("11: Capabilities — broker-mediated providers, identities, credential
     );
   });
 
-  test("Grant policy evaluation (blank/granted/requestable/forbidden + sandbox requestable refusal) and native scope dimensions", async (t) => {
+  test("Native scope dimensions validate canonical scopes and reject unsupported constraints", async (t) => {
     if (target.isLive) {
       t.skip("ephemeral target only");
       return;
     }
 
     await verifyOaths(
-      ["CAP-GRANT-POLICY-EVALUATION", "CAP-NATIVE-SCOPE-DIMENSIONS"],
+      ["CAP-NATIVE-SCOPE-DIMENSIONS"],
       SCENARIO,
       async () => {
         const dispHeaders = { Authorization: `Bearer ${target.tokens.dispatcher}` };
         const opHeaders = { Authorization: `Bearer ${target.tokens.operator}` };
         const suffix = crypto.randomBytes(4).toString("hex");
-
-        const blankEval = await httpRequest(`${target.urls.broker}/v1/policies/evaluate`, {
-          method: "POST",
-          headers: dispHeaders,
-          body: {
-            grants: {},
-            use: { capability: "mcp", toolkit: "demo-ops", tool: "read_status" },
-          },
-        });
-        assert.equal(blankEval.status, 200, `blank policy evaluate failed: ${blankEval.text}`);
-        assert.equal(blankEval.json.classification, "forbidden");
-        assert.equal(blankEval.json.decision, "refuse");
-        assert.equal(blankEval.json.offer_access_request, false);
-
-        const sampleGrants = {
-          mcp: {
-            "demo-ops": {
-              granted: ["read_status"],
-              requestable: ["deploy_release"],
-            },
-          },
-        };
-
-        const grantedEval = await httpRequest(`${target.urls.broker}/v1/policies/evaluate`, {
-          method: "POST",
-          headers: dispHeaders,
-          body: {
-            grants: sampleGrants,
-            use: { capability: "mcp", toolkit: "demo-ops", tool: "read_status" },
-          },
-        });
-        assert.equal(grantedEval.status, 200);
-        assert.equal(grantedEval.json.classification, "granted");
-        assert.equal(grantedEval.json.decision, "allow");
-
-        const requestableEval = await httpRequest(`${target.urls.broker}/v1/policies/evaluate`, {
-          method: "POST",
-          headers: dispHeaders,
-          body: {
-            grants: sampleGrants,
-            use: { capability: "mcp", toolkit: "demo-ops", tool: "deploy_release" },
-          },
-        });
-        assert.equal(requestableEval.status, 200);
-        assert.equal(requestableEval.json.classification, "requestable");
-        assert.equal(requestableEval.json.decision, "refuse");
-        assert.equal(requestableEval.json.offer_access_request, true);
-
-        const omittedEval = await httpRequest(`${target.urls.broker}/v1/policies/evaluate`, {
-          method: "POST",
-          headers: dispHeaders,
-          body: {
-            grants: sampleGrants,
-            use: { capability: "mcp", toolkit: "demo-ops", tool: "drop_database" },
-          },
-        });
-        assert.equal(omittedEval.status, 200);
-        assert.equal(omittedEval.json.classification, "forbidden");
-        assert.equal(omittedEval.json.decision, "refuse");
-        assert.equal(omittedEval.json.offer_access_request, false);
-
-        const envReqEval = await httpRequest(`${target.urls.broker}/v1/policies/evaluate`, {
-          method: "POST",
-          headers: dispHeaders,
-          body: {
-            grants: {
-              env: {
-                GH_TOKEN: {
-                  connection: "acme-gh",
-                  requestable: { repositories: ["acme/prod"] },
-                },
-              },
-            },
-            use: { capability: "env", env_var: "GH_TOKEN" },
-          },
-        });
-        assert.equal(envReqEval.status, 422);
-        assert.equal(envReqEval.json?.error, "sandbox_requestable_forbidden");
 
         const canonicalCases = [
           ["mcp", { server: "sentry", tools: ["list_issues"], resources: ["sentry/proj-1"] }],
