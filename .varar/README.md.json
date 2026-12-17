@@ -4,28 +4,55 @@
   "sourceHash": "fnv1a:4be4f43f",
   "examples": [
     {
-      "name": "agent-plane › **Access to your configured secrets and MCP servers**",
+      "name": "agent-plane",
       "status": "passed",
       "lines": [
+        7,
+        8,
         9,
         10,
-        11
-      ]
-    },
-    {
-      "name": "agent-plane › **Use any client, and bring your own**",
-      "status": "passed",
-      "lines": [
+        11,
+        12,
         13,
         14,
-        15
+        15,
+        16
       ]
     },
     {
-      "name": "Install locally (60 second quickstart)",
+      "name": "Requirements › **OS & virtualization:** Apple Silicon Mac (`Hypervisor.framework`) or Linux (`x86_64` / `arm64`) with KVM (`/dev/kvm`)",
+      "status": "passed",
+      "lines": [
+        24
+      ]
+    },
+    {
+      "name": "Requirements › **Fixed (control plane):** about 2 GiB RAM and minimal idle CPU, regardless of how many sessions you run",
+      "status": "passed",
+      "lines": [
+        26,
+        27
+      ]
+    },
+    {
+      "name": "Install locally (60 second quickstart) › **Download `ap`** from the GitHub Releases page for your platform and put it on your `PATH`",
+      "status": "passed",
+      "lines": [
+        33
+      ]
+    },
+    {
+      "name": "Install locally (60 second quickstart) › ```shell ap route add claude --subscription ``` `agent-plane` swaps in Claude subscription tokens in a manner consistent with Anthropic's ToS, when using Claude Code as an underlying harness",
       "status": "passed",
       "lines": [
         39
+      ]
+    },
+    {
+      "name": "Install locally (60 second quickstart) › ```sh cd ~/code/my-app ap new claude ``` `agent-plane` spins up an isolated harness microVM and a fresh sandbox microVM for your repo and attaches your terminal directly to it",
+      "status": "passed",
+      "lines": [
+        45
       ]
     },
     {
@@ -39,7 +66,15 @@
       "name": "Templates: deploy an agent with one file",
       "status": "passed",
       "lines": [
-        55
+        55,
+        99
+      ]
+    },
+    {
+      "name": "Pluggable at every layer",
+      "status": "passed",
+      "lines": [
+        110
       ]
     },
     {
