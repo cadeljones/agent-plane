@@ -186,6 +186,33 @@ module OperationSteps
         "apps/broker/test/integration/surface_enrollment_and_plugin_boundary_test.rb"
       ],
       note: "`ap surface add <surface> --stdin` uniformly enrolls KVM, Nomad, Kubernetes, and external JSON-RPC cloud plugins, verifies external plugin SHA-256 digests and capabilities, stores credentials encrypted strictly in the Access Broker, and persists only non-secret capabilities and tier locally."
+    ),
+    Rule.new(
+      id: "OP-PREVIEW-GATEWAY-DEPLOYMENT",
+      spec: "spec/0_operation.md#single-machine-installation",
+      sentences: [
+        "When preview tunnels are enabled, `ap daemon` also supervises the local preview gateway on loopback."
+      ],
+      status: :implemented,
+      files: [
+        "ap/src/daemon.rs",
+        "gateways/preview/main.go"
+      ],
+      note: "`ap daemon` supervises the local preview gateway on loopback when preview tunnels are enabled."
+    ),
+    Rule.new(
+      id: "OP-NOMAD-PREVIEW-GATEWAY-DEPLOY",
+      spec: "spec/0_operation.md#existing-nomad-cluster-installation",
+      sentences: [
+        "When preview tunnels are enabled, `ap` also deploys the preview gateway into the `services` namespace behind the operator's HTTPS reverse proxy on a dedicated wildcard preview domain separate from the access broker's operator interface and the dispatcher."
+      ],
+      status: :implemented,
+      files: [
+        "deploy/nomad/preview-gateway.nomad.hcl",
+        "gateways/preview/browser.go",
+        "test/e2e/nomad_deploy_validation_test.rb"
+      ],
+      note: "Preview gateway deploys as a dedicated services-namespace Nomad job behind an HTTPS reverse proxy on a separate wildcard preview domain."
     )
   ])
 end

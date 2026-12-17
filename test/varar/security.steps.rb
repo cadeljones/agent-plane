@@ -82,6 +82,23 @@ module SecuritySteps
       note: "CONTRADICTION: SandboxCapabilityToken::DEFAULT_TTL_SECONDS is 300s (5 minutes) and CatalogMcpController does not check identity revocation, violating the <=1 minute SLA."
     ),
     Rule.new(
+      id: "SEC-P04-PARENT-CHILD-IDENTITY-LIFECYCLE",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "Each session has its own identity, held by its harness, and each sandbox has its own identity, parented to its session's identity when spawned by a session.",
+        "A session without a sandbox has no sandbox identity.",
+        "A sandbox's identity is closed when that sandbox suspends, ends, fails to start, or its parent session suspends or ends, and closing or revoking a session's identity automatically invalidates every child sandbox identity it spawned.",
+        "An identity is also closed when its holder is replaced; waking a suspended session opens fresh identities."
+      ],
+      status: :todo,
+      files: [
+        "apps/broker/app/services/session_identity_revocation.rb",
+        "apps/provisioner/app/services/sandbox_mcp_service.rb",
+        "apps/provisioner/app/services/sandbox_lifecycle_service.rb"
+      ],
+      note: "Suspend clears live sandbox identity and wake opens a fresh one, and SandboxMcpService.revoke_session! cancels session sandboxes, but unified broker-side parent-to-child identity invalidation across all sandboxes and holder replacements still needs end-to-end enforcement."
+    ),
+    Rule.new(
       id: "SEC-P05-SCOPED-GRANTS",
       spec: "SECURITY.md#grants-and-sessions",
       sentences: [
@@ -108,6 +125,20 @@ module SecuritySteps
       status: :implemented,
       files: ["apps/broker/app/services/launch_authorization.rb#L1-L45", "apps/broker/app/services/compact_jws.rb#L1-L30", "apps/dispatcher/app/services/operator_jws.rb#L1-L35"],
       note: "Ed25519 JWS operator launch tokens verified independently in apps/broker with jti replay fencing."
+    ),
+    Rule.new(
+      id: "SEC-P06-CONCURRENT-LEASE-CAP",
+      spec: "SECURITY.md#grants-and-sessions",
+      sentences: [
+        "Concurrent leases cannot exceed authorized capacity, even across identity changes."
+      ],
+      status: :todo,
+      files: [
+        "apps/broker/app/models/harness_lease.rb",
+        "apps/broker/app/models/sandbox_lease.rb",
+        "apps/provisioner/app/services/sandbox_mcp_service.rb"
+      ],
+      note: "Provisioner enforces max_concurrent per grant, but broker-side concurrent lease accounting across identity changes/rotations is not yet unified."
     ),
     Rule.new(
       id: "SEC-P07-COMPARTMENT-ISOLATION",
@@ -140,6 +171,21 @@ module SecuritySteps
       note: "Intercom and follow-up session scheduling not yet built."
     ),
     Rule.new(
+      id: "SEC-P10-AUTOMATIC-CEILING",
+      spec: "SECURITY.md#approvals",
+      sentences: [
+        "The broker grants only the pinned policy's given scope at launch, within the compartment's automatic ceiling.",
+        "An action that is destructive or hard to reverse is never within the ceiling: merging, deploying, publishing, deleting, writing to production, changing an account, and anything needing administrator rights.",
+        "A session reaches one only if requestable and approved."
+      ],
+      status: :todo,
+      files: [
+        "apps/broker/app/services/access_request_service.rb",
+        "apps/broker/app/services/capability_grant_service.rb"
+      ],
+      note: "Requestable tools require approval, but operator-configured compartment automatic ceilings and hard-coded destructive-action exclusions at launch are not yet enforced in apps/broker."
+    ),
+    Rule.new(
       id: "SEC-P10-DESTRUCTIVE-ACTION-APPROVAL",
       spec: "SECURITY.md#approvals",
       sentences: [
@@ -158,7 +204,8 @@ module SecuritySteps
       id: "SEC-P11-HARDWARE-AUTHENTICATOR",
       spec: "SECURITY.md#approvals",
       sentences: [
-        "An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request."
+        "An operator approves an access request with an assertion from a hardware authenticator the tenant enrolls for them, which the access broker binds to that one request.",
+        "Tapping a notification approves nothing."
       ],
       status: :implemented,
       files: [
@@ -168,7 +215,7 @@ module SecuritySteps
         "apps/broker/app/controllers/authenticators_controller.rb",
         "apps/broker/test/integration/pluggable_approvals_and_access_requests_test.rb"
       ],
-      note: "HardwareAuthenticator stores enrolled ECDSA P-256 / Ed25519 keys with monotonic sign_count anti-replay; WebAuthn and external providers verify assertions bound to (request_id, arguments_sha256, challenge_nonce)."
+      note: "HardwareAuthenticator stores enrolled ECDSA P-256 / Ed25519 keys with monotonic sign_count anti-replay; WebAuthn and external providers verify assertions bound to (request_id, arguments_sha256, challenge_nonce) so notifications alone never approve."
     ),
     Rule.new(
       id: "SEC-P12-APPROVAL-EXACT-ARGS",
@@ -207,10 +254,13 @@ module SecuritySteps
       id: "SEC-P14-BROKER-ADMIN-AUTH",
       spec: "SECURITY.md#approvals",
       sentences: [
+        "When no grant covers an action, the broker accepts an access request only within both the pinned requestable scope and the compartment's requestable ceiling.",
+        "Otherwise it refuses without prompting.",
+        "Only an operator can change ceilings or enrolled authenticators, directly in the broker with the same assertion as an approval.",
         "No session, gateway, dispatcher or catalog edit can widen a live grant or decide an access request."
       ],
       status: :someday,
-      note: "Needs hardware-authenticated broker administration and pinned policy enforcement."
+      note: "Needs hardware-authenticated broker administration for ceilings/authenticators, compartment requestable ceilings, and pinned policy enforcement."
     ),
     Rule.new(
       id: "SEC-P15-COMPROMISED-GATEWAY-REFUSAL",
@@ -271,6 +321,20 @@ module SecuritySteps
       note: "ModelRouteResolver enforces inference_policy from lease, rejects mismatches, and filters routes by policy via model_route_resolver.rb."
     ),
     Rule.new(
+      id: "SEC-P18-PROJECT-POLICY-NO-WAIVER",
+      spec: "SECURITY.md#confidential-information",
+      sentences: [
+        "A template cannot waive a project's inference restriction."
+      ],
+      status: :implemented,
+      files: [
+        "apps/broker/app/services/template_catalog.rb#L236-L247",
+        "apps/broker/app/services/model_route_resolver.rb",
+        "apps/broker/test/integration/inference_policy_test.rb"
+      ],
+      note: "TemplateCatalog#effective_inference_policy preserves any non-unrestricted project policy over the template policy."
+    ),
+    Rule.new(
       id: "SEC-P19-ENCRYPTED-TRANSCRIPTS",
       spec: "SECURITY.md#confidential-information",
       sentences: [
@@ -316,6 +380,23 @@ module SecuritySteps
       note: "Provisioner SandboxMcpService, SandboxServiceManager, and SandboxLifecycleService delegate all untrusted execution to SandboxIsolationRunner (fail-closed OS/container sandbox with stripped env, isolated filesystem/process/network boundaries), matching runtime smolvm isolation."
     ),
     Rule.new(
+      id: "SEC-P21-SNAPSHOT-AND-SUSPENDED-DISK-ISOLATION",
+      spec: "SECURITY.md#isolation",
+      sentences: [
+        "Artifacts captured from a sandbox before teardown and ephemeral scratch Git snapshots are scoped strictly to the owning session and compartment and treated by the harness as untrusted data without mounting filesystems across sandboxes.",
+        "A snapshot is saved only after its build sandbox's identity is closed, starts sandboxes only in its own project, and is as hostile as the code that built it.",
+        "A suspended sandbox's saved disk holds no live identity, is as hostile as a running sandbox, and is never mounted outside its own session."
+      ],
+      status: :todo,
+      files: [
+        "apps/provisioner/app/services/artifact_store.rb",
+        "apps/provisioner/app/services/scratch_git_store.rb",
+        "apps/provisioner/app/services/sandbox_lifecycle_service.rb",
+        "runtime/src/snapshot.rs"
+      ],
+      note: "Session-scoped artifacts/scratch Git and suspended-disk identity clearing exist, but explicit build-sandbox identity closure verification before snapshot save and cross-project/cross-session mount guards need full verification."
+    ),
+    Rule.new(
       id: "SEC-P22-UNTRUSTED-CODE-ONLY-IN-SANDBOX",
       spec: "SECURITY.md#isolation",
       sentences: [
@@ -350,6 +431,20 @@ module SecuritySteps
         "apps/provisioner/test/integration/spec_contradictions_test.rb"
       ],
       note: "CONTRADICTION: Provisioner SandboxCapabilityToken falls back to hardcoded 'dev-sandbox-capability-secret' when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset."
+    ),
+    Rule.new(
+      id: "SEC-P24-SANDBOX-NETWORK-AND-METADATA-BLOCK",
+      spec: "SECURITY.md#network",
+      sentences: [
+        "By default, a sandbox has no direct outbound network access; only brokered endpoints for its declared sandbox grants are reachable.",
+        "A template may grant public internet access, a public host allowlist, or explicit private CIDRs under `grants.sandbox.*.network`, carrying no credential when it does other than a dynamic secret its sandbox grants disclose; host loopback and cloud metadata remain blocked unconditionally."
+      ],
+      status: :todo,
+      files: [
+        "runtime/src/lease.rs#L199-L245",
+        "apps/broker/app/services/template_catalog.rb"
+      ],
+      note: "Default-deny outbound network and smolvm --block-private exist, but runtime/src/lease.rs does not yet unconditionally reject host loopback (127.0.0.0/8, ::1/128) or cloud metadata (169.254.169.254/32) when allow_private is configured."
     ),
     Rule.new(
       id: "SEC-P24-NETWORK-BOUNDARIES",
@@ -419,10 +514,88 @@ module SecuritySteps
       id: "SEC-P29-OPERATOR-REVOCATION",
       spec: "SECURITY.md#clients",
       sentences: [
-        "Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute."
+        "Revoking an operator, a device or a message account's link closes every session and sandbox identity it started within one minute.",
+        "It also invalidates any active preview tunnels and preview browser sessions that operator or device opened within one minute."
       ],
       status: :someday,
-      note: "Needs multi-operator/device revocation endpoint and active-session teardown."
+      note: "Needs multi-operator/device revocation endpoint, active-session teardown, and 1-minute preview tunnel/browser-session invalidation."
+    ),
+    Rule.new(
+      id: "SEC-TRUST-CLUSTER-BROKER-ISOLATION",
+      spec: "SECURITY.md#trust",
+      sentences: [
+        "Compromising it is a total loss, so it is small, does only that, and runs in its own isolated container or host apart from any harness or sandbox — never sharing a sandbox VM, credentials directory, or host socket with them."
+      ],
+      status: :implemented,
+      files: [
+        "deploy/nomad/broker.nomad.hcl",
+        "test/e2e/nomad_deploy_validation_test.rb"
+      ],
+      note: "Cluster Nomad deployment isolates apps/broker in its own services-namespace container apart from sandboxes-namespace harnesses and sandboxes."
+    ),
+    Rule.new(
+      id: "SEC-TRUST-NOTIFICATIONS-METADATA-ONLY",
+      spec: "SECURITY.md#trust",
+      sentences: [
+        "Notification services only say that a request is waiting.",
+        "They are trusted with nothing but its metadata."
+      ],
+      status: :todo,
+      files: [
+        "apps/broker/app/services/access_request_service.rb"
+      ],
+      note: "Needs notification dispatcher that transmits only request metadata and never approval secrets or decision authority."
+    ),
+    Rule.new(
+      id: "SEC-EXPOSURE-LOCAL-NO-WILDCARD-BIND",
+      spec: "SECURITY.md#deployment-and-exposure-boundaries",
+      sentences: [
+        "On a single machine, nothing in agent-plane binds to `0.0.0.0` by default; all local listeners use `0600` Unix sockets or `127.0.0.1` inside a `0700` appliance directory."
+      ],
+      status: :implemented,
+      files: [
+        "ap/src/init.rs",
+        "ap/src/daemon.rs",
+        "ap/tests/surface_enrollment_and_remote_init.rs"
+      ],
+      note: "`ap init` creates a 0700 appliance home, rejects 0.0.0.0/::/public binds, and keeps local listeners on 0600 Unix sockets or 127.0.0.1."
+    ),
+    Rule.new(
+      id: "SEC-EXPOSURE-INTERNAL-ISOLATION",
+      spec: "SECURITY.md#deployment-and-exposure-boundaries",
+      sentences: [
+        "agent-plane separates strictly internal listeners from listeners intended to be reached by clients, operators, or browsers.",
+        "Exposing an internal listener to an untrusted network is unsupported."
+      ],
+      status: :todo,
+      files: [
+        "deploy/nomad/broker.nomad.hcl",
+        "deploy/nomad/dispatcher.nomad.hcl",
+        "deploy/nomad/mcp-gateway.nomad.hcl"
+      ],
+      note: "Local listeners stay private; cluster-internal mTLS and NetworkPolicy/firewall isolation across all services still need full enforcement."
+    ),
+    Rule.new(
+      id: "SEC-EXPOSURE-PREVIEW-ORIGIN-ISOLATION",
+      spec: "SECURITY.md#deployment-and-exposure-boundaries",
+      sentences: [
+        "Because preview URLs serve untrusted code from sandboxes, they must always live on a separate origin from the `access broker` operator UI and `dispatcher`."
+      ],
+      status: :implemented,
+      files: [
+        "gateways/preview/browser.go",
+        "gateways/preview/browser_test.go"
+      ],
+      note: "Preview gateway binds Ed25519 challenge-response cookies strictly to the configured dedicated preview origin."
+    ),
+    Rule.new(
+      id: "SEC-EXPOSURE-WEBHOOK-VERIFICATION",
+      spec: "SECURITY.md#deployment-and-exposure-boundaries",
+      sentences: [
+        "Upstream HMAC / Ed25519 signature verification, replay fencing, and explicit project/template allowlist"
+      ],
+      status: :someday,
+      note: "Inbound webhooks and channel adapters with HMAC/Ed25519 verification, replay fencing, and project/template allowlists are not yet implemented."
     ),
     Rule.new(
       id: "SEC-SURFACE-PLUGIN-BOUNDARY",
@@ -454,7 +627,13 @@ steps(-> { {} }) do
   by_sentence.each do |sentence, ids|
     sensor(SpecRules.escape_cucumber(sentence)) do |_state, *slots|
       ids.each { |id| SpecRules.verify!(id) }
-      slots.empty? ? nil : (slots.size == 1 ? slots.first : slots)
+      if slots.empty?
+        nil
+      elsif slots.size == 1 && slots.first.is_a?(Array) && slots.first.first.is_a?(Array)
+        slots.first.drop(1)
+      else
+        slots.size == 1 ? slots.first : slots
+      end
     end
   end
 end
