@@ -343,6 +343,31 @@ class NativeScopesAndCredentialsTest < PlacementsTest
     introspection_server&.[](:stop)&.call
   end
 
+  test "SWARM2-002: POST /v1/credentials/introspect also introspects active broker Connection records" do
+    Connection.create!(
+      name: "personal-todoist",
+      compartment: "lab",
+      kind: "static_token",
+      service: "todoist",
+      secret: "todoist_secret_token_never_leaked",
+      metadata: {"scopes" => ["data:read"]}
+    )
+
+    post "/v1/credentials/introspect",
+      params: JSON.generate({}),
+      headers: operator_headers
+    assert_response :ok
+    body = response.parsed_body
+    assert_equal 1, body["checked"]
+    assert_equal true, body["healthy"]
+    entry = body["credentials"].sole
+    assert_equal "personal-todoist", entry["name"]
+    assert_equal "todoist", entry["provider"]
+    assert_equal "static_token", entry["kind"]
+    assert_equal "ok", entry["status"]
+    refute_includes response.body, "todoist_secret_token_never_leaked"
+  end
+
   test "credential plan returns minimal provider-native permission block for a template" do
     get "/v1/credentials/plan?template=web-dev", headers: operator_headers
     assert_response :ok

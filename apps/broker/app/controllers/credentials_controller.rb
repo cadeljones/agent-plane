@@ -167,9 +167,15 @@ class CredentialsController < ActionController::API
 
     scope = RegisteredCredential.active.for_compartment(compartment).order(:name)
     scope = scope.where(name: payload["names"]) if payload["names"].present?
+    registered = scope.to_a
+    registered_names = registered.map(&:name).to_set
+
+    connection_scope = Connection.active.for_compartment(compartment).order(:name)
+    connection_scope = connection_scope.where(name: payload["names"]) if payload["names"].present?
+    connections = connection_scope.to_a.reject { |c| registered_names.include?(c.name) }
 
     report = CredentialIntrospector.introspect(
-      credentials: scope.to_a,
+      credentials: registered + connections,
       expected_scopes_by_name: payload["expected_scopes"] || {}
     )
 
