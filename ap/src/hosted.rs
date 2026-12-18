@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use clap::ValueEnum;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -9,6 +10,36 @@ use std::{
 
 pub const BROKER_HOST_KEY: &str = "broker/config/host.key";
 pub const RUNTIME_HOST_KEY: &str = "runtime/harnesses/host.key";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Harness {
+    Pi,
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl Harness {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "pi" => Ok(Self::Pi),
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
+            _ => bail!("unsupported harness '{value}'"),
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]

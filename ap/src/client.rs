@@ -56,7 +56,7 @@ pub(crate) struct ClientConfig {
     repository: String,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct LaunchBindings {
     #[serde(rename = "aud")]
     broker_id: String,
@@ -78,6 +78,22 @@ impl LaunchBindings {
         );
         Ok(())
     }
+
+    fn require_broker(&self, config: &ClientConfig) -> Result<()> {
+        ensure!(
+            self.broker_id == config.broker_id
+                && [
+                    &self.project,
+                    &self.compartment,
+                    &self.policy_revision,
+                    &self.repository,
+                ]
+                .into_iter()
+                .all(|value| !value.trim().is_empty()),
+            "client.json launch bindings have changed; restore the original configuration"
+        );
+        Ok(())
+    }
 }
 
 impl ClientConfig {
@@ -91,6 +107,16 @@ impl ClientConfig {
         }
     }
 
+    fn with_launch_bindings(&self, bindings: &LaunchBindings) -> Self {
+        let mut cloned = self.clone();
+        cloned.broker_id = bindings.broker_id.clone();
+        cloned.project = bindings.project.clone();
+        cloned.compartment = bindings.compartment.clone();
+        cloned.policy_revision = bindings.policy_revision.clone();
+        cloned.repository = bindings.repository.clone();
+        cloned
+    }
+
     fn validate_bindings(&self) -> Result<()> {
         ensure!(
             [
@@ -98,6 +124,7 @@ impl ClientConfig {
                 &self.project,
                 &self.compartment,
                 &self.policy_revision,
+                &self.repository,
             ]
             .into_iter()
             .all(|value| !value.trim().is_empty()),
@@ -862,14 +889,13 @@ enum StandaloneLaunch<'a> {
     },
 }
 
-pub(super) fn resolve_repository_claims(
+fn resolve_repository_bindings(
     dispatcher: &Dispatcher,
     config: &ClientConfig,
     repository: &str,
-    claims: &mut Value,
-) -> Result<()> {
+) -> Result<(LaunchBindings, bool)> {
     if repository == config.repository {
-        return Ok(());
+        return Ok((config.launch_bindings(), false));
     }
     let response = dispatcher.post(
         PROJECTS_RESOLVE,
@@ -893,10 +919,31 @@ pub(super) fn resolve_repository_claims(
             && !resolved.policy_revision.trim().is_empty(),
         "Dispatcher project resolution returned blank launch bindings"
     );
-    claims["project"] = json!(resolved.project.name);
-    claims["compartment"] = json!(resolved.project.compartment);
-    claims["policy_revision"] = json!(resolved.policy_revision);
-    claims["repository"] = json!(repository);
+    Ok((
+        LaunchBindings {
+            broker_id: config.broker_id.clone(),
+            project: resolved.project.name,
+            compartment: resolved.project.compartment,
+            policy_revision: resolved.policy_revision,
+            repository: repository.to_owned(),
+        },
+        true,
+    ))
+}
+
+pub(super) fn resolve_repository_claims(
+    dispatcher: &Dispatcher,
+    config: &ClientConfig,
+    repository: &str,
+    claims: &mut Value,
+) -> Result<()> {
+    let (bindings, resolved) = resolve_repository_bindings(dispatcher, config, repository)?;
+    if resolved {
+        claims["project"] = json!(bindings.project);
+        claims["compartment"] = json!(bindings.compartment);
+        claims["policy_revision"] = json!(bindings.policy_revision);
+        claims["repository"] = json!(bindings.repository);
+    }
     Ok(())
 }
 
@@ -994,10 +1041,6 @@ pub fn cancel(home: &Path, uid: u32, id: &str) -> Result<ExitCode> {
     );
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
-    ensure!(
-        valid_repository(&config.repository),
-        "client.json repository must be a GitHub owner/repo"
-    );
     let mut claims = config.bindings(60)?;
     claims["sub"] = json!(id);
     let dispatcher = Dispatcher::open(&home, &config)?;
