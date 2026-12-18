@@ -273,7 +273,7 @@ test('pi codemode QuickJS sandbox isolates scripts from Node process and require
       assert.match(toolOutput, /"typeofProcess":\s*"undefined"/, `expected typeof process === 'undefined', got:\n${toolOutput}`);
       assert.match(toolOutput, /"typeofRequire":\s*"undefined"/, `expected typeof require === 'undefined', got:\n${toolOutput}`);
       assert.match(toolOutput, /"typeofGlobalProcess":\s*"undefined"/, `expected typeof globalThis.process === 'undefined', got:\n${toolOutput}`);
-      assert.match(toolOutput, /"allToolNames":\s*\[\s*"catalog_ping"\s*\]/, `expected ALL_TOOLS to contain only catalog_ping (no local host tools), got:\n${toolOutput}`);
+      assert.match(toolOutput, /"allToolNames":\s*\[\s*"update_steps"\s*,\s*"catalog_ping"\s*\]/, `expected ALL_TOOLS to contain only update_steps and catalog_ping (no local host tools), got:\n${toolOutput}`);
     } finally {
       await proc.close();
       dirs.cleanup();

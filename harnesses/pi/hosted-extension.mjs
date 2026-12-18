@@ -159,6 +159,41 @@ export function hostedExtension(config, token, CustomEditor, { mcpClient, mcpToo
       } };
     });
 
+    if (typeof pi.registerTool === 'function') {
+      pi.registerTool({
+        name: 'update_steps',
+        label: 'Update steps',
+        description: 'Show a live checklist of the steps you are carrying out (3-12 short steps with status pending, in_progress, done, skipped, or failed).',
+        parameters: {
+          type: 'object',
+          properties: {
+            steps: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'skipped', 'failed'] },
+                },
+                required: ['title', 'status'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['steps'],
+          additionalProperties: false,
+        },
+        executionMode: 'sequential',
+        async execute(_id, args) {
+          const steps = Array.isArray(args?.steps) ? args.steps : [];
+          return {
+            content: [{ type: 'text', text: 'OK' }],
+            details: { steps },
+          };
+        },
+      });
+    }
+
     if (callSandbox) {
       for (const [tool, fields] of Object.entries(sandboxToolFields)) {
         pi.registerTool({
