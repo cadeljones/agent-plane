@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/1_client.md",
-  "sourceHash": "fnv1a:fc57bcfc",
+  "sourceHash": "fnv1a:288fae1f",
   "examples": [
     {
       "name": "Client",
@@ -57,7 +57,9 @@
         53,
         54,
         55,
-        56
+        56,
+        57,
+        58
       ]
     }
   ]

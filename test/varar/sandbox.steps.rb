@@ -157,6 +157,15 @@ module SandboxSteps
       note: "CONTRADICTION: Provisioner SandboxCapabilityToken falls back to hardcoded 'dev-sandbox-capability-secret' when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset."
     ),
     Rule.new(
+      id: "SANDBOX-OPERATOR-CAPABILITY-API",
+      spec: "spec/5_sandbox.md#sandbox-endpoint",
+      sentences: [
+        "Authenticated operator clients reach a session's running sandbox directly through the MCP gateway's sandbox compute tools (`read_file`, `write_file`, and `exec`) with a broker-issued operator token, rather than through client-specific workspace or Git routes in the dispatcher."
+      ],
+      status: :todo,
+      note: "Expose generic operator read_file, write_file, and exec via Broker-issued operator token -> MCP gateway -> Provisioner /mcp/sandbox (keeping Dispatcher sandbox/inspect temporarily until cutover)."
+    ),
+    Rule.new(
       id: "SANDBOX-ARTIFACT-RETURN",
       spec: "spec/5_sandbox.md#artifact-return",
       sentences: [
