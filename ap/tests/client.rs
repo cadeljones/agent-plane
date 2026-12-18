@@ -3987,3 +3987,148 @@ fn new_resolves_catalog_repository_and_supports_all_harnesses() {
         "must match the repository",
     );
 }
+
+#[test]
+fn new_resolves_default_model_from_catalog_when_client_json_omits_models() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+
+    let config_path = lab.home.path().join("client.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["project"] = json!("scratch");
+    config["repository"] = json!("scratch");
+    config.as_object_mut().unwrap().remove("models");
+    fs::write(&config_path, config.to_string()).unwrap();
+
+    for (harness, interface, expected_model) in [
+        ("codex", "rpc", "gpt-6.3-astra"),
+        ("claude", "stream-json", "claude-opus-5-5"),
+    ] {
+        let child = lab
+            .ap(&[
+                "new",
+                "--github",
+                "puma/puma",
+                "--harness",
+                harness,
+                "--interface",
+                interface,
+                "--defer",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (resolve_req, _) = lab.request("POST /v1/projects/resolve");
+        respond(
+            resolve_req,
+            "200 OK",
+            "",
+            json!({
+                "project": {"name": "puma", "compartment": "personal", "repositories": ["puma/puma"]},
+                "policy_revision": "HEAD"
+            }),
+        );
+        let (models_req, _) =
+            lab.request(&format!("GET /v1/models?repository=puma%2Fpuma&harness={harness}"));
+        respond(
+            models_req,
+            "200 OK",
+            "",
+            json!({
+                "default": {"model": expected_model, "thinking_level": "medium"},
+                "models": [{"id": expected_model}]
+            }),
+        );
+        let output = lab.finish_without_another_request(child);
+        assert!(
+            output.status.success(),
+            "ap new failed for {harness}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let id = receipt["session_id"].as_str().unwrap();
+        assert_eq!(receipt["harness"], harness);
+        assert_eq!(receipt["interface"], interface);
+        assert_eq!(receipt["model_id"], expected_model);
+
+        if harness == "claude" {
+            let mut child = lab
+                .ap(&["resume", id, "--interface", "stream-json"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _stdin = child.stdin.take().unwrap();
+            let (launch_req, launch_body) = lab.request("POST /v1/sessions");
+            let claims = signed_claims(&launch_body, &key, "ap-host+jwt");
+            assert_eq!(claims["project"], "puma");
+            assert_eq!(claims["repository"], "puma/puma");
+            assert_eq!(claims["model_id"], expected_model);
+            let mut hosted_resp = lazy_hosted(id, "running", "claude", "stream-json");
+            hosted_resp["model_id"] = json!(expected_model);
+            respond(launch_req, "200 OK", "", hosted_resp.clone());
+            let (poll_req, _) = lab.request(&format!("GET /v1/sessions/{id}"));
+            respond(poll_req, "200 OK", "", hosted_resp);
+            let (pane_req, _) = lab.request(&format!("POST /v1/sessions/{id}/pane"));
+            respond(
+                pane_req,
+                "200 OK",
+                "",
+                pane_frame(0, b"{\"type\":\"result\"}\n", true),
+            );
+            let out = lab.finish_without_another_request(child);
+            assert!(
+                out.status.success(),
+                "resume failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            let discard = lab.ap(&["discard", id]).output().unwrap();
+            assert!(
+                discard.status.success(),
+                "discard failed for {harness}: {}",
+                String::from_utf8_lossy(&discard.stderr)
+            );
+        }
+    }
+
+    let child = lab
+        .ap(&[
+            "new",
+            "--github",
+            "puma/puma",
+            "--harness",
+            "claude",
+            "--interface",
+            "stream-json",
+            "--defer",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (resolve_req, _) = lab.request("POST /v1/projects/resolve");
+    respond(
+        resolve_req,
+        "200 OK",
+        "",
+        json!({
+            "project": {"name": "puma", "compartment": "personal", "repositories": ["puma/puma"]},
+            "policy_revision": "HEAD"
+        }),
+    );
+    let (models_req, _) =
+        lab.request("GET /v1/models?repository=puma%2Fpuma&harness=claude");
+    respond(
+        models_req,
+        "503 Service Unavailable",
+        "",
+        json!({"error": "catalog_not_configured"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "client.json models must configure claude",
+    );
+}
