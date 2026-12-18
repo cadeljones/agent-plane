@@ -18,6 +18,8 @@ Every sandbox—whether a session's default interactive workspace or an addition
 
 Under the hood, a running sandbox is reached only through its authenticated sandbox endpoint, which runs a command, reads a file, or writes a file in the workspace, and returns the result. It accepts calls only from its session's identity (or broker-authorized sandbox capability token). A sandbox cannot call the harness, the dispatcher, or the gateways, and it cannot read the harness's context.
 
+Authenticated operator clients reach a session's running sandbox through the same broker-authorized sandbox endpoint primitives (`read_file`, `write_file`, and `run_command`) via the dispatcher and provisioner, rather than client-specific workspace or Git routes.
+
 ## Artifact return
 
 A `create_sandbox` call may declare `artifacts` (a list of path globs such as `tmp/screenshots/**` or `junit.xml`). Right before the provisioner tears down a sandbox—whether its command passed or failed—it copies matching files (within an operator-configured size cap) into durable plane storage keyed by sandbox ID and records their manifest on the sandbox result. The harness inspects captured files through `read_sandbox_artifact`, treating them as untrusted data without ever mounting or sharing filesystems between sandboxes.

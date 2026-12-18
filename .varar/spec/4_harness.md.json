@@ -1,7 +1,7 @@
 {
   "version": 3,
   "oathPath": "spec/4_harness.md",
-  "sourceHash": "fnv1a:78924aad",
+  "sourceHash": "fnv1a:20dc4c16",
   "examples": [
     {
       "name": "Harness",
@@ -24,21 +24,27 @@
       "lines": [
         13,
         15,
-        16,
-        18
+        16
+      ]
+    },
+    {
+      "name": "Native built-in tool policy",
+      "status": "passed",
+      "lines": [
+        25
       ]
     },
     {
       "name": "Contract and harness adapter protocol",
       "status": "passed",
       "lines": [
-        22,
-        24,
-        26,
-        28,
-        30,
+        29,
         31,
-        32
+        33,
+        35,
+        37,
+        38,
+        39
       ]
     }
   ]

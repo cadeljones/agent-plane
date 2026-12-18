@@ -190,7 +190,7 @@ module HarnessSteps
       id: "HARNESS-META-TOOL-UNWRAPPING",
       spec: "spec/4_harness.md#contract-and-harness-adapter-protocol",
       sentences: [
-        "**Meta-tool unwrapping:** when a harness wraps MCP calls in a meta-tool (such as `call_mcp_tool`), its harness adapter unwraps local sandbox tools (`bash`, `read`, `write`, `edit`) and GUI tools (`html_render`, `html_preview`, `send_to_user`) into bare tool names and arguments on both `tool_call` and `tool_result` events, while preserving toolkit grouping for external MCP gateway tools."
+        "**Meta-tool unwrapping:** when a harness wraps MCP calls in a meta-tool (such as `call_mcp_tool`), its harness adapter unwraps local sandbox tools (`bash`, `read`, `write`, `edit`) and attached client MCP tools into bare tool names and arguments on both `tool_call` and `tool_result` events, while preserving toolkit grouping for external MCP gateway tools."
       ],
       status: :implemented,
       files: [

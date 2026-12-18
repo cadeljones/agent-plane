@@ -157,6 +157,15 @@ module SandboxSteps
       note: "CONTRADICTION: Provisioner SandboxCapabilityToken falls back to hardcoded 'dev-sandbox-capability-secret' when PROVISIONER_SANDBOX_CAPABILITY_SECRET is unset."
     ),
     Rule.new(
+      id: "SANDBOX-OPERATOR-CAPABILITY-API",
+      spec: "spec/5_sandbox.md#sandbox-endpoint",
+      sentences: [
+        "Authenticated operator clients reach a session's running sandbox through the same broker-authorized sandbox endpoint primitives (`read_file`, `write_file`, and `run_command`) via the dispatcher and provisioner, rather than client-specific workspace or Git routes."
+      ],
+      status: :todo,
+      note: "Expose generic operator read_file, write_file, and run_command through Dispatcher -> Broker -> Provisioner -> sandbox endpoint (keeping sandbox/inspect temporarily until cutover)."
+    ),
+    Rule.new(
       id: "SANDBOX-ARTIFACT-RETURN",
       spec: "spec/5_sandbox.md#artifact-return",
       sentences: [

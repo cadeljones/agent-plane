@@ -286,6 +286,24 @@ module ClientSteps
       note: "POST /v1/models/validate and POST /v1/sessions reject invalid (harness, model, thinking_level) up front before launching compute."
     ),
     Rule.new(
+      id: "CLI-GUI-OPERATOR-SANDBOX-CAPABILITY-API",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**Operator sandbox capability API:** An authenticated operator client can invoke a session's running sandbox endpoint primitives (`read_file`, `write_file`, and `run_command`) through the dispatcher and access broker using operator bearer authentication, executing strictly inside the sandbox under its existing brokered grants with bounded output and timeouts while keeping all source code, Git/PR/checkpoint semantics, and credentials off the client host."
+      ],
+      status: :todo,
+      note: "Expose generic operator read_file, write_file, and run_command over Dispatcher -> Broker -> Provisioner sandbox endpoint using operator bearer auth; replace bespoke sandbox/inspect after cutover."
+    ),
+    Rule.new(
+      id: "CLI-GUI-CLIENT-AGNOSTIC-MCP-RELAY",
+      spec: "spec/1_client.md#gui-clients",
+      sentences: [
+        "**Client-agnostic MCP relay:** When an attached client exposes UI or client-side tools over MCP, the dispatcher relays both `tools/list` and `tools/call` between the hosted harness and that client over the session's event stream without hardcoding any client-specific tool names or schemas; when no client with MCP tools is attached, `tools/list` returns an empty list and `tools/call` fails cleanly."
+      ],
+      status: :todo,
+      note: "Replace hardcoded T3McpController schemas with generic client MCP relay tunneling tools/list and tools/call (keeping /mcp/t3 as a temporary alias until cutover)."
+    ),
+    Rule.new(
       id: "CLI-AP-DIRTY-TREE-LAUNCH",
       spec: "spec/1_client.md#terminal-client-ergonomics",
       sentences: [
