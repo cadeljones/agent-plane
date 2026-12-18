@@ -96,6 +96,28 @@ impl Selection {
         Ok(())
     }
 
+    fn require_configured_for_stage(
+        &self,
+        config: &ClientConfig,
+        catalog_resolved: bool,
+    ) -> Result<()> {
+        if !catalog_resolved {
+            return self.require_configured(config);
+        }
+        if let Some(configured) = config
+            .models
+            .as_ref()
+            .and_then(|models| models.for_harness(self.harness.name()))
+        {
+            ensure!(
+                configured == self.model_id,
+                "client.json model for {} does not match the session model",
+                self.harness.name()
+            );
+        }
+        Ok(())
+    }
+
     fn require_interface(&self, expected: Option<Interface>) -> Result<()> {
         if let Some(expected) = expected {
             ensure!(
@@ -122,6 +144,80 @@ fn configured_model(config: &ClientConfig, harness: Harness) -> Result<&str> {
         .as_ref()
         .and_then(|models| models.for_harness(harness.name()))
         .with_context(|| format!("client.json models must configure {}", harness.name()))
+}
+
+fn resolve_model_id(
+    home: &ClientHome,
+    config: &ClientConfig,
+    dispatcher: &mut Option<Dispatcher>,
+    harness: Harness,
+    repository: &str,
+    project: &str,
+) -> Result<(String, bool)> {
+    if let Some(model) = config
+        .models
+        .as_ref()
+        .and_then(|models| models.for_harness(harness.name()))
+    {
+        return Ok((model.to_owned(), false));
+    }
+
+    let api = match dispatcher {
+        Some(existing) => existing,
+        None => dispatcher.insert(Dispatcher::open(home, config)?),
+    };
+    let scope_param = if valid_repository(repository) {
+        format!("repository={}", crate::models::url_encode(repository))
+    } else {
+        format!("project={}", crate::models::url_encode(project))
+    };
+    let path = format!("/v1/models?{scope_param}&harness={}", harness.name());
+
+    #[derive(Deserialize)]
+    struct DefaultModel {
+        model: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ModelEntry {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct ModelsResponse {
+        #[serde(default)]
+        default: Option<DefaultModel>,
+        #[serde(default)]
+        models: Vec<ModelEntry>,
+    }
+
+    let payload: ModelsResponse = match read_response(api.get(&path, REQUEST_LIMIT)) {
+        Ok(payload) => payload,
+        Err(DispatcherError::Status(StatusCode::SERVICE_UNAVAILABLE, _)) => {
+            bail!("client.json models must configure {}", harness.name());
+        }
+        Err(error) => return Err(error.for_operation("model resolution")),
+    };
+    let model_id = payload
+        .default
+        .and_then(|d| d.model)
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            payload
+                .models
+                .into_iter()
+                .map(|m| m.id)
+                .find(|m| !m.trim().is_empty())
+        })
+        .with_context(|| {
+            format!(
+                "Dispatcher returned no default model for harness {}",
+                harness.name()
+            )
+        })?;
+    ensure!(
+        crate::hosted::valid_model_id(&model_id),
+        "Dispatcher returned an invalid model ID"
+    );
+    Ok((model_id, true))
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -381,7 +477,9 @@ impl SignedSession {
         } else {
             self.bindings.require_configured(config)?;
         }
-        placement.selection.require_configured(config)
+        placement
+            .selection
+            .require_configured_for_stage(config, catalog_resolved)
     }
 }
 
@@ -452,7 +550,7 @@ fn load_deferred(
     }
     selection.validate()?;
     selection.interface.structured()?;
-    selection.require_configured(config)?;
+    selection.require_configured_for_stage(config, catalog_resolved)?;
     Ok((bindings, catalog_resolved, selection))
 }
 
@@ -1333,7 +1431,7 @@ fn initial_placement(
 ) -> Result<HostedSession> {
     selection.validate()?;
     selection.terminal()?;
-    selection.require_configured(config)?;
+    selection.require_configured_for_stage(config, catalog_resolved)?;
     let launch_config = config.with_launch_bindings(bindings);
     let sandbox_id = if on_demand {
         None
@@ -1634,7 +1732,7 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
                 interface.structured()?;
             }
             config.validate_bindings()?;
-            let (resolved_bindings, catalog_resolved) = if repository == config.repository {
+            let (resolved_bindings, mut catalog_resolved) = if repository == config.repository {
                 (config.launch_bindings(), false)
             } else {
                 let dispatcher = Dispatcher::open(&home, &config)?;
@@ -1643,10 +1741,19 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
                 resolved_dispatcher = Some(dispatcher);
                 resolved
             };
+            let (model_id, model_from_catalog) = resolve_model_id(
+                &home,
+                &config,
+                &mut resolved_dispatcher,
+                harness,
+                &resolved_bindings.repository,
+                &resolved_bindings.project,
+            )?;
+            catalog_resolved |= model_from_catalog;
             let selection = Selection {
                 harness,
                 interface,
-                model_id: configured_model(&config, harness)?.to_owned(),
+                model_id,
             };
             selection.validate()?;
             let id = Uuid::new_v4().simple().to_string();
@@ -1890,10 +1997,21 @@ pub fn launch_ergonomic(
         );
     }
 
-    let model_id = match request.model {
-        Some(model) => model,
-        None => configured_model(&config, harness)?.to_owned(),
+    let (model_id, model_from_catalog) = match request.model {
+        Some(model) => (model, false),
+        None => {
+            let mut opt_dispatcher = Some(dispatcher.clone());
+            resolve_model_id(
+                &home,
+                &config,
+                &mut opt_dispatcher,
+                harness,
+                &config.repository,
+                &config.project,
+            )?
+        }
     };
+    let catalog_resolved = catalog_resolved || model_from_catalog;
     let selection = Selection {
         harness,
         interface: Interface::Tui,
