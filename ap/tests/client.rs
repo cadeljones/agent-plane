@@ -3818,7 +3818,6 @@ fn new_resolves_catalog_repository_and_supports_all_harnesses() {
     let lab = Lab::new();
     let key = lab.signing_key();
 
-    // `ap new --help` must advertise every supported harness from a single source of truth.
     let help = lab.ap(&["new", "--help"]).output().unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
@@ -3829,8 +3828,6 @@ fn new_resolves_catalog_repository_and_supports_all_harnesses() {
         );
     }
 
-    // Configure a multi-project homelab-style client.json with non-GitHub default `scratch`
-    // and models for all four harnesses.
     let config_path = lab.home.path().join("client.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["project"] = json!("scratch");
@@ -3843,7 +3840,6 @@ fn new_resolves_catalog_repository_and_supports_all_harnesses() {
     });
     fs::write(&config_path, config.to_string()).unwrap();
 
-    // Deferred creation + discard for codex and agy against a catalog-resolved repository.
     for (harness, interface) in [("codex", "rpc"), ("agy", "rpc"), ("claude", "stream-json")] {
         let child = lab
             .ap(&[
@@ -3886,8 +3882,6 @@ fn new_resolves_catalog_repository_and_supports_all_harnesses() {
         assert_eq!(receipt["interface"], interface);
 
         if harness == "claude" {
-            // Resuming the deferred catalog-resolved session must launch with the resolved
-            // project/compartment/policy_revision/repository, not `client.json`'s `scratch`.
             let mut child = lab
                 .ap(&["resume", id, "--interface", "stream-json"])
                 .stdin(Stdio::piped())
@@ -3939,7 +3933,6 @@ fn new_resolves_catalog_repository_and_supports_all_harnesses() {
         }
     }
 
-    // Disallowed catalog repo returns 403 error; missing catalog returns 503 error.
     let child = lab
         .ap(&[
             "new",
