@@ -312,9 +312,9 @@ pub struct NewSessionArgs {
     #[arg(long, value_name = "OWNER/REPO")]
     pub github: String,
 
-    /// Harness to run (pi, claude)
-    #[arg(long, value_name = "HARNESS")]
-    pub harness: String,
+    /// Harness to run
+    #[arg(long, value_enum, value_name = "HARNESS")]
+    pub harness: crate::hosted::Harness,
 
     /// Session interface (tui, rpc, stream-json)
     #[arg(long, default_value = "tui", value_name = "INTERFACE")]

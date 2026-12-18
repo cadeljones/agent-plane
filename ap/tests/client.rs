@@ -882,8 +882,8 @@ fn cancel_rejects_invalid_id_scope_and_signing_credentials_before_sending() {
     for (field, value, message) in [
         (
             "repository",
-            "not-a-repository",
-            "client.json repository must be a GitHub owner/repo",
+            " ",
+            "client.json launch bindings cannot be blank",
         ),
         (
             "broker_id",
@@ -3781,4 +3781,209 @@ fn resume_live_stream_with_empty_redirect_does_not_send_eof_again() {
     let output = lab.finish_without_another_request(child);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"{\"type\":\"result\"}\n");
+}
+
+#[test]
+fn cancel_accepts_non_github_default_repository_in_client_json() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+    let config_path = lab.home.path().join("client.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["project"] = json!("scratch");
+    config["repository"] = json!("scratch");
+    fs::write(&config_path, config.to_string()).unwrap();
+
+    let child = lab.start_cancel(ID);
+    let (request, body) = lab.request(&format!("POST /v1/sandboxes/{ID}/cancel"));
+    let claims = signed_claims(&body, &key, "ap-cancel+jwt");
+    assert_eq!(claims["sub"], ID);
+    assert_eq!(claims["project"], "scratch");
+    assert_eq!(claims["repository"], "scratch");
+    respond(
+        request,
+        "200 OK",
+        "",
+        json!({"sandbox_id": ID, "status": "exited"}),
+    );
+    let output = lab.finish_without_another_request(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn new_resolves_catalog_repository_and_supports_all_harnesses() {
+    let lab = Lab::new();
+    let key = lab.signing_key();
+
+    let help = lab.ap(&["new", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for harness in ["pi", "claude", "codex", "agy"] {
+        assert!(
+            help_text.contains(harness),
+            "ap new --help missing harness {harness}: {help_text}"
+        );
+    }
+
+    let config_path = lab.home.path().join("client.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["project"] = json!("scratch");
+    config["repository"] = json!("scratch");
+    config["models"] = json!({
+        "pi": "test/pi",
+        "claude": "test/claude",
+        "codex": "test/codex",
+        "agy": "test/agy",
+    });
+    fs::write(&config_path, config.to_string()).unwrap();
+
+    for (harness, interface) in [("codex", "rpc"), ("agy", "rpc"), ("claude", "stream-json")] {
+        let child = lab
+            .ap(&[
+                "new",
+                "--github",
+                "puma/puma",
+                "--harness",
+                harness,
+                "--interface",
+                interface,
+                "--defer",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (resolve_req, resolve_body) = lab.request("POST /v1/projects/resolve");
+        assert_eq!(
+            serde_json::from_str::<Value>(&resolve_body).unwrap(),
+            json!({"repository": "puma/puma"})
+        );
+        respond(
+            resolve_req,
+            "200 OK",
+            "",
+            json!({
+                "project": {"name": "puma", "compartment": "oss", "repositories": ["puma/puma"]},
+                "policy_revision": "rev-puma"
+            }),
+        );
+        let output = lab.finish_without_another_request(child);
+        assert!(
+            output.status.success(),
+            "ap new failed for {harness}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let id = receipt["session_id"].as_str().unwrap();
+        assert_eq!(receipt["harness"], harness);
+        assert_eq!(receipt["interface"], interface);
+
+        if harness == "claude" {
+            let mut child = lab
+                .ap(&["resume", id, "--interface", "stream-json"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _stdin = child.stdin.take().unwrap();
+            let (launch_req, launch_body) = lab.request("POST /v1/sessions");
+            let claims = signed_claims(&launch_body, &key, "ap-host+jwt");
+            assert_eq!(claims["project"], "puma");
+            assert_eq!(claims["compartment"], "oss");
+            assert_eq!(claims["policy_revision"], "rev-puma");
+            assert_eq!(claims["repository"], "puma/puma");
+            assert_eq!(claims["harness"], "claude");
+            respond(
+                launch_req,
+                "200 OK",
+                "",
+                lazy_hosted(id, "running", "claude", "stream-json"),
+            );
+            let (poll_req, _) = lab.request(&format!("GET /v1/sessions/{id}"));
+            respond(
+                poll_req,
+                "200 OK",
+                "",
+                lazy_hosted(id, "running", "claude", "stream-json"),
+            );
+            let (pane_req, _) = lab.request(&format!("POST /v1/sessions/{id}/pane"));
+            respond(
+                pane_req,
+                "200 OK",
+                "",
+                pane_frame(0, b"{\"type\":\"result\"}\n", true),
+            );
+            let out = lab.finish_without_another_request(child);
+            assert!(
+                out.status.success(),
+                "resume failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            let discard = lab.ap(&["discard", id]).output().unwrap();
+            assert!(
+                discard.status.success(),
+                "discard failed for {harness}: {}",
+                String::from_utf8_lossy(&discard.stderr)
+            );
+        }
+    }
+
+    let child = lab
+        .ap(&[
+            "new",
+            "--github",
+            "blocked/repo",
+            "--harness",
+            "codex",
+            "--interface",
+            "rpc",
+            "--defer",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (resolve_req, _) = lab.request("POST /v1/projects/resolve");
+    respond(
+        resolve_req,
+        "403 Forbidden",
+        "",
+        json!({"error": "repository_not_allowed"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "not allowed by the project catalog",
+    );
+
+    let child = lab
+        .ap(&[
+            "new",
+            "--github",
+            "other/repo",
+            "--harness",
+            "agy",
+            "--interface",
+            "rpc",
+            "--defer",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (resolve_req, _) = lab.request("POST /v1/projects/resolve");
+    respond(
+        resolve_req,
+        "503 Service Unavailable",
+        "",
+        json!({"error": "catalog_not_configured"}),
+    );
+    failure(
+        lab.finish_without_another_request(child),
+        "must match the repository",
+    );
 }

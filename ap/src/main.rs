@@ -190,7 +190,7 @@ fn run_main(raw_args: Vec<String>) -> Result<ExitCode> {
         Commands::New(args) => {
             let cmd = client::SessionCommand::New {
                 repository: &args.github,
-                harness: &args.harness,
+                harness: args.harness,
                 interface: &args.interface,
                 defer: args.defer,
             };

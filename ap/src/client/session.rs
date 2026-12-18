@@ -7,7 +7,7 @@ use super::{
         required_option, save_pending,
     },
 };
-use crate::ui;
+use crate::{hosted::Harness, ui};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signature;
@@ -28,36 +28,6 @@ const DEFAULT_TRANSCRIPT_VIEWER_URL: &str = "https://transcripts.speedshop.co";
 const DEFERRED_LOCK: &str = "session-deferred.lock";
 const MAX_RESUME_CHOICES: usize = 100;
 const MAX_RESUME_INPUT_BYTES: usize = 32;
-
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Harness {
-    Pi,
-    Claude,
-    Codex,
-    Agy,
-}
-
-impl Harness {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Pi => "pi",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-        }
-    }
-
-    fn parse_ergonomic(value: &str) -> Result<Self> {
-        match value {
-            "pi" => Ok(Self::Pi),
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "agy" => Ok(Self::Agy),
-            _ => bail!("unsupported harness '{value}'"),
-        }
-    }
-}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -108,7 +78,7 @@ impl Selection {
                     | (Harness::Claude, Interface::StreamJson | Interface::Rpc)
                     | (Harness::Codex | Harness::Agy, Interface::Rpc)
             ),
-            "--interface must be tui or rpc for pi, or tui or stream-json for claude"
+            "--interface must be tui or rpc for pi, codex, or agy; or tui, rpc, or stream-json for claude"
         );
         ensure!(
             crate::hosted::valid_model_id(&self.model_id),
@@ -265,7 +235,7 @@ impl HostedSession {
 pub enum SessionCommand<'a> {
     New {
         repository: &'a str,
-        harness: &'a str,
+        harness: Harness,
         interface: &'a str,
         defer: bool,
     },
@@ -320,11 +290,15 @@ enum Stage {
     Deferred {
         session_id: String,
         bindings: LaunchBindings,
+        #[serde(default)]
+        catalog_resolved: bool,
         selection: Selection,
     },
     #[serde(alias = "Workspace")]
     Start {
         bindings: LaunchBindings,
+        #[serde(default)]
+        catalog_resolved: bool,
         selection: Selection,
         #[serde(default)]
         on_demand: bool,
@@ -332,6 +306,8 @@ enum Stage {
     Launch {
         placement: Placement,
         body: String,
+        #[serde(default)]
+        catalog_resolved: bool,
     },
 }
 
@@ -393,13 +369,18 @@ impl SignedSession {
         placement: &Placement,
         id: &str,
         config: &ClientConfig,
+        catalog_resolved: bool,
     ) -> Result<()> {
         placement.validate(id)?;
         ensure!(
             self.placement == *placement,
             "pending harness launch does not match its signed placement"
         );
-        self.bindings.require_configured(config)?;
+        if catalog_resolved {
+            self.bindings.require_broker(config)?;
+        } else {
+            self.bindings.require_configured(config)?;
+        }
         placement.selection.require_configured(config)
     }
 }
@@ -412,6 +393,8 @@ fn save_deferred(
     home: &ClientHome,
     config: &ClientConfig,
     id: &str,
+    bindings: LaunchBindings,
+    catalog_resolved: bool,
     selection: Selection,
 ) -> Result<()> {
     let lock = lock_pending(home, DEFERRED_LOCK, "deferred session transition")?;
@@ -428,7 +411,8 @@ fn save_deferred(
             dispatcher_url: config.dispatcher_url.clone(),
             stage: Stage::Deferred {
                 session_id: id.to_owned(),
-                bindings: config.launch_bindings(),
+                bindings,
+                catalog_resolved,
                 selection,
             },
         },
@@ -444,12 +428,13 @@ fn load_deferred(
     config: &ClientConfig,
     id: &str,
     file: &str,
-) -> Result<(LaunchBindings, Selection)> {
+) -> Result<(LaunchBindings, bool, Selection)> {
     let pending: PendingSession =
         load_pending(home, file)?.context("no deferred session intent")?;
     let Stage::Deferred {
         session_id,
         bindings,
+        catalog_resolved,
         selection,
     } = pending.stage
     else {
@@ -460,11 +445,15 @@ fn load_deferred(
         pending.dispatcher_url == config.dispatcher_url,
         "client.json Dispatcher URL has changed"
     );
-    bindings.require_configured(config)?;
+    if catalog_resolved {
+        bindings.require_broker(config)?;
+    } else {
+        bindings.require_configured(config)?;
+    }
     selection.validate()?;
     selection.interface.structured()?;
     selection.require_configured(config)?;
-    Ok((bindings, selection))
+    Ok((bindings, catalog_resolved, selection))
 }
 
 fn discard(home: &ClientHome, config: &ClientConfig, id: &str) -> Result<()> {
@@ -537,11 +526,16 @@ fn abandon(
         pending.dispatcher_url == config.dispatcher_url,
         "client.json Dispatcher URL has changed"
     );
-    let Stage::Launch { placement, body } = pending.stage else {
+    let Stage::Launch {
+        placement,
+        body,
+        catalog_resolved,
+    } = pending.stage
+    else {
         bail!("no pending harness launch");
     };
     let claims = SignedSession::read(&body, Some(home))?;
-    claims.require_placement(&placement, id, config)?;
+    claims.require_placement(&placement, id, config, catalog_resolved)?;
     let until = claims
         .exp
         .checked_add(claims.lease_seconds)
@@ -1083,7 +1077,12 @@ fn submit_pending(
     pending: PendingSession,
     replay: bool,
 ) -> Result<HostedSession> {
-    let Stage::Launch { placement, body } = pending.stage else {
+    let Stage::Launch {
+        placement,
+        body,
+        catalog_resolved,
+    } = pending.stage
+    else {
         unreachable!()
     };
     let id = &placement.session_id;
@@ -1137,6 +1136,7 @@ fn submit_pending(
                         stage: Stage::Start {
                             on_demand: placement.workspace_seconds.is_some(),
                             bindings: config.launch_bindings(),
+                            catalog_resolved,
                             selection: placement.selection,
                         },
                     },
@@ -1181,15 +1181,7 @@ struct LaunchExtras<'a> {
     project: Option<&'a str>,
     compartment: Option<&'a str>,
     repository: Option<&'a str>,
-}
-
-fn launch(
-    home: &ClientHome,
-    config: &ClientConfig,
-    dispatcher: &Dispatcher,
-    placement: Placement,
-) -> Result<HostedSession> {
-    launch_with_extras(home, config, dispatcher, placement, LaunchExtras::default())
+    catalog_resolved: bool,
 }
 
 fn launch_with_extras(
@@ -1239,6 +1231,7 @@ fn launch_with_extras(
         stage: Stage::Launch {
             placement,
             body: json!({ "launch": token }).to_string(),
+            catalog_resolved: extras.catalog_resolved,
         },
     };
     save_pending(home, &file, &pending, replace)?;
@@ -1327,25 +1320,29 @@ fn suspend(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn initial_placement(
     home: &ClientHome,
     config: &ClientConfig,
     dispatcher: &Dispatcher,
     id: &str,
+    bindings: &LaunchBindings,
+    catalog_resolved: bool,
     selection: Selection,
     on_demand: bool,
 ) -> Result<HostedSession> {
     selection.validate()?;
     selection.terminal()?;
     selection.require_configured(config)?;
+    let launch_config = config.with_launch_bindings(bindings);
     let sandbox_id = if on_demand {
         None
     } else {
-        Some(hosted_workspace(home, config, dispatcher, id, None)?)
+        Some(hosted_workspace(home, &launch_config, dispatcher, id, None)?)
     };
-    launch(
+    launch_with_extras(
         home,
-        config,
+        &launch_config,
         dispatcher,
         Placement {
             session_id: id.to_owned(),
@@ -1353,6 +1350,10 @@ fn initial_placement(
             sandbox_id,
             workspace_seconds: on_demand.then_some(LEASE_SECONDS),
             resume_from: None,
+        },
+        LaunchExtras {
+            catalog_resolved,
+            ..LaunchExtras::default()
         },
     )
 }
@@ -1385,7 +1386,7 @@ fn resume(
         return match pending.stage {
             Stage::Deferred { .. } => {
                 let lock = lock_pending(home, DEFERRED_LOCK, "deferred session transition")?;
-                let (bindings, selection) = load_deferred(home, config, id, &file)?;
+                let (bindings, catalog_resolved, selection) = load_deferred(home, config, id, &file)?;
                 selection.require_interface(expected)?;
                 save_pending(
                     home,
@@ -1394,33 +1395,62 @@ fn resume(
                         dispatcher_url: pending.dispatcher_url,
                         stage: Stage::Start {
                             on_demand: true,
-                            bindings,
+                            bindings: bindings.clone(),
+                            catalog_resolved,
                             selection: selection.clone(),
                         },
                     },
                     true,
                 )?;
                 drop(lock);
-                let receipt = initial_placement(home, config, dispatcher, id, selection, true)?;
+                let receipt = initial_placement(
+                    home,
+                    config,
+                    dispatcher,
+                    id,
+                    &bindings,
+                    catalog_resolved,
+                    selection,
+                    true,
+                )?;
                 Ok((receipt, Attachment::Fresh))
             }
             Stage::Start {
                 on_demand,
                 bindings,
+                catalog_resolved,
                 selection,
             } => {
                 selection.require_interface(expected)?;
-                bindings.require_configured(config)?;
-                let receipt =
-                    initial_placement(home, config, dispatcher, id, selection, on_demand)?;
+                if catalog_resolved {
+                    bindings.require_broker(config)?;
+                } else {
+                    bindings.require_configured(config)?;
+                }
+                let receipt = initial_placement(
+                    home,
+                    config,
+                    dispatcher,
+                    id,
+                    &bindings,
+                    catalog_resolved,
+                    selection,
+                    on_demand,
+                )?;
                 Ok((receipt, Attachment::Fresh))
             }
             Stage::Launch {
                 ref placement,
                 ref body,
+                catalog_resolved,
             } => {
                 placement.selection.require_interface(expected)?;
-                SignedSession::read(body, None)?.require_placement(placement, id, config)?;
+                SignedSession::read(body, None)?.require_placement(
+                    placement,
+                    id,
+                    config,
+                    catalog_resolved,
+                )?;
                 placement.selection.terminal()?;
                 let receipt = submit_pending(home, config, dispatcher, pending, true)?;
                 Ok((receipt, Attachment::Recovered))
@@ -1527,7 +1557,8 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
     let home = ClientHome::open(home, uid)?;
     let config = home.config()?;
     let mut picker = None;
-    let (id, selection, expected) = match command {
+    let mut resolved_dispatcher = None;
+    let (id, new_launch, expected) = match command {
         SessionCommand::List { json } => {
             list(&Dispatcher::open(&home, &config)?, json)?;
             return Ok(ExitCode::SUCCESS);
@@ -1595,36 +1626,56 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             defer,
         } => {
             ensure!(
-                valid_repository(repository) && repository == config.repository,
-                "--github must match the repository in client.json"
+                valid_repository(repository),
+                "--github requires a GitHub owner/repo"
             );
-            let harness = match harness {
-                "pi" => Harness::Pi,
-                "claude" => Harness::Claude,
-                _ => bail!("--harness must be pi or claude"),
-            };
             let interface = Interface::parse(interface)?;
+            if defer {
+                interface.structured()?;
+            }
+            config.validate_bindings()?;
+            let (resolved_bindings, catalog_resolved) = if repository == config.repository {
+                (config.launch_bindings(), false)
+            } else {
+                let dispatcher = Dispatcher::open(&home, &config)?;
+                let resolved =
+                    super::resolve_repository_bindings(&dispatcher, &config, repository)?;
+                resolved_dispatcher = Some(dispatcher);
+                resolved
+            };
             let selection = Selection {
                 harness,
                 interface,
                 model_id: configured_model(&config, harness)?.to_owned(),
             };
             selection.validate()?;
-            config.validate_bindings()?;
             let id = Uuid::new_v4().simple().to_string();
             if defer {
-                interface.structured()?;
                 super::dispatcher_client(&config.dispatcher_url)?;
-                save_deferred(&home, &config, &id, selection)?;
+                save_deferred(
+                    &home,
+                    &config,
+                    &id,
+                    resolved_bindings,
+                    catalog_resolved,
+                    selection,
+                )?;
                 return Ok(ExitCode::SUCCESS);
             }
             selection.terminal()?;
-            (id, Some(selection), None)
+            (
+                id,
+                Some((resolved_bindings, catalog_resolved, selection)),
+                None,
+            )
         }
     };
     let (dispatcher, picked) = match picker {
         Some((dispatcher, picked)) => (dispatcher, Some(picked)),
-        None => (Dispatcher::open(&home, &config)?, None),
+        None => match resolved_dispatcher {
+            Some(dispatcher) => (dispatcher, None),
+            None => (Dispatcher::open(&home, &config)?, None),
+        },
     };
     writeln!(io::stderr().lock(), "Session: {id}")?;
     let lock = lock_pending(
@@ -1644,7 +1695,7 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
         suspend(&home, &config, &dispatcher, current)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let (receipt, attachment) = if let Some(selection) = selection {
+    let (receipt, attachment) = if let Some((bindings, catalog_resolved, selection)) = new_launch {
         save_pending(
             &home,
             &pending_name(&id),
@@ -1652,14 +1703,24 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
                 dispatcher_url: config.dispatcher_url.clone(),
                 stage: Stage::Start {
                     on_demand: true,
-                    bindings: config.launch_bindings(),
+                    bindings: bindings.clone(),
+                    catalog_resolved,
                     selection: selection.clone(),
                 },
             },
             false,
         )?;
         (
-            initial_placement(&home, &config, &dispatcher, &id, selection, true)?,
+            initial_placement(
+                &home,
+                &config,
+                &dispatcher,
+                &id,
+                &bindings,
+                catalog_resolved,
+                selection,
+                true,
+            )?,
             Attachment::Fresh,
         )
     } else {
@@ -1778,6 +1839,7 @@ pub fn launch_ergonomic(
     let plane_home = crate::ergonomics::resolve_plane_home(home, uid, request.plane.as_deref())?;
     let home = ClientHome::open(&plane_home, uid)?;
     let mut config = home.config()?;
+    let catalog_resolved = request.repository != config.repository;
     if request.repository == crate::ergonomics::SCRATCH_PROJECT {
         config.project = crate::ergonomics::SCRATCH_PROJECT.to_owned();
         config.repository = crate::ergonomics::SCRATCH_PROJECT.to_owned();
@@ -1789,7 +1851,7 @@ pub fn launch_ergonomic(
         }
     }
 
-    let harness = Harness::parse_ergonomic(&request.harness)?;
+    let harness = Harness::parse(&request.harness)?;
     let dispatcher = Dispatcher::open(&home, &config)?;
 
     if request.continue_session {
@@ -1876,6 +1938,7 @@ pub fn launch_ergonomic(
             stage: Stage::Start {
                 on_demand: true,
                 bindings: config.launch_bindings(),
+                catalog_resolved,
                 selection: selection.clone(),
             },
         },
@@ -1896,6 +1959,7 @@ pub fn launch_ergonomic(
             template: request.template.as_deref(),
             args: &request.extra_args,
             git_ref: scratch_ref.as_deref(),
+            catalog_resolved,
             ..LaunchExtras::default()
         },
     )?;
