@@ -57,6 +57,7 @@ EXAMPLES = {
     "bash": {"command": "synthetic command (not executed)"},
 }
 TOOL_NAMES = {f"mcp__sandbox__{tool}" for tool in EXAMPLES}
+SAFE_BUILTIN_TOOLS = {"TodoWrite"}
 files = {}
 requests = []
 model_requests = []
@@ -123,7 +124,7 @@ class Fixture(BaseHTTPRequestHandler):
                            if isinstance(part.get("text"), str) and not part["text"].startswith(("<bash-stdout>", "<local-command-")))
         model_requests.append(recent_user)
         tools = {tool["name"] for tool in body.get("tools", [])}
-        assert tools == (set() if recent_user == "NO_SANDBOX" else TOOL_NAMES)
+        assert tools == (SAFE_BUILTIN_TOOLS if recent_user == "NO_SANDBOX" else TOOL_NAMES | SAFE_BUILTIN_TOOLS)
         assert "DISCOVERY_CANARY" not in json.dumps(body)
         results = history.count('"type": "tool_result"')
         block = {"type": "text", "text": "SYNTHETIC_DONE"}
@@ -187,7 +188,7 @@ def stream_json(prompt):
     records = [json.loads(line) for line in result.stdout.splitlines()]
     init = next(record for record in records if record.get("subtype") == "init")
     assert init["claude_code_version"] == "2.1.334" and init["slash_commands"] == [] and init["skills"] == []
-    assert set(init["tools"]) == (set() if prompt == "NO_SANDBOX" else TOOL_NAMES)
+    assert set(init["tools"]) == (SAFE_BUILTIN_TOOLS if prompt == "NO_SANDBOX" else TOOL_NAMES | SAFE_BUILTIN_TOOLS)
     assert init["session_id"] == (NO_SANDBOX_SESSION if prompt == "NO_SANDBOX" else SESSION)
     assert records[-1]["subtype"] == "success" and records[-1]["result"] == "SYNTHETIC_DONE"
     assert TOKEN not in result.stdout + result.stderr

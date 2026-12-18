@@ -23,6 +23,7 @@ ROOT = Path("/opt/agent-plane")
 CLAUDE = ROOT / "vendor/claude"
 GUEST_BIN = Path(os.environ.get("AP_HARNESS_GUEST", "/boot-ap/ap-harness-guest"))
 FIELDS = ("bash", "read", "write", "edit")
+SAFE_BUILTIN_TOOLS = ("TodoWrite",)
 WORK = ROOT / "work"
 DATA = Path("/data")
 CONFIG = Path("/config")
@@ -455,7 +456,7 @@ def main():
     tmp = home / "tmp"
     mcp = {"mcpServers": {}}
     ports = [model_port]
-    allowed_tools = []
+    allowed_tools = list(SAFE_BUILTIN_TOOLS)
     if sandbox:
         port, url = start_bridge()
         ports.append(port)
@@ -509,7 +510,7 @@ def main():
             prompt_parts.append("<template_skills>\n" + "\n\n".join(skill_blocks) + "\n</template_skills>")
     prompt = "\n\n".join(prompt_parts)
 
-    args = [str(CLAUDE), "--restricted", "--tools", "", "--strict-mcp-config",
+    args = [str(CLAUDE), "--restricted", "--tools", ",".join(SAFE_BUILTIN_TOOLS), "--strict-mcp-config",
             "--mcp-config", json.dumps(mcp),
             "--setting-sources", "user" if has_template_skills else ""]
     if not has_template_skills:

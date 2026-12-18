@@ -15,6 +15,13 @@ The harness uses its session identity for inference. Sandbox and MCP tools are o
 - **The MCP gateway,** for every tool under the session's grants—including the [provisioner's sandbox compute tools](3_provisioner.md#sandbox-compute-tools), upstream MCP toolkits, web search, scheduling, and [`propose_catalog_change`](6_capabilities.md#catalog-change-proposals). A harness has no local filesystem or shell tool; a harness adapter may optionally alias default-sandbox MCP calls to native tool names as a per-harness ergonomic layer, or expose the MCP tools directly.
 - **The model gateway,** for inference.
 
+### Native built-in tool policy
+
+Harnesses ship with built-in tools that fall into two classes, governed by the host-isolation boundary:
+
+- **Host- and network-touching built-ins (always disabled):** local shell, filesystem, git, web fetch/search, local plugins, and unmanaged host slash commands are always disabled in every harness launcher. Those capabilities are provided exclusively through the sandbox MCP bridge (whose first workspace call transparently starts a deferred default sandbox) or the MCP gateway.
+- **Pure in-session UX/state built-ins (allowlisted and normalized):** in-memory tools that never touch the harness host's filesystem, shell, or network—such as live step checklists (`TodoWrite` in Claude Code, `update_steps` in agy, `update_plan` in Codex)—are explicitly allowlisted per harness where safe, normalized by the harness adapter or client bridge into one event shape, and backfilled by the harness extension (such as `update_steps` in Pi) for harnesses that lack one.
+
 The harness never hands its identity to the sandbox, and nothing the sandbox returns can change which identity the harness acts as.
 
 ## Contract and harness adapter protocol

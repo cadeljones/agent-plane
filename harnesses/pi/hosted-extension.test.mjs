@@ -27,3 +27,25 @@ test('Anthropic models register with forceAdaptiveThinking so Pi sends adaptive 
   assert.equal(providers.get('agent-plane-anthropic').models[0].compat?.forceAdaptiveThinking, true);
   assert.equal(providers.get('agent-plane-openai').models[0].compat?.forceAdaptiveThinking, undefined);
 });
+
+test('registers pure in-session update_steps checklist tool even without a sandbox', async t => {
+  const fetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetch; });
+  const tools = new Map();
+  hostedExtension({ modelId: 'local', modelUrl: 'http://127.0.0.1:8000/v1', sandbox: false })({
+    registerProvider() {},
+    registerTool(tool) { tools.set(tool.name, tool); },
+    on() {},
+  });
+  const updateSteps = tools.get('update_steps');
+  assert.ok(updateSteps, 'expected update_steps tool to be registered');
+  assert.equal(tools.has('bash'), false, 'sandbox bash tool must remain absent when sandbox is false');
+  const steps = [
+    { title: 'Check DOM', status: 'done' },
+    { title: 'Render HTML', status: 'in_progress' },
+    { title: 'Verify', status: 'pending' },
+  ];
+  const result = await updateSteps.execute('call-1', { steps });
+  assert.equal(result.content[0].text, 'OK');
+  assert.deepEqual(result.details.steps, steps);
+});
