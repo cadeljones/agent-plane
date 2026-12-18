@@ -289,10 +289,10 @@ module ClientSteps
       id: "CLI-GUI-OPERATOR-SANDBOX-CAPABILITY-API",
       spec: "spec/1_client.md#gui-clients",
       sentences: [
-        "**Operator sandbox capability API:** An authenticated operator client can invoke a session's running sandbox endpoint primitives (`read_file`, `write_file`, and `run_command`) through the dispatcher and access broker using operator bearer authentication, executing strictly inside the sandbox under its existing brokered grants with bounded output and timeouts while keeping all source code, Git/PR/checkpoint semantics, and credentials off the client host."
+        "**Operator sandbox capability API:** An authenticated operator client obtains a broker-issued operator token and invokes a session's running sandbox compute tools (`read_file`, `write_file`, and `exec`) directly through the MCP gateway—using the dispatcher only for session lookup and lifecycle—executing strictly inside the sandbox under its existing brokered grants with bounded output and timeouts while keeping all source code, Git/PR/checkpoint semantics, and credentials off the client host."
       ],
       status: :todo,
-      note: "Expose generic operator read_file, write_file, and run_command over Dispatcher -> Broker -> Provisioner sandbox endpoint using operator bearer auth; replace bespoke sandbox/inspect after cutover."
+      note: "Expose generic operator read_file, write_file, and exec directly through Broker-issued operator token -> MCP gateway -> Provisioner /mcp/sandbox; replace bespoke Dispatcher sandbox/inspect after cutover."
     ),
     Rule.new(
       id: "CLI-GUI-CLIENT-AGNOSTIC-MCP-RELAY",

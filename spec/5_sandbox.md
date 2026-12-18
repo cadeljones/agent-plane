@@ -18,7 +18,7 @@ Every sandbox—whether a session's default interactive workspace or an addition
 
 Under the hood, a running sandbox is reached only through its authenticated sandbox endpoint, which runs a command, reads a file, or writes a file in the workspace, and returns the result. It accepts calls only from its session's identity (or broker-authorized sandbox capability token). A sandbox cannot call the harness, the dispatcher, or the gateways, and it cannot read the harness's context.
 
-Authenticated operator clients reach a session's running sandbox through the same broker-authorized sandbox endpoint primitives (`read_file`, `write_file`, and `run_command`) via the dispatcher and provisioner, rather than client-specific workspace or Git routes.
+Authenticated operator clients reach a session's running sandbox directly through the MCP gateway's sandbox compute tools (`read_file`, `write_file`, and `exec`) with a broker-issued operator token, rather than through client-specific workspace or Git routes in the dispatcher.
 
 ## Artifact return
 

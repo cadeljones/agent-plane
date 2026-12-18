@@ -160,10 +160,10 @@ module SandboxSteps
       id: "SANDBOX-OPERATOR-CAPABILITY-API",
       spec: "spec/5_sandbox.md#sandbox-endpoint",
       sentences: [
-        "Authenticated operator clients reach a session's running sandbox through the same broker-authorized sandbox endpoint primitives (`read_file`, `write_file`, and `run_command`) via the dispatcher and provisioner, rather than client-specific workspace or Git routes."
+        "Authenticated operator clients reach a session's running sandbox directly through the MCP gateway's sandbox compute tools (`read_file`, `write_file`, and `exec`) with a broker-issued operator token, rather than through client-specific workspace or Git routes in the dispatcher."
       ],
       status: :todo,
-      note: "Expose generic operator read_file, write_file, and run_command through Dispatcher -> Broker -> Provisioner -> sandbox endpoint (keeping sandbox/inspect temporarily until cutover)."
+      note: "Expose generic operator read_file, write_file, and exec via Broker-issued operator token -> MCP gateway -> Provisioner /mcp/sandbox (keeping Dispatcher sandbox/inspect temporarily until cutover)."
     ),
     Rule.new(
       id: "SANDBOX-ARTIFACT-RETURN",
