@@ -288,7 +288,7 @@ func TestPostBrokerWithRetryDoesNotReplayConsumedOneTimeTicketOn502Or504(t *test
 				broker.URL+"/v1/inference/responses",
 				[]byte(`{"model":"gpt-5","stream":true,"input":"hi"}`),
 				testBrokerToken,
-				map[string]string{tc.headerKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+				map[string]string{tc.headerKey: "ticket-one-time"},
 				2*time.Second,
 				time.Second,
 			)
@@ -329,7 +329,7 @@ func TestPostBrokerWithRetryDoesNotReplayConsumedOneTimeTicketOn502Or504(t *test
 			broker.URL+"/v1/inference/responses",
 			[]byte(`{"model":"gpt-5","stream":true,"input":"hi"}`),
 			testBrokerToken,
-			map[string]string{"X-Agent-Plane-Ticket": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			map[string]string{"X-Agent-Plane-Ticket": "ticket-one-time"},
 			2*time.Second,
 			time.Second,
 		)
