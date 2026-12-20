@@ -247,3 +247,101 @@ func TestPostBrokerWithRetryDoesNotRetryNonTransientStatusesOrCancelledContext(t
 		t.Fatalf("expected retry loop to stop on context cancellation, got %d attempts", hits.Load())
 	}
 }
+
+func TestPostBrokerWithRetryDoesNotReplayConsumedOneTimeTicketOn502Or504(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		headerKey  string
+		statusCode int
+	}{
+		{name: "502_canonical_ticket_header", headerKey: "X-Agent-Plane-Ticket", statusCode: http.StatusBadGateway},
+		{name: "502_lowercase_ticket_header", headerKey: "x-agent-plane-ticket", statusCode: http.StatusBadGateway},
+		{name: "504_canonical_ticket_header", headerKey: "X-Agent-Plane-Ticket", statusCode: http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			consumed := map[string]bool{}
+			var hits atomic.Int32
+
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				ticket := r.Header.Get("X-Agent-Plane-Ticket")
+				mu.Lock()
+				alreadyConsumed := consumed[ticket]
+				consumed[ticket] = true
+				mu.Unlock()
+
+				w.Header().Set("Content-Type", "application/json")
+				if alreadyConsumed {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `{"error":"inference_not_authorized"}`)
+					return
+				}
+				w.WriteHeader(tc.statusCode)
+				_, _ = io.WriteString(w, `{"error":"inference_unavailable"}`)
+			}))
+			defer broker.Close()
+
+			resp, err := routing.PostBrokerWithRetry(
+				context.Background(),
+				http.DefaultClient,
+				broker.URL+"/v1/inference/responses",
+				[]byte(`{"model":"gpt-5","stream":true,"input":"hi"}`),
+				testBrokerToken,
+				map[string]string{tc.headerKey: "ticket-one-time"},
+				2*time.Second,
+				time.Second,
+			)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if hits.Load() != 1 {
+				t.Fatalf("expected 1 attempt without replaying consumed one-time ticket, got %d (status=%d body=%s)", hits.Load(), resp.StatusCode, string(body))
+			}
+			if resp.StatusCode != tc.statusCode {
+				t.Fatalf("expected status %d preserved, got %d (body=%s)", tc.statusCode, resp.StatusCode, string(body))
+			}
+		})
+	}
+
+	t.Run("503_before_ticket_consumption_still_retries", func(t *testing.T) {
+		var hits atomic.Int32
+		broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			if n == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":"inference_busy"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer broker.Close()
+
+		resp, err := routing.PostBrokerWithRetry(
+			context.Background(),
+			http.DefaultClient,
+			broker.URL+"/v1/inference/responses",
+			[]byte(`{"model":"gpt-5","stream":true,"input":"hi"}`),
+			testBrokerToken,
+			map[string]string{"X-Agent-Plane-Ticket": "ticket-one-time"},
+			2*time.Second,
+			time.Second,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 after retrying pre-consumption 503, got %d", resp.StatusCode)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("expected 2 attempts (503 then 200), got %d", hits.Load())
+		}
+	})
+}
