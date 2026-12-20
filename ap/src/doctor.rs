@@ -292,9 +292,18 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
         && let Some(home_dir) = opts.home
         && home_dir.join("client.json").exists()
     {
-        let local_daemon_stopped = crate::init::is_daemon_home(home_dir).unwrap_or(false)
-            && !crate::init::is_daemon_running(home_dir);
-        if local_daemon_stopped {
+        let live_check = crate::init::local_daemon_live_check(home_dir);
+        let skip_reason = match live_check {
+            crate::init::LocalDaemonLiveCheck::Stopped => Some(
+                "local daemon is not running (run `ap start`); skipping live dispatcher/broker checks",
+            ),
+            crate::init::LocalDaemonLiveCheck::NoControlPlaneServices => Some(
+                "local daemon has no control-plane services configured in daemon/services.json (re-run `ap init --bundle <DIR>`); skipping live dispatcher/broker checks",
+            ),
+            crate::init::LocalDaemonLiveCheck::NotDaemonHome
+            | crate::init::LocalDaemonLiveCheck::Running { .. } => None,
+        };
+        if let Some(reason) = skip_reason {
             match crate::client::ClientHome::open(home_dir, opts.uid)
                 .and_then(|h| h.config().map(|c| (h, c)))
             {
@@ -314,10 +323,7 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
                             home_dir.join("client.json").display()
                         ));
                     }
-                    report.warnings.push(
-                        "local daemon is not running (run `ap start`); skipping live dispatcher/broker checks"
-                            .to_owned(),
-                    );
+                    report.warnings.push(reason.to_owned());
                 }
                 Err(err) => {
                     report.errors.push(format!(
@@ -327,13 +333,24 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
                 }
             }
         } else {
+            let (check_dispatcher, check_broker) = match live_check {
+                crate::init::LocalDaemonLiveCheck::Running {
+                    has_dispatcher,
+                    has_broker,
+                } => (has_dispatcher, has_broker),
+                crate::init::LocalDaemonLiveCheck::NotDaemonHome => (true, true),
+                crate::init::LocalDaemonLiveCheck::Stopped
+                | crate::init::LocalDaemonLiveCheck::NoControlPlaneServices => {
+                    unreachable!("handled above")
+                }
+            };
             remote_checked = true;
             match crate::client::ClientHome::open(home_dir, opts.uid)
                 .and_then(|h| h.config().map(|c| (h, c)))
             {
                 Ok((client_home, config)) => {
                     match crate::client::Dispatcher::open(&client_home, &config) {
-                        Ok(dispatcher) => {
+                        Ok(dispatcher) if check_dispatcher => {
                             let mut dispatcher_healthy = false;
                             match dispatcher.get("/health", Duration::from_secs(5)) {
                                 Ok(resp) if resp.status().is_success() => {
@@ -404,6 +421,12 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
                                 }
                             }
                         }
+                        Ok(_) => {
+                            report.warnings.push(
+                                "local daemon has no dispatcher service configured; skipping live dispatcher checks"
+                                    .to_owned(),
+                            );
+                        }
                         Err(err) => {
                             report.errors.push(format!(
                                 "invalid dispatcher configuration in {}: {err}",
@@ -414,47 +437,64 @@ pub fn run_doctor(opts: DoctorOptions<'_>) -> Result<ExitCode> {
 
                     home_compartment = Some(config.compartment.clone());
                     if let Some(broker_url) = config.broker_url.clone() {
-                        home_broker_url = Some(broker_url.clone());
-                        home_broker_token = client_home.read_broker_token();
-                        if report.routes_checked == 0 {
-                            match crate::client::Dispatcher::open_broker(&client_home, &config) {
-                                Ok(broker_api) => {
-                                    match broker_api.get("/v1/routes", Duration::from_secs(5)) {
-                                        Ok(resp) if resp.status().is_success() => {
-                                            match resp.json::<serde_json::Value>() {
-                                                Ok(payload) => {
-                                                    if let Some(routes) = payload
-                                                        .get("routes")
-                                                        .and_then(|r| r.as_array())
-                                                    {
-                                                        report.routes_checked = routes.len();
+                        if !check_broker {
+                            if let Err(err) =
+                                crate::client::Dispatcher::open_broker(&client_home, &config)
+                            {
+                                report.errors.push(format!(
+                                    "invalid broker configuration in {}: {err}",
+                                    home_dir.join("client.json").display()
+                                ));
+                            } else {
+                                report.warnings.push(
+                                    "local daemon has no broker service configured; skipping live broker checks"
+                                        .to_owned(),
+                                );
+                            }
+                        } else {
+                            home_broker_url = Some(broker_url.clone());
+                            home_broker_token = client_home.read_broker_token();
+                            if report.routes_checked == 0 {
+                                match crate::client::Dispatcher::open_broker(&client_home, &config)
+                                {
+                                    Ok(broker_api) => {
+                                        match broker_api.get("/v1/routes", Duration::from_secs(5)) {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                match resp.json::<serde_json::Value>() {
+                                                    Ok(payload) => {
+                                                        if let Some(routes) = payload
+                                                            .get("routes")
+                                                            .and_then(|r| r.as_array())
+                                                        {
+                                                            report.routes_checked = routes.len();
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        report.errors.push(format!(
+                                                            "failed to parse remote routes from {broker_url}: {err}"
+                                                        ));
                                                     }
                                                 }
-                                                Err(err) => {
-                                                    report.errors.push(format!(
-                                                        "failed to parse remote routes from {broker_url}: {err}"
-                                                    ));
-                                                }
+                                            }
+                                            Ok(resp) => {
+                                                report.errors.push(format!(
+                                                    "broker routes check at {broker_url} returned HTTP {}",
+                                                    resp.status().as_u16()
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                report.errors.push(format!(
+                                                    "broker routes check failed for {broker_url}: {err}"
+                                                ));
                                             }
                                         }
-                                        Ok(resp) => {
-                                            report.errors.push(format!(
-                                                "broker routes check at {broker_url} returned HTTP {}",
-                                                resp.status().as_u16()
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            report.errors.push(format!(
-                                                "broker routes check failed for {broker_url}: {err}"
-                                            ));
-                                        }
                                     }
-                                }
-                                Err(err) => {
-                                    report.errors.push(format!(
-                                        "invalid broker configuration in {}: {err}",
-                                        home_dir.join("client.json").display()
-                                    ));
+                                    Err(err) => {
+                                        report.errors.push(format!(
+                                            "invalid broker configuration in {}: {err}",
+                                            home_dir.join("client.json").display()
+                                        ));
+                                    }
                                 }
                             }
                         }

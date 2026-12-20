@@ -310,9 +310,38 @@ pub fn is_daemon_home(home: &Path) -> Result<bool> {
         || daemon_dir.join(SOCKET_FILE).try_exists()?)
 }
 
-pub fn is_daemon_running(home: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDaemonLiveCheck {
+    NotDaemonHome,
+    Stopped,
+    NoControlPlaneServices,
+    Running {
+        has_dispatcher: bool,
+        has_broker: bool,
+    },
+}
+
+pub fn local_daemon_live_check(home: &Path) -> LocalDaemonLiveCheck {
+    if !is_daemon_home(home).unwrap_or(false) {
+        return LocalDaemonLiveCheck::NotDaemonHome;
+    }
     let socket = home.join(DAEMON_DIR).join(SOCKET_FILE);
-    socket.exists() && daemon::fetch_status(&socket).is_ok()
+    if !socket.exists() {
+        return LocalDaemonLiveCheck::Stopped;
+    }
+    let Ok(status) = daemon::fetch_status(&socket) else {
+        return LocalDaemonLiveCheck::Stopped;
+    };
+    let has_dispatcher = status.services.iter().any(|s| s.name == "dispatcher");
+    let has_broker = status.services.iter().any(|s| s.name == "broker");
+    if !has_dispatcher && !has_broker {
+        LocalDaemonLiveCheck::NoControlPlaneServices
+    } else {
+        LocalDaemonLiveCheck::Running {
+            has_dispatcher,
+            has_broker,
+        }
+    }
 }
 
 pub fn run_daemon_start(home: &Path, uid: u32) -> Result<()> {

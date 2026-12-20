@@ -767,3 +767,70 @@ fn doctor_discovers_catalog_in_initialized_daemon_home() {
     );
     assert!(stdout.contains("Doctor OK"), "stdout={stdout}");
 }
+
+#[test]
+fn doctor_warns_and_succeeds_when_local_daemon_is_running_with_no_control_plane_services() {
+    let empty_dir = tempfile::tempdir().unwrap();
+    let home_parent = tempfile::tempdir().unwrap();
+    let home = home_parent.path().join("h");
+
+    let init_out = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "init",
+            "--skip-download",
+            "--no-register",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "ap init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    let start_out = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["--home", home.to_str().unwrap(), "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "ap start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .current_dir(empty_dir.path())
+        .args(["--home", home.to_str().unwrap(), "doctor"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+
+    let _ = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["--home", home.to_str().unwrap(), "stop"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "ap doctor should warn and succeed when local daemon has no control-plane services configured; stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("no control-plane services"),
+        "expected warning explaining no control-plane services are configured; stdout={stdout}"
+    );
+    assert!(stdout.contains("Doctor OK"), "stdout={stdout}");
+}
