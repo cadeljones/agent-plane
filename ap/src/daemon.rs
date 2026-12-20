@@ -184,7 +184,7 @@ impl HealthCheck {
                 );
             }
             HealthCheck::Http { url, .. } => {
-                validate_loopback_http_url(url)?;
+                validate_health_http_url(url)?;
             }
             HealthCheck::UnixSocket { socket } => {
                 ensure!(
@@ -1039,7 +1039,7 @@ async fn probe_health(check: &HealthCheck, wait: Duration) -> Result<()> {
                 url,
                 expected_status,
             } => {
-                validate_loopback_http_url(url)?;
+                validate_health_http_url(url)?;
                 let client = reqwest::Client::builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
@@ -1081,17 +1081,25 @@ fn check_expected_status(status: u16, expected: Option<u16>) -> Result<()> {
     Ok(())
 }
 
-fn validate_loopback_http_url(url: &str) -> Result<()> {
+fn validate_health_http_url(url: &str) -> Result<()> {
     let uri: Uri = url.parse().with_context(|| format!("invalid URL {url}"))?;
     ensure!(
         uri.scheme_str() == Some("http"),
         "health check URL must use http"
     );
     let host = uri.host().context("health check URL missing host")?;
-    ensure!(
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1"),
-        "health check URL host must be loopback"
-    );
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    crate::init::validate_single_machine_bind(unbracketed).with_context(|| {
+        format!(
+            "health check URL host {host:?} must be loopback, private RFC 1918, or tailnet IP"
+        )
+    })?;
     Ok(())
 }
 
