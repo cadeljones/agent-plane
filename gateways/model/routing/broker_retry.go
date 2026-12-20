@@ -47,7 +47,19 @@ func (c *cancelOnCloseBody) Close() error {
 	return err
 }
 
-func isRetryableBrokerStatus(status int) bool {
+func hasOneTimeTicket(headers map[string]string) bool {
+	for k, v := range headers {
+		if http.CanonicalHeaderKey(k) == "X-Agent-Plane-Ticket" && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isRetryableBrokerStatus(status int, hasTicket bool) bool {
+	if hasTicket {
+		return status == http.StatusServiceUnavailable
+	}
 	return status == http.StatusBadGateway ||
 		status == http.StatusServiceUnavailable ||
 		status == http.StatusGatewayTimeout
@@ -97,9 +109,12 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // PostBrokerWithRetry sends a JSON POST request to the access broker, retrying
 // transient dial/connection errors and HTTP 502/503/504 responses with exponential
 // backoff (250ms -> 2s cap) up to retryWindow (using BrokerRetryWindowFromEnv()
-// when retryWindow < 0). The request body bytes are replayed cleanly on every retry.
-// If perAttemptTimeout > 0, each individual attempt is bounded by that timeout while
-// the overall retry loop respects ctx.
+// when retryWindow < 0). Requests carrying a one-time X-Agent-Plane-Ticket header
+// only retry dial/connection errors and HTTP 503 (pre-consumption) so a consumed
+// ticket is never replayed after a 502/504 upstream failure. The request body
+// bytes are replayed cleanly on every retry. If perAttemptTimeout > 0, each
+// individual attempt is bounded by that timeout while the overall retry loop
+// respects ctx.
 func PostBrokerWithRetry(
 	ctx context.Context,
 	client *http.Client,
@@ -113,6 +128,7 @@ func PostBrokerWithRetry(
 	if retryWindow < 0 {
 		retryWindow = BrokerRetryWindowFromEnv()
 	}
+	hasTicket := hasOneTimeTicket(headers)
 	deadline := time.Now().Add(retryWindow)
 	delay := brokerRetryBaseDelay
 
@@ -142,7 +158,7 @@ func PostBrokerWithRetry(
 
 		resp, err := client.Do(req)
 		if err == nil {
-			if !isRetryableBrokerStatus(resp.StatusCode) {
+			if !isRetryableBrokerStatus(resp.StatusCode, hasTicket) {
 				if cancel != nil {
 					resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 				}
