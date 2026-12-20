@@ -164,8 +164,9 @@ pub fn run_init(home: &Path, uid: u32, opts: InitOptions) -> Result<()> {
     }
 
     if let Some(manifest) = bundle_manifest.as_mut() {
-        apply_network_bindings(manifest, &bind_str);
+        apply_network_bindings(manifest, bind_ip);
         validate_manifest_bindings(manifest)?;
+        manifest.validate()?;
     }
 
     let daemon_dir = crate::ensure_private_dir(&home.join(DAEMON_DIR), uid)?;
@@ -241,6 +242,12 @@ pub fn run_upgrade(home: &Path, uid: u32, opts: UpgradeOptions) -> Result<()> {
     if let Some(timeout_ms) = opts.timeout_ms {
         for req in &mut requests {
             req.timeout_ms = Some(timeout_ms);
+        }
+    }
+
+    if let Some(bind_ip) = load_configured_bind_ip(&home)? {
+        for req in &mut requests {
+            apply_network_bindings_to_upgrade_request(req, bind_ip);
         }
     }
 
@@ -431,18 +438,82 @@ pub fn run_daemon_stop(home: &Path) -> Result<()> {
     }
 }
 
+pub fn format_url_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+fn is_default_local_client_url(url: &str, expected_port: u16) -> bool {
+    let Ok(uri) = url.parse::<http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("http") || uri.port_u16() != Some(expected_port) {
+        return false;
+    }
+    if !uri
+        .path_and_query()
+        .is_none_or(|pq| pq.as_str() == "/" || pq.as_str().is_empty())
+    {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    validate_single_machine_bind(unbracketed).is_ok()
+}
+
 fn ensure_single_machine_client_config(home: &Path, bind_ip: IpAddr) -> Result<PathBuf> {
     let client_path = home.join(CLIENT_CONFIG_FILE);
+    let bind_host = format_url_host(bind_ip);
+    let desired_dispatcher_url = format!("http://{bind_host}:{DEFAULT_LOCAL_DISPATCHER_PORT}");
+    let desired_broker_url = format!("http://{bind_host}:{DEFAULT_LOCAL_BROKER_PORT}");
+
     if client_path.try_exists()? {
+        let bytes = fs::read(&client_path)
+            .with_context(|| format!("reading {}", client_path.display()))?;
+        if let Ok(mut config) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(obj) = config.as_object_mut()
+        {
+            let mut changed = false;
+            if let Some(current) = obj.get("dispatcher_url").and_then(|v| v.as_str())
+                && is_default_local_client_url(current, DEFAULT_LOCAL_DISPATCHER_PORT)
+                && current != desired_dispatcher_url
+            {
+                obj.insert(
+                    "dispatcher_url".to_owned(),
+                    serde_json::Value::String(desired_dispatcher_url),
+                );
+                changed = true;
+            }
+            if let Some(current) = obj.get("broker_url").and_then(|v| v.as_str())
+                && is_default_local_client_url(current, DEFAULT_LOCAL_BROKER_PORT)
+                && current != desired_broker_url
+            {
+                obj.insert(
+                    "broker_url".to_owned(),
+                    serde_json::Value::String(desired_broker_url),
+                );
+                changed = true;
+            }
+            if changed {
+                write_atomic_file(&client_path, &serde_json::to_vec_pretty(&config)?, 0o600)?;
+            }
+        }
         return Ok(client_path);
     }
-    let loopback_host = match bind_ip {
-        IpAddr::V6(v6) if v6.is_loopback() => "[::1]",
-        _ => DEFAULT_SINGLE_MACHINE_BIND,
-    };
+
     let config = serde_json::json!({
-        "dispatcher_url": format!("http://{loopback_host}:{DEFAULT_LOCAL_DISPATCHER_PORT}"),
-        "broker_url": format!("http://{loopback_host}:{DEFAULT_LOCAL_BROKER_PORT}"),
+        "dispatcher_url": desired_dispatcher_url,
+        "broker_url": desired_broker_url,
         "broker_id": "local-broker",
         "project": "scratch",
         "compartment": "personal",
@@ -849,28 +920,100 @@ fn validate_upgrade_request_bindings(req: &UpgradeRequest) -> Result<()> {
     )
 }
 
-fn apply_network_bindings(manifest: &mut Manifest, bind_ip: &str) {
-    for svc in &mut manifest.services {
-        match svc.name.as_str() {
-            "dispatcher" => {
-                svc.env
-                    .entry("DISPATCHER_BIND_HOST".to_owned())
-                    .or_insert_with(|| bind_ip.to_owned());
+fn load_configured_bind_ip(home: &Path) -> Result<Option<IpAddr>> {
+    let network_path = home.join(DAEMON_DIR).join(NETWORK_FILE);
+    if !network_path.try_exists()? {
+        return Ok(None);
+    }
+    let bytes = fs::read(&network_path)
+        .with_context(|| format!("reading {}", network_path.display()))?;
+    let cfg: SingleMachineNetworkConfig = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", network_path.display()))?;
+    let (ip, _) = validate_single_machine_bind(&cfg.client_bind)?;
+    Ok(Some(ip))
+}
+
+fn rewrite_loopback_health_url(health: &mut Option<daemon::HealthCheck>, bind_ip: IpAddr) {
+    let Some(daemon::HealthCheck::Http { url, .. }) = health else {
+        return;
+    };
+    let Ok(uri) = url.parse::<http::Uri>() else {
+        return;
+    };
+    if uri.scheme_str() != Some("http") {
+        return;
+    }
+    let Some(host) = uri.host() else {
+        return;
+    };
+    let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback_host {
+        return;
+    }
+    let new_host = format_url_host(bind_ip);
+    let authority = match uri.port_u16() {
+        Some(port) => format!("{new_host}:{port}"),
+        None => new_host,
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("");
+    *url = format!("http://{authority}{path_and_query}");
+}
+
+fn apply_service_network_binding(
+    service_name: &str,
+    env: &mut std::collections::BTreeMap<String, String>,
+    health: &mut Option<daemon::HealthCheck>,
+    bind_ip: IpAddr,
+) {
+    let bind_str = bind_ip.to_string();
+    match service_name {
+        "dispatcher" => {
+            let effective = env
+                .entry("DISPATCHER_BIND_HOST".to_owned())
+                .or_insert(bind_str)
+                .clone();
+            if let Ok(effective_ip) = effective.parse::<IpAddr>() {
+                rewrite_loopback_health_url(health, effective_ip);
             }
-            "broker" => {
-                svc.env
-                    .entry("BROKER_OPERATOR_BIND_HOST".to_owned())
-                    .or_insert_with(|| bind_ip.to_owned());
-                svc.env
-                    .entry("BROKER_INTERNAL_BIND_HOST".to_owned())
-                    .or_insert_with(|| DEFAULT_SINGLE_MACHINE_BIND.to_owned());
-            }
-            "provisioner" | "model-gateway" | "mcp-gateway" | "ap-runtime" => {
-                svc.env
-                    .entry("INTERNAL_BIND_HOST".to_owned())
-                    .or_insert_with(|| DEFAULT_SINGLE_MACHINE_BIND.to_owned());
-            }
-            _ => {}
         }
+        "broker" => {
+            let effective = env
+                .entry("BROKER_OPERATOR_BIND_HOST".to_owned())
+                .or_insert(bind_str)
+                .clone();
+            env.entry("BROKER_INTERNAL_BIND_HOST".to_owned())
+                .or_insert_with(|| DEFAULT_SINGLE_MACHINE_BIND.to_owned());
+            if let Ok(effective_ip) = effective.parse::<IpAddr>() {
+                rewrite_loopback_health_url(health, effective_ip);
+            }
+        }
+        "provisioner" | "model-gateway" | "mcp-gateway" | "ap-runtime" => {
+            env.entry("INTERNAL_BIND_HOST".to_owned())
+                .or_insert_with(|| DEFAULT_SINGLE_MACHINE_BIND.to_owned());
+        }
+        _ => {}
+    }
+}
+
+fn apply_network_bindings(manifest: &mut Manifest, bind_ip: IpAddr) {
+    for svc in &mut manifest.services {
+        apply_service_network_binding(&svc.name, &mut svc.env, &mut svc.health, bind_ip);
+    }
+}
+
+fn apply_network_bindings_to_upgrade_request(req: &mut UpgradeRequest, bind_ip: IpAddr) {
+    if let Some(env) = req.env.as_mut() {
+        apply_service_network_binding(&req.name, env, &mut req.health, bind_ip);
+    } else if matches!(req.name.as_str(), "dispatcher" | "broker") {
+        rewrite_loopback_health_url(&mut req.health, bind_ip);
     }
 }

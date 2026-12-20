@@ -807,3 +807,448 @@ fn ap_init_preflights_missing_git_without_creating_partial_home() {
         home.display()
     );
 }
+
+#[test]
+fn ap_init_bind_writes_and_updates_client_json_preserving_custom_fields() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let home = tmp.path().join("bind-client-home");
+
+    let out = Command::new(ap_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "init",
+            "--bind",
+            "100.64.0.42",
+            "--skip-download",
+            "--no-register",
+        ])
+        .output()
+        .expect("run ap init --bind 100.64.0.42");
+    assert!(
+        out.status.success(),
+        "ap init --bind 100.64.0.42 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let client_path = home.join("client.json");
+    let client: serde_json::Value =
+        serde_json::from_slice(&fs::read(&client_path).unwrap()).unwrap();
+    assert_eq!(client["dispatcher_url"], "http://100.64.0.42:4040");
+    assert_eq!(client["broker_url"], "http://100.64.0.42:4060");
+
+    let mut customized = client.clone();
+    customized["project"] = json!("custom-project");
+    fs::write(&client_path, serde_json::to_vec_pretty(&customized).unwrap()).unwrap();
+
+    let out_v6 = Command::new(ap_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "init",
+            "--bind",
+            "::1",
+            "--skip-download",
+            "--no-register",
+        ])
+        .output()
+        .expect("run ap init --bind ::1");
+    assert!(
+        out_v6.status.success(),
+        "ap init --bind ::1 failed: {}",
+        String::from_utf8_lossy(&out_v6.stderr)
+    );
+    let client_v6: serde_json::Value =
+        serde_json::from_slice(&fs::read(&client_path).unwrap()).unwrap();
+    assert_eq!(client_v6["dispatcher_url"], "http://[::1]:4040");
+    assert_eq!(client_v6["broker_url"], "http://[::1]:4060");
+    assert_eq!(
+        client_v6["project"], "custom-project",
+        "re-init must preserve custom fields in client.json"
+    );
+
+    let out_ula = Command::new(ap_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "init",
+            "--bind",
+            "fd7a:115c:a1e0::1",
+            "--skip-download",
+            "--no-register",
+        ])
+        .output()
+        .expect("run ap init --bind fd7a:115c:a1e0::1");
+    assert!(
+        out_ula.status.success(),
+        "ap init --bind fd7a:115c:a1e0::1 failed: {}",
+        String::from_utf8_lossy(&out_ula.stderr)
+    );
+    let client_ula: serde_json::Value =
+        serde_json::from_slice(&fs::read(&client_path).unwrap()).unwrap();
+    assert_eq!(client_ula["dispatcher_url"], "http://[fd7a:115c:a1e0::1]:4040");
+    assert_eq!(client_ula["broker_url"], "http://[fd7a:115c:a1e0::1]:4060");
+
+    let mut remote = client_ula.clone();
+    remote["dispatcher_url"] = json!("https://remote.example.com:4040");
+    fs::write(&client_path, serde_json::to_vec_pretty(&remote).unwrap()).unwrap();
+
+    let out_keep = Command::new(ap_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "init",
+            "--bind",
+            "192.168.4.29",
+            "--skip-download",
+            "--no-register",
+        ])
+        .output()
+        .expect("run ap init --bind 192.168.4.29");
+    assert!(out_keep.status.success());
+    let client_keep: serde_json::Value =
+        serde_json::from_slice(&fs::read(&client_path).unwrap()).unwrap();
+    assert_eq!(
+        client_keep["dispatcher_url"], "https://remote.example.com:4040",
+        "re-init must not overwrite custom remote dispatcher_url"
+    );
+    assert_eq!(
+        client_keep["broker_url"], "http://192.168.4.29:4060",
+        "re-init should still update default local broker_url"
+    );
+}
+
+#[test]
+fn ap_init_and_daemon_health_check_honors_bind_ip_and_blocks_ssrf_hosts() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+
+    let bundle_priv = tmp.path().join("bundle-priv");
+    fs::create_dir(&bundle_priv).unwrap();
+    fs::write(
+        bundle_priv.join("services.json"),
+        serde_json::to_vec_pretty(&json!({
+            "services": [
+                {
+                    "name": "dispatcher",
+                    "command": "/bin/sleep",
+                    "args": ["60"],
+                    "version": "1.0.0",
+                    "health": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:14041/health"
+                    }
+                },
+                {
+                    "name": "broker",
+                    "command": "/bin/sleep",
+                    "args": ["60"],
+                    "version": "1.0.0",
+                    "health": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:14061/health"
+                    }
+                },
+                {
+                    "name": "provisioner",
+                    "command": "/bin/sleep",
+                    "args": ["60"],
+                    "version": "1.0.0",
+                    "health": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:14071/health"
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let home_priv = tmp.path().join("home-priv");
+    let out_priv = Command::new(ap_bin())
+        .args([
+            "--home",
+            home_priv.to_str().unwrap(),
+            "init",
+            "--bind",
+            "192.168.4.29",
+            "--bundle",
+            bundle_priv.to_str().unwrap(),
+            "--no-register",
+        ])
+        .output()
+        .expect("run ap init --bind 192.168.4.29 --bundle");
+    assert!(
+        out_priv.status.success(),
+        "ap init --bind 192.168.4.29 --bundle failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out_priv.stdout),
+        String::from_utf8_lossy(&out_priv.stderr)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(home_priv.join("daemon/services.json")).unwrap()).unwrap();
+    let services = manifest["services"].as_array().unwrap();
+    let dispatcher = services.iter().find(|s| s["name"] == "dispatcher").unwrap();
+    let broker = services.iter().find(|s| s["name"] == "broker").unwrap();
+    let provisioner = services
+        .iter()
+        .find(|s| s["name"] == "provisioner")
+        .unwrap();
+    assert_eq!(
+        dispatcher["health"]["url"],
+        "http://192.168.4.29:14041/health"
+    );
+    assert_eq!(broker["health"]["url"], "http://192.168.4.29:14061/health");
+    assert_eq!(
+        provisioner["health"]["url"],
+        "http://127.0.0.1:14071/health",
+        "internal-only services must remain on loopback"
+    );
+
+    for (label, bind_ip, health_url) in [
+        ("loopback-2", "127.0.0.2", "http://127.0.0.2:4040/health"),
+        ("tailnet", "100.64.0.1", "http://100.64.0.1:4040/health"),
+        (
+            "ula-v6",
+            "fd7a:115c:a1e0::1",
+            "http://[fd7a:115c:a1e0::1]:4040/health",
+        ),
+    ] {
+        let bdir = tmp.path().join(format!("bundle-{label}"));
+        fs::create_dir(&bdir).unwrap();
+        fs::write(
+            bdir.join("services.json"),
+            serde_json::to_vec_pretty(&json!({
+                "services": [{
+                    "name": "dispatcher",
+                    "command": "/bin/sleep",
+                    "args": ["60"],
+                    "version": "1.0.0",
+                    "health": { "type": "http", "url": health_url }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hdir = tmp.path().join(format!("home-{label}"));
+        let out = Command::new(ap_bin())
+            .args([
+                "--home",
+                hdir.to_str().unwrap(),
+                "init",
+                "--bind",
+                bind_ip,
+                "--bundle",
+                bdir.to_str().unwrap(),
+                "--no-register",
+            ])
+            .output()
+            .expect("run ap init with allowed health URL");
+        assert!(
+            out.status.success(),
+            "expected allowed health URL {health_url} to succeed, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for (idx, bad_url) in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0:4040/health",
+        "http://[::]:4040/health",
+        "http://8.8.8.8:4040/health",
+        "http://evil.example.com:4040/health",
+        "https://127.0.0.1:4040/health",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bdir = tmp.path().join(format!("bundle-bad-{idx}"));
+        fs::create_dir(&bdir).unwrap();
+        fs::write(
+            bdir.join("services.json"),
+            serde_json::to_vec_pretty(&json!({
+                "services": [{
+                    "name": "dispatcher",
+                    "command": "/bin/sleep",
+                    "args": ["60"],
+                    "version": "1.0.0",
+                    "health": { "type": "http", "url": bad_url }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hdir = tmp.path().join(format!("home-bad-{idx}"));
+        let out = Command::new(ap_bin())
+            .args([
+                "--home",
+                hdir.to_str().unwrap(),
+                "init",
+                "--bundle",
+                bdir.to_str().unwrap(),
+                "--no-register",
+            ])
+            .output()
+            .expect("run ap init with forbidden health URL");
+        assert!(
+            !out.status.success(),
+            "forbidden health check URL {bad_url} must be rejected"
+        );
+    }
+
+    if let Ok(v6_listener) = TcpListener::bind(("::1", 0)) {
+        let port = v6_listener.local_addr().unwrap().port();
+        drop(v6_listener);
+
+        let scripts_dir = tmp.path().join("v6-scripts");
+        fs::create_dir(&scripts_dir).unwrap();
+        let bind_aware_server = |body: &str| {
+            format!(
+                concat!(
+                    "#!/usr/bin/env python3\n",
+                    "import http.server, os, socket, socketserver\n",
+                    "host = os.environ['DISPATCHER_BIND_HOST']\n",
+                    "class ReusableTCPServer(socketserver.TCPServer):\n",
+                    "    allow_reuse_address = True\n",
+                    "    address_family = socket.AF_INET6 if ':' in host else socket.AF_INET\n",
+                    "class Handler(http.server.BaseHTTPRequestHandler):\n",
+                    "    def do_GET(self):\n",
+                    "        self.send_response(200)\n",
+                    "        self.end_headers()\n",
+                    "        self.wfile.write({body:?}.encode('utf-8'))\n",
+                    "    def log_message(self, format, *args):\n",
+                    "        pass\n",
+                    "with ReusableTCPServer((host, {port}), Handler) as httpd:\n",
+                    "    httpd.serve_forever()\n",
+                ),
+                body = body,
+                port = port,
+            )
+        };
+        let v1_script = write_executable(&scripts_dir, "v1.py", &bind_aware_server("v1"));
+        let v2_script = write_executable(&scripts_dir, "v2.py", &bind_aware_server("v2"));
+
+        let b1 = tmp.path().join("v6-bundle-1");
+        fs::create_dir(&b1).unwrap();
+        fs::write(
+            b1.join("services.json"),
+            serde_json::to_vec_pretty(&json!({
+                "services": [{
+                    "name": "dispatcher",
+                    "command": v1_script.to_str().unwrap(),
+                    "args": [],
+                    "version": "1.0.0",
+                    "health": {
+                        "type": "http",
+                        "url": format!("http://127.0.0.1:{port}/health")
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let home_v6 = tmp.path().join("home-v6-live");
+        let init_v6 = Command::new(ap_bin())
+            .args([
+                "--home",
+                home_v6.to_str().unwrap(),
+                "init",
+                "--bind",
+                "::1",
+                "--bundle",
+                b1.to_str().unwrap(),
+                "--no-register",
+            ])
+            .output()
+            .expect("run ap init --bind ::1 --bundle");
+        assert!(
+            init_v6.status.success(),
+            "ap init --bind ::1 failed: {}",
+            String::from_utf8_lossy(&init_v6.stderr)
+        );
+
+        let start_out = Command::new(ap_bin())
+            .args(["--home", home_v6.to_str().unwrap(), "start"])
+            .output()
+            .expect("run ap start");
+        assert!(
+            start_out.status.success(),
+            "ap start failed: {}",
+            String::from_utf8_lossy(&start_out.stderr)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut healthy = false;
+        let mut last_status = String::new();
+        while Instant::now() < deadline {
+            let st = Command::new(ap_bin())
+                .args(["--home", home_v6.to_str().unwrap(), "status"])
+                .output()
+                .expect("run ap status");
+            last_status = String::from_utf8_lossy(&st.stdout).into_owned();
+            if st.status.success()
+                && last_status.contains("dispatcher")
+                && last_status.contains("health=Healthy")
+            {
+                healthy = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let b2 = tmp.path().join("v6-bundle-2");
+        fs::create_dir(&b2).unwrap();
+        fs::write(
+            b2.join("services.json"),
+            serde_json::to_vec_pretty(&json!({
+                "services": [{
+                    "name": "dispatcher",
+                    "command": v2_script.to_str().unwrap(),
+                    "args": [],
+                    "version": "2.0.0",
+                    "health": {
+                        "type": "http",
+                        "url": format!("http://127.0.0.1:{port}/health")
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let up_out = if healthy {
+            Some(
+                Command::new(ap_bin())
+                    .args([
+                        "--home",
+                        home_v6.to_str().unwrap(),
+                        "upgrade",
+                        "--bundle",
+                        b2.to_str().unwrap(),
+                        "--timeout-ms",
+                        "5000",
+                    ])
+                    .output()
+                    .expect("run ap upgrade"),
+            )
+        } else {
+            None
+        };
+
+        let _ = Command::new(ap_bin())
+            .args(["--home", home_v6.to_str().unwrap(), "stop"])
+            .output();
+
+        assert!(
+            healthy,
+            "dispatcher bound to ::1 never became Healthy; last status: {last_status}"
+        );
+        let up_out = up_out.unwrap();
+        assert!(
+            up_out.status.success(),
+            "ap upgrade on --bind ::1 home failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&up_out.stdout),
+            String::from_utf8_lossy(&up_out.stderr)
+        );
+    }
+}
