@@ -800,7 +800,60 @@ fn list(dispatcher: &Dispatcher, as_json: bool) -> Result<()> {
     })
 }
 
+fn build_prompt_resume_launch(
+    home: &ClientHome,
+    config: &ClientConfig,
+    id: &str,
+    current: &HostedSession,
+) -> Result<String> {
+    let placement = Placement {
+        session_id: id.to_owned(),
+        selection: current.placement.selection.clone(),
+        sandbox_id: current.placement.sandbox_id.clone(),
+        workspace_seconds: if current.placement.sandbox_id.is_some() {
+            None
+        } else {
+            current.placement.workspace_seconds.or(Some(LEASE_SECONDS))
+        },
+        resume_from: Some(current.harness_id.clone()),
+    };
+    let extras = LaunchExtras {
+        project: current
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        compartment: current
+            .compartment
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        repository: current
+            .repositories
+            .as_deref()
+            .and_then(|repos| repos.first())
+            .map(|s| s.trim())
+            .filter(|v| !v.is_empty()),
+        ..LaunchExtras::default()
+    };
+    sign_hosted_launch_jws(home, config, &placement, &extras)
+}
+
+fn prompt_needs_resume(current: &HostedSession) -> bool {
+    current.placement.selection.interface != Interface::Tui
+        && matches!(
+            current.status,
+            Status::Suspended
+                | Status::Exited
+                | Status::Expired
+                | Status::Archived
+                | Status::Stopping
+        )
+}
+
 fn prompt_session(
+    home: &ClientHome,
+    config: &ClientConfig,
     dispatcher: &Dispatcher,
     id: &str,
     prompt_arg: Option<&str>,
@@ -824,10 +877,40 @@ fn prompt_session(
     };
     ensure!(!text.trim().is_empty(), "prompt cannot be empty");
 
-    let body = json!({ "prompt": text });
-    let receipt: serde_json::Value =
-        read_response(dispatcher.post(&format!("{SESSIONS}/{id}/invocations"), body.to_string()))
-            .map_err(|error| error.for_operation("session prompt"))?;
+    let current = get_session(dispatcher, id, REQUEST_LIMIT)
+        .map_err(|error| error.for_operation("session lookup"))?;
+    current.validate(id)?;
+
+    let mut body = json!({ "prompt": text });
+    let mut sent_resume = false;
+    if prompt_needs_resume(&current) {
+        let token = build_prompt_resume_launch(home, config, id, &current)?;
+        body["resume_launch"] = json!(token);
+        sent_resume = true;
+    }
+
+    let first_attempt: std::result::Result<serde_json::Value, DispatcherError> =
+        read_response(dispatcher.post(&format!("{SESSIONS}/{id}/invocations"), body.to_string()));
+    let receipt = match first_attempt {
+        Ok(receipt) => receipt,
+        Err(DispatcherError::Status(StatusCode::CONFLICT, _)) if !sent_resume => {
+            let refreshed = get_session(dispatcher, id, REQUEST_LIMIT)
+                .map_err(|error| error.for_operation("session lookup"))?;
+            refreshed.validate(id)?;
+            if prompt_needs_resume(&refreshed) {
+                let token = build_prompt_resume_launch(home, config, id, &refreshed)?;
+                body["resume_launch"] = json!(token);
+                read_response(
+                    dispatcher.post(&format!("{SESSIONS}/{id}/invocations"), body.to_string()),
+                )
+                .map_err(|error| error.for_operation("session prompt"))?
+            } else {
+                return Err(DispatcherError::Status(StatusCode::CONFLICT, None)
+                    .for_operation("session prompt"));
+            }
+        }
+        Err(error) => return Err(error.for_operation("session prompt")),
+    };
 
     let mut stdout = io::stdout().lock();
     if as_json {
@@ -1282,13 +1365,12 @@ struct LaunchExtras<'a> {
     catalog_resolved: bool,
 }
 
-fn launch_with_extras(
+fn sign_hosted_launch_jws(
     home: &ClientHome,
     config: &ClientConfig,
-    dispatcher: &Dispatcher,
-    placement: Placement,
-    extras: LaunchExtras<'_>,
-) -> Result<HostedSession> {
+    placement: &Placement,
+    extras: &LaunchExtras<'_>,
+) -> Result<String> {
     let id = &placement.session_id;
     placement.validate_launch(id)?;
     let mut claims = config.bindings(120)?;
@@ -1321,7 +1403,18 @@ fn launch_with_extras(
     }
     claims["jti"] = json!(Uuid::new_v4().simple().to_string());
     claims["lease_seconds"] = json!(LEASE_SECONDS);
-    let token = home.sign(claims, "ap-host+jwt")?;
+    home.sign(claims, "ap-host+jwt")
+}
+
+fn launch_with_extras(
+    home: &ClientHome,
+    config: &ClientConfig,
+    dispatcher: &Dispatcher,
+    placement: Placement,
+    extras: LaunchExtras<'_>,
+) -> Result<HostedSession> {
+    let id = &placement.session_id;
+    let token = sign_hosted_launch_jws(home, config, &placement, &extras)?;
     let file = pending_name(id);
     let replace = placement.resume_from.is_none();
     let pending = PendingSession {
@@ -1667,7 +1760,15 @@ pub fn session(home: &Path, uid: u32, command: SessionCommand<'_>) -> Result<Exi
             stdin,
             json,
         } => {
-            prompt_session(&Dispatcher::open(&home, &config)?, id, prompt, stdin, json)?;
+            prompt_session(
+                &home,
+                &config,
+                &Dispatcher::open(&home, &config)?,
+                id,
+                prompt,
+                stdin,
+                json,
+            )?;
             return Ok(ExitCode::SUCCESS);
         }
         SessionCommand::Inspect { id, json } => {
