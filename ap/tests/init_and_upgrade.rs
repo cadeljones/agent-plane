@@ -813,7 +813,6 @@ fn ap_init_bind_writes_and_updates_client_json_preserving_custom_fields() {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let home = tmp.path().join("bind-client-home");
 
-    // 1. Initial init with a tailnet IPv4 bind must write that IP into client.json.
     let out = Command::new(ap_bin())
         .args([
             "--home",
@@ -838,7 +837,6 @@ fn ap_init_bind_writes_and_updates_client_json_preserving_custom_fields() {
     assert_eq!(client["dispatcher_url"], "http://100.64.0.42:4040");
     assert_eq!(client["broker_url"], "http://100.64.0.42:4060");
 
-    // Customize a non-URL field and re-init with IPv6 loopback ::1.
     let mut customized = client.clone();
     customized["project"] = json!("custom-project");
     fs::write(&client_path, serde_json::to_vec_pretty(&customized).unwrap()).unwrap();
@@ -869,7 +867,6 @@ fn ap_init_bind_writes_and_updates_client_json_preserving_custom_fields() {
         "re-init must preserve custom fields in client.json"
     );
 
-    // Re-init with IPv6 tailnet ULA address must bracket IPv6 in URLs.
     let out_ula = Command::new(ap_bin())
         .args([
             "--home",
@@ -892,7 +889,6 @@ fn ap_init_bind_writes_and_updates_client_json_preserving_custom_fields() {
     assert_eq!(client_ula["dispatcher_url"], "http://[fd7a:115c:a1e0::1]:4040");
     assert_eq!(client_ula["broker_url"], "http://[fd7a:115c:a1e0::1]:4060");
 
-    // If the user explicitly pointed dispatcher_url at a remote HTTPS server, re-init must not clobber it.
     let mut remote = client_ula.clone();
     remote["dispatcher_url"] = json!("https://remote.example.com:4040");
     fs::write(&client_path, serde_json::to_vec_pretty(&remote).unwrap()).unwrap();
@@ -926,7 +922,6 @@ fn ap_init_bind_writes_and_updates_client_json_preserving_custom_fields() {
 fn ap_init_and_daemon_health_check_honors_bind_ip_and_blocks_ssrf_hosts() {
     let tmp = tempfile::tempdir().expect("create tempdir");
 
-    // 1. Bundle with loopback health URLs rewritten to private/tailnet --bind IP.
     let bundle_priv = tmp.path().join("bundle-priv");
     fs::create_dir(&bundle_priv).unwrap();
     fs::write(
@@ -1009,7 +1004,6 @@ fn ap_init_and_daemon_health_check_honors_bind_ip_and_blocks_ssrf_hosts() {
         "internal-only services must remain on loopback"
     );
 
-    // 2. Explicit 127.0.0.2 and explicit private/tailnet health URLs must be accepted.
     for (label, bind_ip, health_url) in [
         ("loopback-2", "127.0.0.2", "http://127.0.0.2:4040/health"),
         ("tailnet", "100.64.0.1", "http://100.64.0.1:4040/health"),
@@ -1056,7 +1050,6 @@ fn ap_init_and_daemon_health_check_honors_bind_ip_and_blocks_ssrf_hosts() {
         );
     }
 
-    // 3. Forbidden SSRF / wildcard / public / link-local health URLs must still fail closed.
     for (idx, bad_url) in [
         "http://169.254.169.254/latest/meta-data/",
         "http://0.0.0.0:4040/health",
@@ -1102,7 +1095,6 @@ fn ap_init_and_daemon_health_check_honors_bind_ip_and_blocks_ssrf_hosts() {
         );
     }
 
-    // 4. End-to-end daemon health check + upgrade with --bind ::1 where dispatcher binds strictly to DISPATCHER_BIND_HOST.
     if let Ok(v6_listener) = TcpListener::bind(("::1", 0)) {
         let port = v6_listener.local_addr().unwrap().port();
         drop(v6_listener);
@@ -1204,7 +1196,6 @@ fn ap_init_and_daemon_health_check_honors_bind_ip_and_blocks_ssrf_hosts() {
             thread::sleep(Duration::from_millis(50));
         }
 
-        // Test ap upgrade with a generic bundle (127.0.0.1 health URL) preserves ::1 bind & health check!
         let b2 = tmp.path().join("v6-bundle-2");
         fs::create_dir(&b2).unwrap();
         fs::write(
