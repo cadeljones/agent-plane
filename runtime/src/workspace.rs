@@ -1866,6 +1866,11 @@ pub async fn run(
         file_worker: Mutex::new(None),
         file_worker_disabled: AtomicBool::new(false),
     });
+    let _owner = config
+        .surface_driver
+        .as_deref()
+        .map(|driver| crate::surface::track(job, driver, &space.id, space.resume_from.is_some()))
+        .transpose()?;
     let serve = async {
         if let Some(driver) = &config.surface_driver {
             crate::surface::prepare(driver, lease, Some(scope)).await?;
@@ -1905,22 +1910,11 @@ pub async fn run(
         }
         result
     };
-    let outcome = tokio::select! {
+    tokio::select! {
         biased;
         _=machine::expiry(deadline)=>Err(anyhow::anyhow!("compute lease expired")),
         result=run=>result,
-    };
-    if let Some(driver) = &config.surface_driver {
-        // Readiness commits a fresh placement. A failed wake also has a
-        // previous disk to preserve, even before this placement is ready.
-        let operation = if job.join("ready").try_exists()? || space.resume_from.is_some() {
-            "suspend"
-        } else {
-            "terminate"
-        };
-        crate::surface::invoke(driver, operation, &space.id, serde_json::Value::Null).await?;
     }
-    outcome
 }
 
 async fn wait_for_suspend(guest: &Guest) -> Result<()> {

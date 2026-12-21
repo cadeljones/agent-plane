@@ -4,10 +4,75 @@ use crate::{Config, Lease, Output, machine, reservations::Completion, workspace}
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    fs::{self, File},
     path::Path,
     process::Stdio,
     time::{Duration, UNIX_EPOCH},
 };
+use crate::reservations::{durable, ending};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Cleanup {
+    driver: std::path::PathBuf,
+    id: String,
+    resumed: bool,
+}
+
+// Record ownership before the first provider call. The supervisor holds the
+// file lock while issuing work; a crash releases it even across host restarts.
+pub fn track(job: &Path, driver: &Path, id: &str, resumed: bool) -> Result<File> {
+    let _gate = crate::engine::try_gate(job)?.context("job finalizing")?;
+    ensure!(!ending(job)?, "job ended before external launch");
+    let file = tempfile::NamedTempFile::new_in(job)?;
+    file.as_file().try_lock()?;
+    serde_json::to_writer(file.as_file(), &Cleanup {
+        driver: driver.to_owned(), id: id.to_owned(), resumed,
+    })?;
+    durable(file.as_file())?;
+    let lock = file.persist_noclobber(job.join("external-cleanup"))?;
+    durable(&File::open(job)?)?;
+    Ok(lock)
+}
+
+// Called with the finalization gate held. Never wait on the network under
+// the reservations mutex. A pending result keeps capacity reserved on error.
+pub fn cleaned(job: &Path) -> Result<bool> {
+    let path = job.join("external-cleanup");
+    if !path.try_exists()? {
+        return Ok(true);
+    }
+    let lock = File::open(&path)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let record: Cleanup = serde_json::from_reader(&lock)?;
+    let config: Config = serde_json::from_slice(&fs::read("runtime.json")?)?;
+    ensure!(config.surface_driver.as_ref() == Some(&record.driver),
+        "original external driver required for cleanup");
+    let op = if record.resumed || (job.join("workspace").is_file() && job.join("ready").try_exists()?) {
+        "suspend"
+    } else {
+        "terminate"
+    };
+    let directory = File::open(job)?;
+    tokio::spawn(async move {
+        let _lock = lock;
+        let result: Result<()> = async {
+            invoke(&record.driver, op, &record.id, Value::Null).await?;
+            fs::remove_file(path)?;
+            durable(&directory)?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            eprintln!("external {op} pending for {}: {error}", record.id);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    Ok(false)
+}
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command, time::timeout};
 
 pub fn command(driver: &Path, op: &str, id: &str) -> Command {
@@ -119,6 +184,7 @@ pub async fn run(
         return Ok(Completion::suspended());
     }
     let deadline = UNIX_EPOCH + Duration::from_secs(lease.exp);
+    let _owner = track(job, driver, id, false)?;
     let start = async {
         prepare(driver, lease, scope).await?;
         if lease.snapshot.as_ref().is_some_and(|s| s.build) {
@@ -131,8 +197,9 @@ pub async fn run(
         _ = machine::expiry(deadline) => Err(anyhow::anyhow!("lease expired")),
         output = start => output,
     };
-    if !lease.snapshot.as_ref().is_some_and(|s| s.build) || result.is_err() {
-        invoke(driver, "terminate", id, Value::Null).await?;
+    if lease.snapshot.as_ref().is_some_and(|s| s.build) && result.is_ok() {
+        fs::remove_file(job.join("external-cleanup"))?;
+        durable(&File::open(job)?)?;
     }
     Ok(Completion::exited(result?))
 }

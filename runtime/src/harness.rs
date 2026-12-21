@@ -425,7 +425,15 @@ pub async fn supervise(
     let identity = grant
         .open()
         .map_err(|_| anyhow::anyhow!("invalid harness identity"))?;
-    run(job, config, &grant, identity).await
+    let run = run(job, config, &grant, identity);
+    if config.surface_driver.is_some() {
+        let deadline = std::time::UNIX_EPOCH + Duration::from_secs(grant.exp);
+        return tokio::select! {
+            _ = machine::expiry(deadline) => bail!("external harness lease expired"),
+            result = run => result,
+        };
+    }
+    run.await
 }
 
 async fn wait_for_suspend(job: &Path) -> Result<()> {
@@ -599,7 +607,9 @@ async fn run(
     if job.join("suspend").try_exists()? {
         return Ok(Completion::suspended());
     }
+    let _owner;
     let (mut process, mut pane) = if let Some(driver) = &config.surface_driver {
+        _owner = crate::surface::track(job, driver, &grant.sub, false)?;
         let mut child = crate::surface::command(driver, "harness", &grant.sub)
             .arg(sockets.path())
             .arg(&settings)

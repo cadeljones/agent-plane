@@ -286,6 +286,9 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     {
         return Ok(false);
     }
+    if !crate::surface::cleaned(job)? {
+        return Ok(false);
+    }
     if workspace && !workspace::cleanup(job)? {
         return Ok(false);
     }
