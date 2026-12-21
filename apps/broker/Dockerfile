@@ -2,6 +2,7 @@ ARG AP_CATALOG_IMAGE=catalog-build
 
 FROM mirror.gcr.io/library/rust:1.89-slim-bookworm AS catalog-build
 WORKDIR /src/crates/ap-catalog
+COPY harnesses /src/harnesses
 COPY crates/ap-catalog .
 RUN cargo build --release && install -Dm755 target/release/ap-catalog /usr/local/bin/ap-catalog
 

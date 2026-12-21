@@ -14,59 +14,51 @@ class HarnessAdapterRegistry
     :adapter_protocol,
     :guest_entrypoint,
     :runs_outside_sandbox,
-    :sandbox_optional
+    :sandbox_optional,
+    :default_model_path
   )
 
-  ADAPTERS = {
-    "pi" => Adapter.new(
-      harness: "pi",
-      display_name: "Pi",
-      interfaces: %w[tui rpc].freeze,
-      adapter_protocol: "ap-adapter-v1",
-      guest_entrypoint: "/app/launch.mjs",
-      runs_outside_sandbox: true,
-      sandbox_optional: true
-    ),
-    "claude" => Adapter.new(
-      harness: "claude",
-      display_name: "Claude Code",
-      interfaces: %w[tui stream-json].freeze,
-      adapter_protocol: "ap-adapter-v1",
-      guest_entrypoint: "/app/launch.mjs",
-      runs_outside_sandbox: true,
-      sandbox_optional: true
-    ),
-    "codex" => Adapter.new(
-      harness: "codex",
-      display_name: "Codex",
-      interfaces: %w[tui rpc stream-json].freeze,
-      adapter_protocol: "ap-adapter-v1",
-      guest_entrypoint: "/app/launch.mjs",
-      runs_outside_sandbox: true,
-      sandbox_optional: true
-    ),
-    "agy" => Adapter.new(
-      harness: "agy",
-      display_name: "agy",
-      interfaces: %w[tui rpc stream-json].freeze,
-      adapter_protocol: "ap-adapter-v1",
-      guest_entrypoint: "/app/launch.mjs",
-      runs_outside_sandbox: true,
-      sandbox_optional: true
-    )
-  }.freeze
+  def self.adapters
+    @adapters ||= ApCatalogClient.harnesses.each_with_object({}) do |desc, acc|
+      name = desc.fetch("harness")
+      acc[name] = Adapter.new(
+        harness: name,
+        display_name: desc.fetch("display_name"),
+        interfaces: desc.fetch("supported_interfaces"),
+        adapter_protocol: desc.fetch("adapter_protocol"),
+        guest_entrypoint: desc.fetch("guest_entrypoint"),
+        runs_outside_sandbox: desc.fetch("runs_outside_sandbox"),
+        sandbox_optional: desc.fetch("sandbox_optional"),
+        default_model_path: desc.fetch("default_model_path")
+      )
+    end.freeze
+  end
 
-  INTERFACES = ADAPTERS.transform_values(&:interfaces).freeze
-  SUPPORTED_HARNESSES = ADAPTERS.keys.freeze
+  def self.interfaces
+    @interfaces ||= adapters.transform_values(&:interfaces).freeze
+  end
+
+  def self.supported_harnesses
+    @supported_harnesses ||= adapters.keys.freeze
+  end
+
+  def self.const_missing(name)
+    case name
+    when :ADAPTERS then const_set(:ADAPTERS, adapters)
+    when :INTERFACES then const_set(:INTERFACES, interfaces)
+    when :SUPPORTED_HARNESSES then const_set(:SUPPORTED_HARNESSES, supported_harnesses)
+    else super
+    end
+  end
 
   def self.all
-    ADAPTERS.values
+    adapters.values
   end
 
   def self.fetch(harness)
     return nil unless harness.is_a?(String)
 
-    ADAPTERS[harness]
+    adapters[harness]
   end
 
   def self.supported?(harness)
@@ -85,7 +77,7 @@ class HarnessAdapterRegistry
     return adapter if adapter
 
     raise UnsupportedHarness.new(
-      "Harness #{harness.inspect} is not supported; registered adapters: #{SUPPORTED_HARNESSES.join(", ")}",
+      "Harness #{harness.inspect} is not supported; registered adapters: #{supported_harnesses.join(", ")}",
       code: "unsupported_harness"
     )
   end
