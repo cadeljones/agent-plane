@@ -131,12 +131,10 @@ class ShareTranscriptMcpTest < ActionDispatch::IntegrationTest
       payload_json: JSON.generate({"title" => "Fix rack-proof tests"})
     )
 
-    # Verify SystemContextSnapshot lists share_transcript in tools
     snapshot = SystemContextSnapshot.build(placement: placement, configuration: Rails.configuration.x.dispatcher)
     tool_names = Array(snapshot["tools"]).map { |t| t["name"] }
     assert_includes tool_names, "share_transcript"
 
-    # Token with ONLY share_transcript granted
     cap_token = mint_cap_token(
       session_id: session_id,
       compartment: "personal",
@@ -146,17 +144,14 @@ class ShareTranscriptMcpTest < ActionDispatch::IntegrationTest
     )
     headers = {"Authorization" => "Bearer #{cap_token}", "Content-Type" => "application/json"}
 
-    # initialize instructions mention share_transcript
     post "/mcp/dispatcher", params: JSON.generate(jsonrpc: "2.0", id: 1, method: "initialize"), headers: headers
     assert_response :ok
     assert_includes response.parsed_body.dig("result", "instructions"), "share_transcript"
 
-    # tools/list exposes only share_transcript
     post "/mcp/dispatcher", params: JSON.generate(jsonrpc: "2.0", id: 2, method: "tools/list"), headers: headers
     assert_response :ok
     assert_equal ["share_transcript"], response.parsed_body.dig("result", "tools").map { |t| t["name"] }
 
-    # tools/call share_transcript with no session_id shares the current session
     post "/mcp/dispatcher", params: JSON.generate(
       jsonrpc: "2.0",
       id: 3,
@@ -184,7 +179,6 @@ class ShareTranscriptMcpTest < ActionDispatch::IntegrationTest
     assert_equal "agent-plane.transcript.v1", exported["schema"]
     assert_equal session_id, exported.dig("session", "id")
 
-    # Cannot share ANOTHER session's transcript without read_transcript grant
     post "/mcp/dispatcher", params: JSON.generate(
       jsonrpc: "2.0",
       id: 4,
@@ -195,7 +189,6 @@ class ShareTranscriptMcpTest < ActionDispatch::IntegrationTest
     assert_equal true, response.parsed_body.dig("result", "isError")
     assert_equal "forbidden", response.parsed_body.dig("result", "structuredContent", "error")
 
-    # Cannot share another compartment's session even with read_transcript granted
     broad_token = mint_cap_token(
       session_id: session_id,
       compartment: "personal",
@@ -214,7 +207,6 @@ class ShareTranscriptMcpTest < ActionDispatch::IntegrationTest
     assert_equal true, response.parsed_body.dig("result", "isError")
     assert_equal "not_found", response.parsed_body.dig("result", "structuredContent", "error")
 
-    # Surfaces Broker gist_connection_unavailable / gist_scope_missing errors cleanly
     @broker_status = 422
     @broker_response = {
       "error" => "gist_scope_missing",

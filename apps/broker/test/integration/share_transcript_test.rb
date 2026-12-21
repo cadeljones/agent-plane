@@ -157,7 +157,6 @@ class ShareTranscriptTest < PlacementsTest
     end
 
     with_env("BROKER_GITHUB_API_BASE_URL" => "http://127.0.0.1:#{port}") do
-      # 1. Fails cleanly when only a github_app connection exists (GitHub Apps cannot create gists)
       Connection.create!(
         name: "default-github",
         compartment: "personal",
@@ -198,7 +197,6 @@ class ShareTranscriptTest < PlacementsTest
       assert_equal "gist_connection_unavailable", response.parsed_body["error"]
       assert_includes response.parsed_body["detail"], "GitHub App"
 
-      # 2. Refuses session whose pinned policy does NOT grant share_transcript
       denied_session = "sess-denied-#{SecureRandom.hex(6)}"
       PinnedSessionPolicy.create!(
         session_id: denied_session,
@@ -223,7 +221,6 @@ class ShareTranscriptTest < PlacementsTest
       assert_response :forbidden
       assert_equal "share_transcript_not_granted", response.parsed_body["error"]
 
-      # 3. Publishes using gist-scoped static_token connection over generic github PAT
       Connection.create!(
         name: "generic-github-pat",
         compartment: "personal",
@@ -265,7 +262,6 @@ class ShareTranscriptTest < PlacementsTest
       assert_equal false, req[:body]["public"]
       assert_equal transcript_content, req[:body].dig("files", "transcript.json", "content")
 
-      # 4. Surfaces actionable error without leaking secret when GitHub rejects missing gist scope
       next_status = 404
       next_body = {"message" => "Not Found"}
       next_headers = {"X-OAuth-Scopes" => "repo"}

@@ -129,7 +129,6 @@ class GithubGistPublisher
       .order(:id)
       .to_a
 
-    # Prefer connections in the session's own compartment, then gist-scoped/named ones.
     prioritized = candidates.sort_by do |conn|
       [
         conn.compartment == @compartment ? 0 : 1,
