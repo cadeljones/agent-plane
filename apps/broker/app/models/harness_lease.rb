@@ -250,10 +250,17 @@ class HarnessLease < ActiveRecord::Base
   end
 
   def dispatcher_mcp_tools(grants)
+    tools = []
     granted = grants.dig("dispatcher", "granted")
-    return [] unless granted.is_a?(Array)
+    if granted.is_a?(Array)
+      tools.concat(granted.select { |item| item.is_a?(String) && !item.strip.empty? }.map(&:strip))
+    end
+    tools << "share_transcript" if share_transcript_granted?(grants)
+    tools.uniq
+  end
 
-    granted.select { |item| item.is_a?(String) && !item.strip.empty? }.map(&:strip).uniq
+  def share_transcript_granted?(grants)
+    grants["share_transcript"] == true
   end
 
   def propose_catalog_change_granted?(grants)

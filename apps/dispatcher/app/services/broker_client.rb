@@ -169,6 +169,24 @@ class BrokerClient
     exchange(:post, @uri.merge("/v1/mcp/authorize"), body: JSON.generate(body), max_nesting: 16)
   end
 
+  def publish_transcript_gist(session_id:, compartment:, filename:, content:, description:, public: false)
+    body = {
+      "session_id" => session_id,
+      "compartment" => compartment,
+      "filename" => filename,
+      "content" => content,
+      "description" => description,
+      "public" => public == true
+    }
+    exchange(
+      :post,
+      @uri.merge("/v1/transcripts/gist"),
+      body: JSON.generate(body),
+      max_nesting: 16,
+      timeout: {connect_timeout: 5, total_request_timeout: 30}
+    )
+  end
+
   def demand_workspace(harness_id, proof)
     status, body = submit_launch("#{@harness_uri}/#{harness_id}/workspace", proof)
     raise RequestRejected.new("unknown_harness", 404) if status == 404 && body["error"] == "unknown_harness"
