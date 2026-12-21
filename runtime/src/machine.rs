@@ -14,7 +14,7 @@ use tokio::{
 
 pub const IMAGE: &str =
     "buildpack-deps@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d";
-const LIMIT: usize = 256 * 1024;
+pub(crate) const LIMIT: usize = 256 * 1024;
 pub const START: &str = r#"cat >/tmp/ap-command
 test "$(wc -c </tmp/ap-command)" = "$2"
 if test -n "$1"; then

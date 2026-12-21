@@ -8,7 +8,7 @@ use std::{
     process::Stdio,
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command, time::timeout};
 
 pub fn command(driver: &Path, op: &str, id: &str) -> Command {
     let mut child = Command::new(driver);
@@ -39,10 +39,26 @@ async fn exchange(driver: &Path, op: &str, id: &str, input: Value) -> Result<Out
     let stdout = child.stdout.take().context("driver output")?;
     let bytes = serde_json::to_vec(&input)?;
     let send = async move { stdin.write_all(&bytes).await };
-    let (status, sent, out) = tokio::join!(child.wait(), send, machine::drain(stdout));
-    ensure!(status?.success(), "external {op} failed");
-    sent?;
-    let output: Output = serde_json::from_slice(&out?)?;
+    // Two streams, up to six JSON bytes per escaped byte, plus framing.
+    // Stop oversized frames without waiting for a blocked writer to exit.
+    const FRAME_LIMIT: usize = 12 * machine::LIMIT + 4096;
+    let receive = async move {
+        let mut frame = Vec::new();
+        stdout.take((FRAME_LIMIT + 1) as u64).read_to_end(&mut frame).await?;
+        if frame.len() > FRAME_LIMIT {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized driver response"));
+        }
+        Ok(frame)
+    };
+    let (status, (), frame) = tokio::try_join!(child.wait(), send, receive)?;
+    ensure!(status.success(), "external {op} failed");
+    let mut output: Output = serde_json::from_slice(&frame)?;
+    for stream in [&mut output.stdout, &mut output.stderr] {
+        if stream.len() > machine::LIMIT {
+            stream.truncate(stream.floor_char_boundary(machine::LIMIT));
+            stream.push_str("\n[output truncated]\n");
+        }
+    }
     // Only workloads have a user-visible exit status. A lifecycle error
     // must never authorize a state transition, even if the transport worked.
     ensure!(
