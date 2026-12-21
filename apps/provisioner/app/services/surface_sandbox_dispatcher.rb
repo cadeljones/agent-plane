@@ -118,6 +118,7 @@ class SurfaceSandboxDispatcher
         SurfaceSnapshotService.current_for(
           surface_id: surface.id,
           project: snapshot_info["project"],
+          compartment: snapshot_info["compartment"],
           runtime: runtime
         )
       end
@@ -129,6 +130,9 @@ class SurfaceSandboxDispatcher
         "resources" => {"cpus" => claims["cpus"], "memory_mib" => claims["memory_mib"]},
         "snapshot_id" => current_snap&.snapshot_id
       }.compact
+      if snapshot_info.is_a?(Hash) && surface.supports_operation?("snapshot")
+        create_params.merge!(snapshot_info.slice("project", "compartment"))
+      end
 
       adapter.invoke!(
         operation: "create",
@@ -146,7 +150,6 @@ class SurfaceSandboxDispatcher
       end
 
       run_optional_script!(adapter, sandbox_id, claims["setup_script"], claims["exp"], sealed_operation_credential: sealed_operation_credential) unless claims["skip_setup"] == true
-      run_optional_script!(adapter, sandbox_id, claims["resume_script"], claims["exp"], sealed_operation_credential: sealed_operation_credential)
 
       if snapshot_info.is_a?(Hash) && snapshot_info["build"] == true
         snap = SurfaceSnapshotService.new.seal_and_publish!(
@@ -173,6 +176,8 @@ class SurfaceSandboxDispatcher
         )
         return RuntimeClient::Response.new(200, body, "application/json")
       end
+
+      run_optional_script!(adapter, sandbox_id, claims["resume_script"], claims["exp"], sealed_operation_credential: sealed_operation_credential)
 
       if claims["command"].present?
         exec_result = adapter.invoke!(
