@@ -117,13 +117,9 @@ pub async fn invoke(driver: &Path, op: &str, id: &str, input: Value) -> Result<O
     match op {
         // Both run loops already race the entire operation against lease expiry.
         "create" | "wake" | "seal_snapshot" | "run" => call.await,
-        "tool" => {
-            timeout(
-                Duration::from_secs(crate::engine::TOOL_EXEC_TIMEOUT_SECS),
-                call,
-            )
-            .await?
-        }
+        // Leave time for the driver to return a timed-out command's partial
+        // output. The outer workspace lease still wins over this grace.
+        "tool" => timeout(crate::engine::TOOL_CLI_GUARD_TIMEOUT, call).await?,
         // Reconciliation must remain bounded even after the lease expires.
         _ => timeout(Duration::from_secs(60), call).await?,
     }
