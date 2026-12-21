@@ -224,8 +224,7 @@ pub struct Receipt {
 type ApiResult = Result<Json<Receipt>, StatusCode>;
 
 fn supported(config: &Config, grant: &Grant) -> bool {
-    // The driver supplies a guest PTY for terminal sessions. Host network
-    // and authentication mounts are not part of the external contract.
+    // PROTOCOL: External drivers supply the guest PTY but cannot mount host credentials or use host networking.
     config.surface_driver.is_none() || grant.harness != "agy"
 }
 
@@ -744,8 +743,7 @@ async fn run(
         ensure!(exited.await? == 0, "guest failed to suspend");
         Ok::<_, anyhow::Error>(())
     };
-    // External guests may have to transfer the final session checkpoint
-    // before closing. supervise() still bounds this by the signed lease.
+    // EXTERNAL: Guests may need to transfer a final checkpoint before the signed lease expires.
     let grace = if config.surface_driver.is_some() {
         Duration::from_secs(30)
     } else {

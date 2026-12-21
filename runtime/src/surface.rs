@@ -24,8 +24,7 @@ struct Cleanup {
     resumed: bool,
 }
 
-// Record ownership before the first provider call. The supervisor holds the
-// file lock while issuing work; a crash releases it even across host restarts.
+/// Records ownership before launch. Hold the returned lock while issuing work.
 pub fn track(job: &Path, driver: &Path, id: &str, resumed: bool) -> Result<File> {
     let _gate = crate::engine::try_gate(job)?.context("job finalizing")?;
     ensure!(!ending(job)?, "job ended before external launch");
@@ -45,8 +44,7 @@ pub fn track(job: &Path, driver: &Path, id: &str, resumed: bool) -> Result<File>
     Ok(lock)
 }
 
-// Called with the finalization gate held. Never wait on the network under
-// the reservations mutex. A pending result keeps capacity reserved on error.
+/// Schedules cleanup without blocking the reservations mutex. Call with the finalization gate held.
 pub fn cleaned(job: &Path) -> Result<bool> {
     let path = job.join("external-cleanup");
     if !path.try_exists()? {
@@ -62,7 +60,6 @@ pub fn cleaned(job: &Path) -> Result<bool> {
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
     let record: Cleanup = serde_json::from_reader(&lock)?;
-    // A different process may have completed cleanup between open and lock.
     if !path.try_exists()? {
         return Ok(true);
     }
@@ -115,12 +112,9 @@ pub fn command(driver: &Path, op: &str, id: &str) -> Command {
 pub async fn invoke(driver: &Path, op: &str, id: &str, input: Value) -> Result<Output> {
     let call = exchange(driver, op, id, input);
     match op {
-        // Both run loops already race the entire operation against lease expiry.
         "create" | "wake" | "seal_snapshot" | "run" => call.await,
-        // Leave time for the driver to return a timed-out command's partial
-        // output. The outer workspace lease still wins over this grace.
+        // PROTOCOL: Allow the driver to return partial output after tool timeout, within the lease.
         "tool" => timeout(crate::engine::TOOL_CLI_GUARD_TIMEOUT, call).await?,
-        // Reconciliation must remain bounded even after the lease expires.
         _ => timeout(Duration::from_secs(60), call).await?,
     }
 }
@@ -131,8 +125,7 @@ async fn exchange(driver: &Path, op: &str, id: &str, input: Value) -> Result<Out
     let stdout = child.stdout.take().context("driver output")?;
     let bytes = serde_json::to_vec(&input)?;
     let send = async move { stdin.write_all(&bytes).await };
-    // Two streams, up to six JSON bytes per escaped byte, plus framing.
-    // Stop oversized frames without waiting for a blocked writer to exit.
+    // PROTOCOL: Both streams can expand to six JSON bytes per input byte, plus framing.
     const FRAME_LIMIT: usize = 12 * machine::LIMIT + 4096;
     let receive = async move {
         let mut frame = Vec::new();
@@ -157,8 +150,7 @@ async fn exchange(driver: &Path, op: &str, id: &str, input: Value) -> Result<Out
             stream.push_str("\n[output truncated]\n");
         }
     }
-    // Only workloads have a user-visible exit status. A lifecycle error
-    // must never authorize a state transition, even if the transport worked.
+    // PROTOCOL: Only run and tool report workload exit codes. Lifecycle operations require zero.
     ensure!(
         matches!(op, "run" | "tool") || output.exit_code == 0,
         "external {op} returned status {}",
@@ -207,9 +199,8 @@ fn replace(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-// The driver seals an immutable candidate. Only the runtime can publish it.
-// The atomic pointer is also the recovery record if we crash before staging
-// a result. Do not supersede it until its job has finished retiring the prior.
+/// Publishes a sealed candidate. The current pointer doubles as the recovery
+/// record until the publishing job finishes retiring the prior snapshot.
 pub fn publish(job: &Path, result: &Completion, exp: u64) -> Result<Option<Completion>> {
     let scope = fs::read_to_string(job.join("external-snapshot"))?;
     let dir = catalog(&scope)?;
@@ -269,7 +260,7 @@ pub async fn prepare(driver: &Path, lease: &Lease, scope: Option<&str>) -> Resul
         "create"
     };
     let build = lease.snapshot.as_ref().is_some_and(|s| s.build);
-    // Pin the source until the provider has made an independent copy.
+    // PROTOCOL: The driver guarantees an independent copy only once create returns.
     let mut _pin = None;
     let mut snapshot_id = None;
     if let Some(scope) = scope.filter(|_| !build && op == "create") {

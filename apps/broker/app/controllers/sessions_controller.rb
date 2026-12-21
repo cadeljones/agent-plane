@@ -297,9 +297,7 @@ class SessionsController < ApplicationController
     }
   end
 
-  # A signed suspend is asynchronous. The runtime can briefly return 503
-  # between revocation and confirmed suspension. Retry that transition, not
-  # the revocation, and never archive an unrelated or still-running placement.
+  # PROTOCOL: A signed suspend is asynchronous. Status can return 503 until suspension is confirmed.
   def archive_revoked_workspaces(session_id, ids)
     client = ProvisionerClient.new(@settings)
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
@@ -323,7 +321,7 @@ class SessionsController < ApplicationController
         rescue ProvisionerClient::Absent, ProvisionerClient::Rejected
           raise
         rescue ProvisionerClient::Unconfirmed
-          # The next status check also resolves a lost archive response.
+          # PROTOCOL: A lost archive response leaves the outcome unknown until the next status check.
         end
         raise ProvisionerClient::Unconfirmed if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
         sleep 0.25
