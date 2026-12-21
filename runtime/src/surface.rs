@@ -23,15 +23,23 @@ pub fn command(driver: &Path, op: &str, id: &str) -> Command {
 }
 
 pub async fn invoke(driver: &Path, op: &str, id: &str, input: Value) -> Result<Output> {
+    let call = exchange(driver, op, id, input);
+    match op {
+        // Both run loops already race the entire operation against lease expiry.
+        "create" | "wake" | "snapshot" | "run" => call.await,
+        "tool" => timeout(Duration::from_secs(crate::engine::TOOL_EXEC_TIMEOUT_SECS), call).await?,
+        // Reconciliation must remain bounded even after the lease expires.
+        _ => timeout(Duration::from_secs(60), call).await?,
+    }
+}
+
+async fn exchange(driver: &Path, op: &str, id: &str, input: Value) -> Result<Output> {
     let mut child = command(driver, op, id).spawn()?;
     let mut stdin = child.stdin.take().context("driver input")?;
     let stdout = child.stdout.take().context("driver output")?;
     let bytes = serde_json::to_vec(&input)?;
     let send = async move { stdin.write_all(&bytes).await };
-    let (status, sent, out) = timeout(Duration::from_secs(60), async {
-        tokio::join!(child.wait(), send, machine::drain(stdout))
-    })
-    .await?;
+    let (status, sent, out) = tokio::join!(child.wait(), send, machine::drain(stdout));
     ensure!(status?.success(), "external {op} failed");
     sent?;
     let output: Output = serde_json::from_slice(&out?)?;

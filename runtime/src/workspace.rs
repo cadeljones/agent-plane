@@ -1254,15 +1254,17 @@ async fn execute_tool(guest: &Arc<Guest>, request: Tool) -> Result<Json<Output>,
     }
     if let Some(driver) = &guest.surface_driver {
         let id = fs::read_to_string(guest.job.join("workspace")).map_err(internal)?;
-        return crate::surface::invoke(
+        let call = crate::surface::invoke(
             driver,
             "tool",
             &id,
             serde_json::json!({"script":SCRIPT,"input":request}),
-        )
-        .await
-        .map(Json)
-        .map_err(internal);
+        );
+        return tokio::select! {
+            biased;
+            _ = machine::expiry(guest.deadline) => Err(StatusCode::GONE),
+            result = call => result.map(Json).map_err(internal),
+        };
     }
     if matches!(
         request,
