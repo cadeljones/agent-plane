@@ -52,13 +52,20 @@ pub fn cleaned(job: &Path) -> Result<bool> {
     if !path.try_exists()? {
         return Ok(true);
     }
-    let lock = File::open(&path)?;
+    let lock = match File::open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        other => other?,
+    };
     match lock.try_lock() {
         Ok(()) => (),
         Err(fs::TryLockError::WouldBlock) => return Ok(false),
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
     let record: Cleanup = serde_json::from_reader(&lock)?;
+    // A different process may have completed cleanup between open and lock.
+    if !path.try_exists()? {
+        return Ok(true);
+    }
     let config: Config = serde_json::from_slice(&fs::read("runtime.json")?)?;
     ensure!(
         config.surface_driver.as_ref() == Some(&record.driver),
@@ -74,7 +81,12 @@ pub fn cleaned(job: &Path) -> Result<bool> {
     tokio::spawn(async move {
         let _lock = lock;
         let result: Result<()> = async {
-            invoke(&record.driver, op, &record.id, Value::Null).await?;
+            let result = invoke(&record.driver, op, &record.id, Value::Null).await?;
+            if op == "suspend" && result.stdout == "missing" {
+                let lost = path.with_file_name("external-lost");
+                durable(&File::create(lost)?)?;
+                durable(&directory)?;
+            }
             fs::remove_file(path)?;
             durable(&directory)?;
             Ok(())

@@ -36,7 +36,7 @@ encoded response must fit in 3 MiB plus 4096 bytes.
 | `run` | `{"command":"..."}`. Execute in the prepared repository. |
 | `tool` | `{"script":"...","input":{...}}`. Run the runtime's Python tool script inside the workspace with JSON input. |
 | `check` | `null`. Confirm the workspace is running. |
-| `suspend` | `null`. Stop compute, revoke access and retain the disk. Safe to repeat, including after expiry. |
+| `suspend` | `null`. Stop compute, revoke access and retain the disk. Safe to repeat. Only for confirmed permanent loss (including provider retention expiry), return zero with `stdout` exactly `missing`. This fails the placement and releases its reservation. Transport or inventory errors must fail the call for retry. |
 | `terminate` | `null`. Confirm deletion, including after interrupted creation or harness shutdown. Already absent is success. |
 | `seal_snapshot` | `{"scope":"..."}`. Seal an immutable, identity-free candidate under the build ID. Do not publish or delete the prior snapshot. |
 

@@ -299,6 +299,14 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
     if !crate::surface::cleaned(job)? {
         return Ok(false);
     }
+    if workspace && job.join("external-lost").try_exists()? {
+        let file = NamedTempFile::new_in(job)?;
+        let lost = Completion::exited(Output::failure("external workspace no longer exists"));
+        serde_json::to_writer(file.as_file(), &lost)?;
+        durable(file.as_file())?;
+        file.persist(&pending)?;
+        durable(&File::open(job)?)?;
+    }
     if workspace && !workspace::cleanup(job)? {
         return Ok(false);
     }

@@ -1587,6 +1587,11 @@ pub fn cleanup(job: &Path) -> Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     }
+    let lost = job.join("external-lost").try_exists()?;
+    if lost && job.join("ready").try_exists()? {
+        fs::remove_file(job.join("ready"))?;
+        durable(&File::open(job)?)?;
+    }
     if !job.join("acquiring").try_exists()? || job.join("ready").try_exists()? {
         return Ok(true);
     }
@@ -1608,7 +1613,7 @@ pub fn cleanup(job: &Path) -> Result<bool> {
     {
         return Ok(true);
     }
-    if let Some(previous) = placement.previous.take() {
+    if !lost && let Some(previous) = placement.previous.take() {
         placement.id = previous;
         placement.write(&dir, &lock)?;
     } else {
