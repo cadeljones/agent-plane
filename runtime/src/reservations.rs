@@ -82,6 +82,7 @@ pub enum Kind<'a> {
     Command,
     ManagedCommand,
     Snapshot(&'a str),
+    ExternalSnapshot(&'a str),
     Workspace(&'a str),
     Harness(&'a str),
 }
@@ -184,6 +185,10 @@ pub fn cancel_command(job: &Path, boot: &str) -> Result<(), StatusCode> {
     if !job.try_exists().map_err(internal)?
         || job.join("workspace").try_exists().map_err(internal)?
         || job.join("snapshot").try_exists().map_err(internal)?
+        || job
+            .join("external-snapshot")
+            .try_exists()
+            .map_err(internal)?
         || job.join("harness").try_exists().map_err(internal)?
     {
         return Err(StatusCode::NOT_FOUND);
@@ -266,7 +271,12 @@ pub fn finish(job: &Path, claim: &Claim, same_boot: bool, result: &Completion) -
         return Ok(false);
     }
     if !pending.try_exists()? {
-        if snapshot {
+        if job.join("external-snapshot").try_exists()? {
+            let Some(output) = crate::surface::publish(job, result, claim.exp)? else {
+                return Ok(false);
+            };
+            stage_result(job, &output)?;
+        } else if snapshot {
             if same_boot && !engine::guarded_cli_clean(job)? {
                 return Ok(false);
             }
@@ -458,6 +468,7 @@ fn prepare(
         Kind::Command => None,
         Kind::ManagedCommand => Some(("scoped", "")),
         Kind::Snapshot(scope) => Some(("snapshot", scope)),
+        Kind::ExternalSnapshot(scope) => Some(("external-snapshot", scope)),
     };
     if let Some((name, id)) = marker {
         fs::write(path.join(name), id)?;

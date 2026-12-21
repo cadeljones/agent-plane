@@ -77,6 +77,9 @@ struct Config {
 
 impl Config {
     fn sandbox_identity(&self) -> &str {
+        if let Some(path) = self.surface_driver.as_deref().and_then(FsPath::to_str) {
+            return path;
+        }
         self.sandbox_sha256.as_deref().unwrap_or(machine::IMAGE)
     }
 
@@ -240,9 +243,10 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
         memory_mib: lease.memory_mib,
         kind: match (&lease.workspace, &lease.snapshot, &scope) {
             (Some(w), _, _) => Kind::Workspace(&w.id),
-            (_, Some(s), Some(scope)) if s.build && runtime.config.surface_driver.is_none() => {
-                Kind::Snapshot(scope)
+            (_, Some(s), Some(scope)) if s.build && runtime.config.surface_driver.is_some() => {
+                Kind::ExternalSnapshot(scope)
             }
+            (_, Some(s), Some(scope)) if s.build => Kind::Snapshot(scope),
             (_, Some(_), _) => Kind::ManagedCommand,
             _ if runtime.config.sandbox_base => Kind::ManagedCommand,
             _ => Kind::Command,
@@ -312,11 +316,7 @@ async fn supervise(mut config: Config, key: VerifyingKey, id: &str, signed: Stri
         let lease = Lease::verify(&signed, &key, &config.host_id).await?;
         ensure!(lease.sub == id, "lease does not match job");
         if let Some(driver) = &config.surface_driver {
-            let scope = snapshot::scope(
-                &lease,
-                &key,
-                driver.to_str().context("invalid surface path")?,
-            )?;
+            let scope = snapshot::scope(&lease, &key, config.sandbox_identity())?;
             return surface::run(driver, &job, &config, &lease, scope.as_deref()).await;
         }
         let _sandbox_egress = if let (Some(upstream_url), Some(attestation)) = (
@@ -422,6 +422,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         (match &config.surface_driver {
             Some(path) =>
                 path.is_absolute()
+                    && path.to_str().is_some()
                     && path.is_file()
                     && config.smolvm.as_os_str().is_empty()
                     && !config.nomad

@@ -1,7 +1,9 @@
 //! Opt-in external execution. Only a trusted local driver receives socket paths.
 //! Signed grants, admission, tool authorization and pane ownership stay here.
+use crate::reservations::{durable, ending};
 use crate::{Config, Lease, Output, machine, reservations::Completion, workspace};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -9,8 +11,11 @@ use std::{
     process::Stdio,
     time::{Duration, UNIX_EPOCH},
 };
-use crate::reservations::{durable, ending};
-use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 #[derive(Serialize, Deserialize)]
 struct Cleanup {
@@ -26,9 +31,14 @@ pub fn track(job: &Path, driver: &Path, id: &str, resumed: bool) -> Result<File>
     ensure!(!ending(job)?, "job ended before external launch");
     let file = tempfile::NamedTempFile::new_in(job)?;
     file.as_file().try_lock()?;
-    serde_json::to_writer(file.as_file(), &Cleanup {
-        driver: driver.to_owned(), id: id.to_owned(), resumed,
-    })?;
+    serde_json::to_writer(
+        file.as_file(),
+        &Cleanup {
+            driver: driver.to_owned(),
+            id: id.to_owned(),
+            resumed,
+        },
+    )?;
     durable(file.as_file())?;
     let lock = file.persist_noclobber(job.join("external-cleanup"))?;
     durable(&File::open(job)?)?;
@@ -50,13 +60,16 @@ pub fn cleaned(job: &Path) -> Result<bool> {
     }
     let record: Cleanup = serde_json::from_reader(&lock)?;
     let config: Config = serde_json::from_slice(&fs::read("runtime.json")?)?;
-    ensure!(config.surface_driver.as_ref() == Some(&record.driver),
-        "original external driver required for cleanup");
-    let op = if record.resumed || (job.join("workspace").is_file() && job.join("ready").try_exists()?) {
-        "suspend"
-    } else {
-        "terminate"
-    };
+    ensure!(
+        config.surface_driver.as_ref() == Some(&record.driver),
+        "original external driver required for cleanup"
+    );
+    let op =
+        if record.resumed || (job.join("workspace").is_file() && job.join("ready").try_exists()?) {
+            "suspend"
+        } else {
+            "terminate"
+        };
     let directory = File::open(job)?;
     tokio::spawn(async move {
         let _lock = lock;
@@ -65,7 +78,8 @@ pub fn cleaned(job: &Path) -> Result<bool> {
             fs::remove_file(path)?;
             durable(&directory)?;
             Ok(())
-        }.await;
+        }
+        .await;
         if let Err(error) = result {
             eprintln!("external {op} pending for {}: {error}", record.id);
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -73,8 +87,6 @@ pub fn cleaned(job: &Path) -> Result<bool> {
     });
     Ok(false)
 }
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command, time::timeout};
-
 pub fn command(driver: &Path, op: &str, id: &str) -> Command {
     let mut child = Command::new(driver);
     child
@@ -92,8 +104,14 @@ pub async fn invoke(driver: &Path, op: &str, id: &str, input: Value) -> Result<O
     let call = exchange(driver, op, id, input);
     match op {
         // Both run loops already race the entire operation against lease expiry.
-        "create" | "wake" | "snapshot" | "run" => call.await,
-        "tool" => timeout(Duration::from_secs(crate::engine::TOOL_EXEC_TIMEOUT_SECS), call).await?,
+        "create" | "wake" | "seal_snapshot" | "run" => call.await,
+        "tool" => {
+            timeout(
+                Duration::from_secs(crate::engine::TOOL_EXEC_TIMEOUT_SECS),
+                call,
+            )
+            .await?
+        }
         // Reconciliation must remain bounded even after the lease expires.
         _ => timeout(Duration::from_secs(60), call).await?,
     }
@@ -110,9 +128,15 @@ async fn exchange(driver: &Path, op: &str, id: &str, input: Value) -> Result<Out
     const FRAME_LIMIT: usize = 12 * machine::LIMIT + 4096;
     let receive = async move {
         let mut frame = Vec::new();
-        stdout.take((FRAME_LIMIT + 1) as u64).read_to_end(&mut frame).await?;
+        stdout
+            .take((FRAME_LIMIT + 1) as u64)
+            .read_to_end(&mut frame)
+            .await?;
         if frame.len() > FRAME_LIMIT {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized driver response"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "oversized driver response",
+            ));
         }
         Ok(frame)
     };
@@ -135,6 +159,100 @@ async fn exchange(driver: &Path, op: &str, id: &str, input: Value) -> Result<Out
     Ok(output)
 }
 
+#[derive(Serialize, Deserialize)]
+struct Published {
+    id: String,
+    previous: Option<String>,
+}
+
+fn catalog(scope: &str) -> Result<std::path::PathBuf> {
+    ensure!(
+        scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid scope"
+    );
+    let dir = Path::new("snapshots").join(format!("surface-{scope}"));
+    fs::create_dir_all(&dir)?;
+    durable(&File::open("snapshots")?)?;
+    Ok(dir)
+}
+
+fn current(dir: &Path) -> Result<Option<Published>> {
+    let path = dir.join("current");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let entry: Published = serde_json::from_reader(File::open(path)?)?;
+    ensure!(
+        crate::lease::valid_id(&entry.id)
+            && entry.previous.as_deref().is_none_or(crate::lease::valid_id),
+        "invalid snapshot reference"
+    );
+    Ok(Some(entry))
+}
+
+fn replace(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    let file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(file.as_file(), value)?;
+    durable(file.as_file())?;
+    file.persist(dir.join(name))?;
+    durable(&File::open(dir)?)?;
+    Ok(())
+}
+
+// The driver seals an immutable candidate. Only the runtime can publish it.
+// The atomic pointer is also the recovery record if we crash before staging
+// a result. Do not supersede it until its job has finished retiring the prior.
+pub fn publish(job: &Path, result: &Completion, exp: u64) -> Result<Option<Completion>> {
+    let scope = fs::read_to_string(job.join("external-snapshot"))?;
+    let dir = catalog(&scope)?;
+    let lock = File::open(&dir)?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let id = job
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("missing build id")?;
+    let prior = current(&dir)?;
+    let published = if prior.as_ref().is_some_and(|e| e.id == id) {
+        durable(&lock)?;
+        prior.context("missing current snapshot")?
+    } else {
+        if result.output.exit_code != 0 || crate::lease::now()? >= exp {
+            return Ok(Some(Completion::exited(Output::failure(
+                "external snapshot not published",
+            ))));
+        }
+        if let Some(old) = &prior
+            && crate::reservations::read_result(&job.with_file_name(&old.id))?.is_none()
+        {
+            return Ok(None);
+        }
+        let entry = Published {
+            id: id.into(),
+            previous: prior.map(|e| e.id),
+        };
+        replace(&dir, "current", &entry)?;
+        entry
+    };
+    let cleanup = job.join("external-cleanup");
+    if let Some(old) = &published.previous {
+        let mut record: Cleanup = serde_json::from_reader(File::open(cleanup)?)?;
+        record.id.clone_from(old);
+        replace(job, "external-cleanup", &record)?;
+    } else if cleanup.try_exists()? {
+        fs::remove_file(cleanup)?;
+        durable(&File::open(job)?)?;
+    }
+    Ok(Some(Completion::exited(Output {
+        exit_code: 0,
+        stdout: format!("Published project snapshot {id}\n"),
+        stderr: String::new(),
+    })))
+}
+
 pub async fn prepare(driver: &Path, lease: &Lease, scope: Option<&str>) -> Result<()> {
     let space = lease.workspace.as_ref();
     let op = if space.is_some_and(|s| s.resume_from.is_some()) {
@@ -142,13 +260,34 @@ pub async fn prepare(driver: &Path, lease: &Lease, scope: Option<&str>) -> Resul
     } else {
         "create"
     };
-    invoke(driver, op, space.map_or(lease.sub.as_str(),|s|s.id.as_str()), json!({
-        "repository":lease.repository, "cpus":lease.cpus, "memory_mib":lease.memory_mib,
-        "expires":lease.exp, "setup":lease.setup_script, "resume":lease.resume_script,
-        "identity":lease.sub, "skip_setup":lease.skip_setup,"git":space.and_then(|w| w.git.as_ref()),
-        "git_bootstrap":crate::scripts::git_identity_bootstrap(),
-        "scope":scope, "build":lease.snapshot.as_ref().is_some_and(|s|s.build)
-    })).await?;
+    let build = lease.snapshot.as_ref().is_some_and(|s| s.build);
+    // Pin the source until the provider has made an independent copy.
+    let mut _pin = None;
+    let mut snapshot_id = None;
+    if let Some(scope) = scope.filter(|_| !build && op == "create") {
+        let dir = catalog(scope)?;
+        let lock = File::open(&dir)?;
+        lock.try_lock_shared()?;
+        snapshot_id = current(&dir)?.map(|entry| entry.id);
+        _pin = Some(lock);
+    }
+    let input = json!({
+        "repository": lease.repository,
+        "cpus": lease.cpus,
+        "memory_mib": lease.memory_mib,
+        "expires": lease.exp,
+        "setup": lease.setup_script,
+        "resume": lease.resume_script,
+        "identity": lease.sub,
+        "skip_setup": lease.skip_setup,
+        "git": space.and_then(|w| w.git.as_ref()),
+        "git_bootstrap": crate::scripts::git_identity_bootstrap(),
+        "scope": scope,
+        "build": build,
+        "snapshot_id": snapshot_id,
+        "workspace": space.is_some()
+    });
+    invoke(driver, op, space.map_or(&lease.sub, |s| &s.id), input).await?;
     Ok(())
 }
 
@@ -188,7 +327,12 @@ pub async fn run(
     let start = async {
         prepare(driver, lease, scope).await?;
         if lease.snapshot.as_ref().is_some_and(|s| s.build) {
-            return invoke(driver, "snapshot", id, json!({"scope":scope})).await;
+            ensure!(
+                fs::read_to_string(job.join("external-snapshot"))?
+                    == scope.context("missing scope")?,
+                "snapshot scope changed"
+            );
+            return invoke(driver, "seal_snapshot", id, json!({"scope":scope})).await;
         }
         invoke(driver, "run", id, json!({"command":lease.command})).await
     };
@@ -197,9 +341,5 @@ pub async fn run(
         _ = machine::expiry(deadline) => Err(anyhow::anyhow!("lease expired")),
         output = start => output,
     };
-    if lease.snapshot.as_ref().is_some_and(|s| s.build) && result.is_ok() {
-        fs::remove_file(job.join("external-cleanup"))?;
-        durable(&File::open(job)?)?;
-    }
     Ok(Completion::exited(result?))
 }
