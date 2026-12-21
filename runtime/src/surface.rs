@@ -34,7 +34,15 @@ pub async fn invoke(driver: &Path, op: &str, id: &str, input: Value) -> Result<O
     .await?;
     ensure!(status?.success(), "external {op} failed");
     sent?;
-    Ok(serde_json::from_slice(&out?)?)
+    let output: Output = serde_json::from_slice(&out?)?;
+    // Only workloads have a user-visible exit status. A lifecycle error
+    // must never authorize a state transition, even if the transport worked.
+    ensure!(
+        matches!(op, "run" | "tool") || output.exit_code == 0,
+        "external {op} returned status {}",
+        output.exit_code
+    );
+    Ok(output)
 }
 
 pub async fn prepare(driver: &Path, lease: &Lease, scope: Option<&str>) -> Result<()> {
@@ -44,14 +52,13 @@ pub async fn prepare(driver: &Path, lease: &Lease, scope: Option<&str>) -> Resul
     } else {
         "create"
     };
-    let ready = invoke(driver, op, space.map_or(lease.sub.as_str(),|s|s.id.as_str()), json!({
+    invoke(driver, op, space.map_or(lease.sub.as_str(),|s|s.id.as_str()), json!({
         "repository":lease.repository, "cpus":lease.cpus, "memory_mib":lease.memory_mib,
         "expires":lease.exp, "setup":lease.setup_script, "resume":lease.resume_script,
         "identity":lease.sub, "skip_setup":lease.skip_setup,"git":space.and_then(|w| w.git.as_ref()),
         "git_bootstrap":crate::scripts::git_identity_bootstrap(),
         "scope":scope, "build":lease.snapshot.as_ref().is_some_and(|s|s.build)
     })).await?;
-    ensure!(ready.exit_code == 0, "external preparation failed");
     Ok(())
 }
 
