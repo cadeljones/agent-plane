@@ -6,6 +6,7 @@ mod nomad;
 mod preview;
 mod reservations;
 mod snapshot;
+mod surface;
 mod workspace;
 
 use ap_runtime::{egress, harness_adapter, lease, scripts};
@@ -47,7 +48,9 @@ pub(crate) const MAX_LEASE_BODY_BYTES: usize = 512 * 1024;
 #[serde(deny_unknown_fields)]
 struct Config {
     host_id: String,
+    #[serde(default)]
     smolvm: PathBuf,
+    surface_driver: Option<PathBuf>,
     max_cpus: Option<u32>,
     max_memory_mib: Option<u32>,
     sandbox_sha256: Option<String>,
@@ -237,7 +240,9 @@ async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -
         memory_mib: lease.memory_mib,
         kind: match (&lease.workspace, &lease.snapshot, &scope) {
             (Some(w), _, _) => Kind::Workspace(&w.id),
-            (_, Some(s), Some(scope)) if s.build => Kind::Snapshot(scope),
+            (_, Some(s), Some(scope)) if s.build && runtime.config.surface_driver.is_none() => {
+                Kind::Snapshot(scope)
+            }
             (_, Some(_), _) => Kind::ManagedCommand,
             _ if runtime.config.sandbox_base => Kind::ManagedCommand,
             _ => Kind::Command,
@@ -306,6 +311,14 @@ async fn supervise(mut config: Config, key: VerifyingKey, id: &str, signed: Stri
         }
         let lease = Lease::verify(&signed, &key, &config.host_id).await?;
         ensure!(lease.sub == id, "lease does not match job");
+        if let Some(driver) = &config.surface_driver {
+            let scope = snapshot::scope(
+                &lease,
+                &key,
+                driver.to_str().context("invalid surface path")?,
+            )?;
+            return surface::run(driver, &job, &config, &lease, scope.as_deref()).await;
+        }
         let _sandbox_egress = if let (Some(upstream_url), Some(attestation)) = (
             config.egress_gateway_url.as_deref(),
             lease.egress_attestation.as_deref(),
@@ -406,23 +419,28 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     );
     let config: Config = serde_json::from_slice(&fs::read("runtime.json")?)?;
     ensure!(
-        config.smolvm.is_absolute()
-            && config.smolvm.is_file()
-            && !config.host_id.is_empty()
+        (match &config.surface_driver {
+            Some(path) =>
+                path.is_absolute()
+                    && path.is_file()
+                    && config.smolvm.as_os_str().is_empty()
+                    && !config.nomad
+                    && !config.sandbox_base
+                    && !config.harness_pool
+                    && config.docker.is_none(),
+            None => config.smolvm.is_absolute() && config.smolvm.is_file(),
+        }) && !config.host_id.is_empty()
             && (1..=64).contains(&config.max_cpus.unwrap_or(MAX_CPUS))
             && (1..=128 * 1024).contains(&config.max_memory_mib.unwrap_or(MAX_MEMORY_MIB))
             && config
                 .mcp_gateway_url
                 .as_deref()
                 .is_none_or(|url| url.starts_with("http://") || url.starts_with("unix:///"))
-            && config
-                .broker_url
-                .as_deref()
-                .is_none_or(|url| {
-                    url.starts_with("http://")
-                        || url.starts_with("https://")
-                        || url.starts_with("unix:///")
-                })
+            && config.broker_url.as_deref().is_none_or(|url| {
+                url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("unix:///")
+            })
             && config
                 .egress_gateway_url
                 .as_deref()
@@ -494,7 +512,9 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             "unexpected runtime directory at {dir}"
         );
     }
-    engine::check_version(&config.smolvm)?;
+    if config.surface_driver.is_none() {
+        engine::check_version(&config.smolvm)?;
+    }
     if config.sandbox_base {
         base::open(config.prepared_image_digest()?)?;
     } else {
@@ -536,7 +556,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
             }
         }
     });
-    if runtime.config.docker.is_none() {
+    if runtime.config.docker.is_none() && runtime.config.surface_driver.is_none() {
         let smolvm = runtime.config.smolvm.clone();
         let agy_home = runtime.config.agy_home.clone();
         let enable_pool = runtime.config.harness_pool;

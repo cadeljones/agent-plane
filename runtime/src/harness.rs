@@ -448,7 +448,9 @@ async fn run(
     let image = bundle.join(format!("{}.tar", grant.harness));
     let boot = bundle.join("boot");
     ensure!(
-        boot.join("ap-harness-guest").is_file() && (config.docker.is_some() || image.is_file()),
+        config.surface_driver.is_some()
+            || (boot.join("ap-harness-guest").is_file()
+                && (config.docker.is_some() || image.is_file())),
         "missing trusted harness bundle"
     );
     ensure!(
@@ -585,7 +587,18 @@ async fn run(
     if job.join("suspend").try_exists()? {
         return Ok(Completion::suspended());
     }
-    let (mut process, mut pane) = if let Some(docker) = &config.docker {
+    let (mut process, mut pane) = if let Some(driver) = &config.surface_driver {
+        let mut child = crate::surface::command(driver, "harness", &grant.sub)
+            .arg(sockets.path())
+            .arg(&settings)
+            .arg(&data)
+            .arg(&grant.harness)
+            .arg(&grant.interface)
+            .arg(grant.exp.to_string())
+            .spawn()?;
+        let pane = pane::Pane::start(&mut child, &relative, identity.pane_token)?;
+        (Process::Vm(child), pane)
+    } else if let Some(docker) = &config.docker {
         let (container, pane) = timeout(
             docker::LIMIT,
             docker.launch(job, grant, &data, sockets.path(), identity.pane_token),
@@ -675,7 +688,8 @@ async fn run(
             return Ok(Completion::suspended());
         }
         ensure!(
-            (config.docker.is_some() || engine::vm_live(job)?) && !ending(job)?,
+            (config.surface_driver.is_some() || config.docker.is_some() || engine::vm_live(job)?)
+                && !ending(job)?,
             "guest stopped"
         );
         durable(&File::create_new(job.join("ready"))?)?;

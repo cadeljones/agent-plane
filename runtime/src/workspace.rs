@@ -196,6 +196,7 @@ struct WorkerResponse {
 }
 
 struct Guest {
+    surface_driver: Option<PathBuf>,
     smolvm: PathBuf,
     state: PathBuf,
     job: PathBuf,
@@ -300,6 +301,22 @@ pub async fn archive(
         return status(State(runtime), RoutePath(id)).await;
     }
     let placement = id.clone();
+    if let Some(driver) = &runtime.config.surface_driver {
+        let directory = workspace_dir(&job).map_err(internal)?;
+        let lock = engine::open_directory(&directory).map_err(internal)?;
+        lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
+        if Placement::read(&directory).map_err(internal)?.id != id {
+            return Err(StatusCode::CONFLICT);
+        }
+        if !job.join("archiving").is_file() {
+            mark(&job, "archiving").map_err(internal)?;
+        }
+        let worker = fs::read_to_string(job.join("workspace")).map_err(internal)?;
+        crate::surface::invoke(driver, "terminate", &worker, serde_json::Value::Null)
+            .await
+            .map_err(internal)?;
+        drop(lock);
+    }
     tokio::task::spawn_blocking(move || discard(&job, &placement))
         .await
         .map_err(internal)??;
@@ -379,6 +396,7 @@ impl Guest {
     ) -> Self {
         Self {
             smolvm: config.smolvm.clone(),
+            surface_driver: None,
             state: engine::State::path(job),
             job: job.to_owned(),
             token: None,
@@ -1234,6 +1252,18 @@ async fn execute_tool(guest: &Arc<Guest>, request: Tool) -> Result<Json<Output>,
     {
         return Err(StatusCode::GONE);
     }
+    if let Some(driver) = &guest.surface_driver {
+        let id = fs::read_to_string(guest.job.join("workspace")).map_err(internal)?;
+        return crate::surface::invoke(
+            driver,
+            "tool",
+            &id,
+            serde_json::json!({"script":SCRIPT,"input":request}),
+        )
+        .await
+        .map(Json)
+        .map_err(internal);
+    }
     if matches!(
         request,
         Tool::Read { .. } | Tool::Write { .. } | Tool::Edit { .. }
@@ -1392,7 +1422,7 @@ impl PreviewTarget {
                 && crate::lease::now()? < exp
                 && exp <= claim.exp
                 && available(&self.job, &claim, boot)?
-                && engine::vm_live(&self.job)?,
+                && (self.job.join("external-ready").is_file() || engine::vm_live(&self.job)?),
             "workspace unavailable for preview"
         );
         self.binding
@@ -1410,6 +1440,17 @@ impl PreviewTarget {
             .context("preview expired")?;
         let state = env::current_dir()?.join(self.binding.directory.join("vm"));
         let (cancel, guard) = UnixStream::pair()?;
+        if let Some(driver) = &runtime.config.surface_driver {
+            ensure!(
+                self.job.join("external-ready").is_file(),
+                "external placement required"
+            );
+            let id = fs::read_to_string(self.job.join("workspace"))?;
+            let child = crate::surface::command(driver, "preview", &id)
+                .arg(port.to_string())
+                .spawn()?;
+            return Ok((child, cancel));
+        }
         let mut cmd = guest_command(&self.job, &state, &runtime.config.smolvm, "exec", true);
         cmd.args([
             "-i",
@@ -1812,6 +1853,7 @@ pub async fn run(
     let guest_env = lease.git_stand_in_env(config.egress_gateway_url.as_deref());
     let guest = Arc::new(Guest {
         smolvm: config.smolvm.clone(),
+        surface_driver: config.surface_driver.clone(),
         state,
         job: job.to_owned(),
         token: Some(space.token_sha256.clone()),
@@ -1823,7 +1865,12 @@ pub async fn run(
         file_worker_disabled: AtomicBool::new(false),
     });
     let serve = async {
-        guest.prepare(config, lease, space, scope).await?;
+        if let Some(driver) = &config.surface_driver {
+            crate::surface::prepare(driver, lease, Some(scope)).await?;
+            mark(job, "external-ready")?;
+        } else {
+            guest.prepare(config, lease, space, scope).await?;
+        }
         let endpoint = tool_socket(job)?;
         fs::create_dir_all(endpoint.parent().context("missing tools directory")?)?;
         let listener = UnixListener::bind(&endpoint)?;
@@ -1839,7 +1886,7 @@ pub async fn run(
                 "workspace lease ended"
             );
             ensure!(
-                engine::vm_live(job)?,
+                config.surface_driver.is_some() || engine::vm_live(job)?,
                 "workspace VM stopped before readiness"
             );
             mark(job, "ready")?;
@@ -1851,18 +1898,42 @@ pub async fn run(
     };
     let run = async {
         let result = serve.await;
-        guest.stop().await?;
+        if config.surface_driver.is_none() {
+            guest.stop().await?;
+        }
         result
     };
-    tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        _=machine::expiry(deadline)=>anyhow::bail!("compute lease expired"),
+        _=machine::expiry(deadline)=>Err(anyhow::anyhow!("compute lease expired")),
         result=run=>result,
+    };
+    if let Some(driver) = &config.surface_driver {
+        let operation = if outcome.is_ok() || space.resume_from.is_some() {
+            "suspend"
+        } else {
+            "terminate"
+        };
+        crate::surface::invoke(driver, operation, &space.id, serde_json::Value::Null).await?;
     }
+    outcome
 }
 
 async fn wait_for_suspend(guest: &Guest) -> Result<()> {
     loop {
+        if let Some(driver) = &guest.surface_driver {
+            for _ in 0..20 {
+                sleep(Duration::from_millis(250)).await;
+                ensure!(!ending(&guest.job)?, "external workspace ending");
+                if guest.job.join("suspend").try_exists()? {
+                    let _idle = guest.busy.write().await;
+                    return Ok(());
+                }
+            }
+            let id = fs::read_to_string(guest.job.join("workspace"))?;
+            crate::surface::invoke(driver, "check", &id, serde_json::Value::Null).await?;
+            continue;
+        }
         sleep(Duration::from_millis(250)).await;
         ensure!(
             engine::vm_live(&guest.job)?,
