@@ -1909,7 +1909,9 @@ pub async fn run(
         result=run=>result,
     };
     if let Some(driver) = &config.surface_driver {
-        let operation = if outcome.is_ok() || space.resume_from.is_some() {
+        // Readiness commits a fresh placement. A failed wake also has a
+        // previous disk to preserve, even before this placement is ready.
+        let operation = if job.join("ready").try_exists()? || space.resume_from.is_some() {
             "suspend"
         } else {
             "terminate"
