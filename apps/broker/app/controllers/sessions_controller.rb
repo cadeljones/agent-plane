@@ -241,6 +241,9 @@ class SessionsController < ApplicationController
       stop_harnesses: true,
       notify_provisioner: true
     )
+    if ENV["BROKER_ARCHIVE_REVOKED_WORKSPACES"] == "1"
+      archive_revoked_workspaces(session_id, result[:cancelled_sandbox_ids])
+    end
 
     AuditLog.record!(
       event_type: "revoke",
@@ -276,6 +279,43 @@ class SessionsController < ApplicationController
       stopped_harness_ids: result[:stopped_harness_ids]
     }
   end
+
+  # A signed suspend is asynchronous. The runtime can briefly return 503
+  # between revocation and confirmed suspension. Retry that transition, not
+  # the revocation, and never archive an unrelated or still-running placement.
+  def archive_revoked_workspaces(session_id, ids)
+    client = ProvisionerClient.new(@settings)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 12
+    SandboxLease.where(session_id: session_id, sandbox_id: ids).where.not(workspace_id: nil).each do |lease|
+      next unless lease.placed_on?(@settings)
+
+      loop do
+        begin
+          result = client.inspect_sandbox(lease)
+          break if result["status"] == "archived"
+          if result["status"] == "suspended" || (result["status"] == "exited" && result["workspace_ready"] == true)
+            now = Time.now.to_i
+            grant = CompactJws.sign(
+              {"aud" => lease.runtime_id, "sub" => lease.sandbox_id, "iat" => now, "exp" => now + 60},
+              @settings.lease_key, type: "ap-archive+jwt"
+            )
+            client.lifecycle(lease, "archive", grant)
+            break
+          end
+          break if result["status"] == "exited"
+        rescue ProvisionerClient::Absent, ProvisionerClient::Rejected
+          raise
+        rescue ProvisionerClient::Unconfirmed
+          # The next status check also resolves a lost archive response.
+        end
+        raise ProvisionerClient::Unconfirmed if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        sleep 0.25
+      end
+    rescue ProvisionerClient::Unconfirmed
+      Rails.logger.warn("revoked workspace archive unconfirmed sandbox_id=#{lease.sandbox_id}")
+    end
+  end
+  private :archive_revoked_workspaces
 
   def scratch_snapshot
     return refuse("invalid_request", 400) unless request.query_string.empty?
