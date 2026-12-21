@@ -55,6 +55,7 @@ Rails.application.routes.draw do
     post "mcp/tokens/:session_id/revoke", to: "mcp#revoke_session", constraints: {session_id: /[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/}
     post "mcp/authorize", to: "mcp#authorize"
     post "mcp/proxy", to: "mcp#proxy"
+    post "transcripts/gist", to: "transcript_shares#create"
     post "tokens", to: "tokens#create"
     post "tokens/verify", to: "tokens#verify"
     post "tokens/renew", to: "tokens#renew"

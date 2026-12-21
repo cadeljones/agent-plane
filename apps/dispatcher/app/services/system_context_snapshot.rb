@@ -322,6 +322,9 @@ class SystemContextSnapshot
       tools << {"name" => "get_catalog_config", "description" => "Read the current catalog configuration for this session's project and template."}
       tools << {"name" => "propose_catalog_change", "description" => "Submit a catalog change proposal for operator approval."}
     end
+    if grants&.dig("share_transcript") == true
+      tools << {"name" => "share_transcript", "description" => "Publish this session's canonical transcript to a GitHub Gist and return a shareable transcripts.speedshop.co viewer URL."}
+    end
     if grants&.dig("mcp").is_a?(Hash)
       grants["mcp"].each do |toolkit, spec|
         next unless spec.is_a?(Hash)
