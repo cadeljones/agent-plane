@@ -49,11 +49,18 @@ class InvocationBridge
       candidate && !candidate.strip.empty? ? candidate : DEFAULT_ADAPTER_BIN
     end
 
-    def dispatch!(placement:, invocation:, configuration: nil, previous_model_id: nil)
-      cmd = bridge_command(configuration)
-      return nil unless cmd
+    def external_worker?
+      ENV["DISPATCHER_INVOCATION_WORKER"] == "1"
+    end
 
-      adapter = adapter_bin(configuration)
+    def submit(&block)
+      return yield unless external_worker?
+
+      SessionInvocation.transaction(&block)
+    end
+
+    def dispatch!(placement:, invocation:, configuration: nil, previous_model_id: nil)
+      return unless enabled?(configuration)
 
       SessionState.record!(
         owner: placement.owner,
@@ -91,8 +98,44 @@ class InvocationBridge
         }.compact
       )
 
-      lock_file = acquire_invocation_lock(invocation.invocation_id)
+      if external_worker?
+        invocation.update!(bridge_pending: true, previous_model_id: previous_model_id)
+        return
+      end
 
+      lock_file = acquire_invocation_lock(invocation.invocation_id)
+      raise SessionInvocation::Conflict unless lock_file
+
+      start(placement, invocation, configuration, previous_model_id, lock_file)
+    end
+
+    def claim!(invocation, configuration)
+      lock_file = acquire_invocation_lock(invocation.invocation_id)
+      return unless lock_file
+
+      begin
+        claimed = SessionInvocation.where(id: invocation.id, bridge_pending: true, status: "running")
+          .update_all(bridge_pending: false)
+        return unless claimed == 1
+
+        placement = HostedPlacement.where(
+          owner: invocation.owner, broker_id: invocation.broker_id, session_id: invocation.session_id,
+          harness_id: invocation.harness_id
+        ).order(:id).last
+        unless placement && !placement.ended? && !placement.archived?
+          invocation.cancel!
+          return
+        end
+
+        thread = start(placement, invocation.reload, configuration, invocation.previous_model_id, lock_file)
+      ensure
+        release_invocation_lock(lock_file) unless thread
+      end
+    end
+
+    def start(placement, invocation, configuration, previous_model_id, lock_file)
+      cmd = bridge_command(configuration)
+      adapter = adapter_bin(configuration)
       entry = {
         invocation_id: invocation.invocation_id,
         cancelled: false,
@@ -128,6 +171,8 @@ class InvocationBridge
       entry[:mutex].synchronize { entry[:thread] = thread }
       thread
     end
+
+    private :start
 
     def cancel!(invocation_id, grace_seconds: CANCEL_GRACE_SECONDS)
       entry = @mutex.synchronize { @active[invocation_id] }
@@ -202,11 +247,18 @@ class InvocationBridge
       end
     end
 
+    def cancel_revoked!
+      ids = @mutex.synchronize { @active.keys }
+      return if ids.empty?
+
+      SessionInvocation.where(invocation_id: ids, status: "cancelled").pluck(:invocation_id).each { |id| cancel!(id) }
+    end
+
     def reconcile_orphaned_invocations!(broker_id: nil)
       return 0 unless ActiveRecord::Base.connection.data_source_exists?("session_invocations") &&
         ActiveRecord::Base.connection.data_source_exists?("hosted_placements")
 
-      scope = SessionInvocation.where(status: SessionInvocation::ACTIVE_STATUSES)
+      scope = SessionInvocation.where(status: SessionInvocation::ACTIVE_STATUSES, bridge_pending: [nil, false])
       scope = scope.where(broker_id: broker_id) if broker_id.present?
       reconciled = 0
 
@@ -218,7 +270,7 @@ class InvocationBridge
 
         begin
           inv.reload
-          next unless SessionInvocation::ACTIVE_STATUSES.include?(inv.status)
+          next if inv.bridge_pending? || !SessionInvocation::ACTIVE_STATUSES.include?(inv.status)
 
           placement = HostedPlacement.find_by(
             owner: inv.owner,
@@ -234,7 +286,7 @@ class InvocationBridge
           record_failure!(
             placement: placement,
             invocation: inv,
-            reason: "Dispatcher restarted while invocation was in progress",
+            reason: inv.bridge_pending.nil? ? "Dispatcher restarted while invocation was in progress" : "Invocation worker stopped before completion",
             exit_status: nil,
             last_recorded_state: "running"
           )
@@ -252,7 +304,7 @@ class InvocationBridge
     def peer_active_invocations?(broker_id: nil)
       return false unless ActiveRecord::Base.connection.data_source_exists?("session_invocations")
 
-      scope = SessionInvocation.where(status: SessionInvocation::ACTIVE_STATUSES)
+      scope = SessionInvocation.where(status: SessionInvocation::ACTIVE_STATUSES, bridge_pending: [nil, false])
       scope = scope.where(broker_id: broker_id) if broker_id.present?
       scope.pluck(:invocation_id).any? { |id| !active?(id) }
     end
@@ -294,7 +346,7 @@ class InvocationBridge
     private
 
     def run_invocation(placement:, invocation:, bridge_cmd:, adapter_bin:, configuration:, entry:, previous_model_id: nil)
-      return if cancelled?(entry)
+      return if cancelled?(entry) || invocation.status == "cancelled"
 
       last_recorded_state = "running"
       subsequent_turn = placement.harness_id.present? &&
@@ -414,10 +466,7 @@ class InvocationBridge
         end
       end
 
-      accumulated_text = +""
-      accumulated_tool_calls = []
-      accumulated_tool_results = []
-      accumulated_blocks = []
+      turn = TranscriptTurn.new
       saw_completion = false
 
       adapter_out_r.each_line do |raw_line|
@@ -449,49 +498,7 @@ class InvocationBridge
           if event_type == "error" && payload["message"].is_a?(String)
             payload = payload.merge("message" => ErrorPresenter.sanitize(payload["message"]))
           end
-          case event_type
-          when "text_delta"
-            if payload["text"].is_a?(String) && !payload["text"].empty?
-              accumulated_text << payload["text"]
-              if accumulated_blocks.last && accumulated_blocks.last["type"] == "text"
-                accumulated_blocks.last["text"] << payload["text"]
-              else
-                accumulated_blocks << {"type" => "text", "text" => payload["text"].dup}
-              end
-            end
-          when "thinking_delta"
-            if payload["text"].is_a?(String) && !payload["text"].empty?
-              if accumulated_blocks.last && accumulated_blocks.last["type"] == "thinking"
-                accumulated_blocks.last["text"] << payload["text"]
-              else
-                accumulated_blocks << {"type" => "thinking", "text" => payload["text"].dup}
-              end
-            end
-          when "tool_call"
-            accumulated_tool_calls << payload
-            accumulated_blocks << {
-              "type" => "tool_call",
-              "call_id" => payload["call_id"],
-              "tool" => payload["tool"],
-              "toolkit" => payload["toolkit"],
-              "args" => payload["args"]
-            }.compact
-          when "tool_result"
-            accumulated_tool_results << payload
-            accumulated_blocks << {
-              "type" => "tool_result",
-              "call_id" => payload["call_id"],
-              "tool" => payload["tool"],
-              "toolkit" => payload["toolkit"],
-              "output" => payload["output"],
-              "is_error" => payload["is_error"]
-            }.compact
-          when "error"
-            accumulated_blocks << {
-              "type" => "error",
-              "message" => payload["message"]
-            }.compact
-          end
+          turn.append(event_type, payload)
           with_db_connection do
             SessionEvent.append!(
               placement: placement,
@@ -536,28 +543,11 @@ class InvocationBridge
               end
             end
 
-            TranscriptEntry.append!(
-              owner: placement.owner,
-              broker_id: placement.broker_id,
-              session_id: placement.session_id,
-              kind: "assistant_message",
-              payload: {
-                "invocation_id" => invocation.invocation_id,
-                "role" => "assistant",
-                "text" => accumulated_text,
-                "tool_calls" => accumulated_tool_calls,
-                "tool_results" => accumulated_tool_results,
-                "blocks" => accumulated_blocks,
-                "usage" => (payload["usage"].is_a?(Hash) && payload["usage"].any? ? payload["usage"] : nil),
-                "model" => invocation.model,
-                "harness" => placement.harness
-              }.compact
-            )
-
+            text = turn.persist!(placement: placement, invocation: invocation, usage: payload["usage"])
             SessionTranscript.append!(
               placement: placement,
               role: "assistant",
-              content: accumulated_text,
+              content: text,
               invocation_id: invocation.invocation_id,
               harness: placement.harness
             )
@@ -760,6 +750,12 @@ class InvocationBridge
           invocation_id: invocation.invocation_id,
           payload: {"message" => safe_reason, "exit_status" => exit_status}.compact
         )
+
+        events = SessionEvent.where(
+          owner: placement.owner, broker_id: placement.broker_id,
+          session_id: placement.session_id, invocation_id: invocation.invocation_id
+        ).order(:sequence)
+        TranscriptTurn.from_events(events).persist!(placement: placement, invocation: invocation)
 
         SessionTranscript.append!(
           placement: placement,

@@ -10,12 +10,14 @@ class DispatcherMcpController < ActionController::API
   MAX_PROMPT_BYTES = 256 * 1024
   MAX_TRANSCRIPT_LIMIT = 200
   DEFAULT_TRANSCRIPT_LIMIT = 50
+  DEFAULT_TRANSCRIPT_VIEWER_URL = "https://transcripts.speedshop.co".freeze
 
   ALL_TOOLS = %w[
     list_projects
     list_sessions
     get_session
     read_transcript
+    share_transcript
     get_usage
     start_session
     prompt_session
@@ -164,8 +166,18 @@ class DispatcherMcpController < ActionController::API
   def build_instructions
     comp = @grant["compartment"]
     tools = visible_tool_definitions.map { |t| t["name"] }.join(", ")
-    "You have the Dispatcher MCP tools (#{tools}) scoped strictly to compartment `#{comp}`. " \
-      "Use them to inspect projects, sessions, transcripts, and usage, or to start/prompt/end sessions and trigger snapshots within `#{comp}`."
+    lines = [
+      "You have the Dispatcher MCP tools (#{tools}) scoped strictly to compartment `#{comp}`."
+    ]
+    if tool_permitted?("share_transcript")
+      viewer_base = (ENV["AP_TRANSCRIPT_VIEWER_URL"].presence || DEFAULT_TRANSCRIPT_VIEWER_URL).chomp("/")
+      lines << "Call `share_transcript` to publish this session's canonical transcript to a GitHub Gist and get a shareable `#{viewer_base}#gist=<id>` viewer link."
+    end
+    other_tools = visible_tool_definitions.map { |t| t["name"] } - ["share_transcript"]
+    unless other_tools.empty?
+      lines << "Use them to inspect projects, sessions, transcripts, and usage, or to start/prompt/end sessions and trigger snapshots within `#{comp}`."
+    end
+    lines.join(" ")
   end
 
   def dispatch_tool(id, tool_name, arguments)
@@ -174,6 +186,7 @@ class DispatcherMcpController < ActionController::API
     when "list_sessions" then handle_list_sessions(arguments)
     when "get_session" then handle_get_session(arguments)
     when "read_transcript" then handle_read_transcript(arguments)
+    when "share_transcript" then handle_share_transcript(arguments)
     when "get_usage" then handle_get_usage(arguments)
     when "start_session" then handle_start_session(arguments)
     when "prompt_session" then handle_prompt_session(arguments)
@@ -339,6 +352,74 @@ class DispatcherMcpController < ActionController::API
       "compartment" => p.compartment,
       "entries" => entries.map(&:as_api_json)
     }
+  end
+
+  def handle_share_transcript(arguments)
+    requested_sid = arguments["session_id"]
+    target_session_id = if requested_sid.nil? || (requested_sid.is_a?(String) && requested_sid.strip.empty?)
+      @grant["session_id"]
+    elsif requested_sid.is_a?(String)
+      requested_sid.strip
+    else
+      raise ToolError.new("invalid_arguments", "session_id must be a string")
+    end
+
+    if target_session_id != @grant["session_id"] && !tool_permitted?("read_transcript")
+      raise ToolError.new(
+        "forbidden",
+        "share_transcript can only share the current session unless read_transcript is also granted"
+      )
+    end
+
+    if arguments.key?("public") && !arguments["public"].nil? &&
+        arguments["public"] != true && arguments["public"] != false
+      raise ToolError.new("invalid_arguments", "public must be a boolean")
+    end
+
+    placement = latest_placement_for!(target_session_id)
+    doc = TranscriptExporter.export(
+      owner: placement.owner,
+      broker_id: configuration.broker_id,
+      session_id: placement.session_id,
+      configuration: configuration
+    )
+
+    custom_desc = arguments["description"]
+    desc = if custom_desc.is_a?(String) && !custom_desc.strip.empty?
+      custom_desc.strip
+    else
+      title = doc.dig("session", "title")
+      title.is_a?(String) && !title.strip.empty? ? "Agent Plane transcript: #{title.strip}" : "Agent Plane transcript #{placement.session_id}"
+    end
+
+    status, reply = broker.publish_transcript_gist(
+      session_id: placement.session_id,
+      compartment: @grant["compartment"],
+      filename: "transcript.json",
+      content: "#{JSON.pretty_generate(doc)}\n",
+      description: desc,
+      public: arguments["public"] == true
+    )
+
+    unless [200, 201].include?(status) && reply.is_a?(Hash) && reply["gist_id"].present?
+      code = reply.is_a?(Hash) && reply["error"].present? ? reply["error"].to_s : "gist_publish_failed"
+      detail = reply.is_a?(Hash) && reply["detail"].present? ? reply["detail"].to_s : "Broker failed to publish transcript gist (HTTP #{status})"
+      raise ToolError.new(code, detail)
+    end
+
+    gist_id = reply["gist_id"].to_s
+    gist_url = reply["gist_url"].to_s
+    viewer_base = (ENV["AP_TRANSCRIPT_VIEWER_URL"].presence || DEFAULT_TRANSCRIPT_VIEWER_URL).chomp("/")
+
+    {
+      "session_id" => placement.session_id,
+      "gist_id" => gist_id,
+      "gist_url" => gist_url,
+      "viewer_url" => "#{viewer_base}#gist=#{gist_id}",
+      "public" => reply["public"] == true
+    }
+  rescue BrokerClient::Unconfirmed => e
+    raise ToolError.new("broker_unavailable", "Failed to publish transcript gist via Broker: #{e.message}")
   end
 
   def handle_get_usage(arguments)
@@ -585,6 +666,18 @@ class DispatcherMcpController < ActionController::API
           "properties" => {
             "session_id" => {"type" => "string"},
             "limit" => {"type" => "integer", "minimum" => 1, "maximum" => MAX_TRANSCRIPT_LIMIT}
+          }
+        }
+      },
+      {
+        "name" => "share_transcript",
+        "description" => "Publish this session's canonical transcript to a GitHub Gist and return a shareable transcripts.speedshop.co viewer URL.",
+        "inputSchema" => {
+          "type" => "object",
+          "properties" => {
+            "session_id" => {"type" => "string", "description" => "Optional session ID (defaults to the current session)."},
+            "public" => {"type" => "boolean", "default" => false, "description" => "Whether to create a public GitHub Gist (defaults to secret gist)."},
+            "description" => {"type" => "string", "description" => "Optional GitHub Gist description."}
           }
         }
       },

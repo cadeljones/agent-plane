@@ -166,7 +166,25 @@ class BrokerClient
     body = {"mcp_token" => mcp_token, "toolkit" => toolkit}
     body["method"] = method if method.present?
     body["tool_name"] = tool_name if tool_name.present?
-    exchange(:post, @uri.merge("/v1/mcp/authorize"), body: JSON.generate(body), max_nesting: 16)
+    exchange(:post, @uri.merge("/v1/mcp/authorize"), json: body, max_nesting: 16)
+  end
+
+  def publish_transcript_gist(session_id:, compartment:, filename:, content:, description:, public: false)
+    body = {
+      "session_id" => session_id,
+      "compartment" => compartment,
+      "filename" => filename,
+      "content" => content,
+      "description" => description,
+      "public" => public == true
+    }
+    exchange(
+      :post,
+      @uri.merge("/v1/transcripts/gist"),
+      json: body,
+      max_nesting: 16,
+      timeout: {connect_timeout: 5, total_request_timeout: 30}
+    )
   end
 
   def demand_workspace(harness_id, proof)
@@ -214,6 +232,14 @@ class BrokerClient
     {"routes" => routes, "models" => body["models"]}
   rescue Unconfirmed
     nil
+  end
+
+  def evict_suspended(session_ids)
+    status, body = exchange(:post, @uri.merge("/v1/sessions/evict"), json: {session_ids: session_ids})
+    raise Unconfirmed unless status == 200 && body.is_a?(Hash) && body["disk_usage_percent"].is_a?(Integer) &&
+      (!body.key?("archived_session_id") || session_ids.include?(body["archived_session_id"]))
+
+    body
   end
 
   def revoke_session(session_id)

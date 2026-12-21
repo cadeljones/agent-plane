@@ -512,9 +512,9 @@ impl Guest {
         ));
         args.extend([
             "--storage".to_owned(),
-            "2".to_owned(),
+            machine::STORAGE_GIB.to_string(),
             "--overlay".to_owned(),
-            "2".to_owned(),
+            machine::OVERLAY_GIB.to_string(),
             "--cpus".to_owned(),
             lease.cpus.to_string(),
             "--mem".to_owned(),
@@ -580,26 +580,7 @@ impl Guest {
             return Err(PrepareFailure::from_output("checkout", &checkout, redact_token).into());
         }
 
-        if let Some(base) = clone_urls.auth_base {
-            let instead_of_key = format!("url.{base}/.insteadOf");
-            let cfg = self
-                .exec(
-                    REPO,
-                    &[
-                        "git",
-                        "-C",
-                        REPO,
-                        "config",
-                        &instead_of_key,
-                        "https://github.com/",
-                    ],
-                    vec![],
-                )
-                .await?;
-            if cfg.exit_code != 0 {
-                return Err(PrepareFailure::from_output("git insteadOf configuration", &cfg, redact_token).into());
-            }
-
+        if clone_urls.auth_base.is_some() {
             let remote = self
                 .exec(
                     REPO,
@@ -678,31 +659,6 @@ fi"#;
                 return Err(
                     PrepareFailure::from_output("git remote origin", &remote, redact_token).into(),
                 );
-            }
-            if let Some(base) = clone_urls.auth_base {
-                let instead_of_key = format!("url.{base}/.insteadOf");
-                let cfg = self
-                    .exec(
-                        REPO,
-                        &[
-                            "git",
-                            "-C",
-                            REPO,
-                            "config",
-                            &instead_of_key,
-                            "https://github.com/",
-                        ],
-                        vec![],
-                    )
-                    .await?;
-                if cfg.exit_code != 0 {
-                    return Err(PrepareFailure::from_output(
-                        "git insteadOf configuration",
-                        &cfg,
-                        redact_token,
-                    )
-                    .into());
-                }
             }
         }
 
@@ -835,30 +791,6 @@ fi"#;
     ) -> Result<String> {
         let (pre_branch, pre_sha) = prefetched.unwrap_or_default();
         let clone_urls = lease.git_clone_urls(config.egress_gateway_url.as_deref())?;
-        if let Some(base) = clone_urls.auth_base {
-            let instead_of_key = format!("url.{base}/.insteadOf");
-            let redact_token = lease.git_stand_in_token();
-            let cfg = self
-                .exec(
-                    REPO,
-                    &[
-                        "git",
-                        "-C",
-                        REPO,
-                        "config",
-                        &instead_of_key,
-                        "https://github.com/",
-                    ],
-                    vec![],
-                )
-                .await?;
-            if cfg.exit_code != 0 {
-                return Err(
-                    PrepareFailure::from_output("git insteadOf configuration", &cfg, redact_token)
-                        .into(),
-                );
-            }
-        }
         const REFRESH_RETRY_DELAYS_MS: [u64; 3] = [500, 1500, 3000];
         let mut refresh_attempt = 0usize;
         let result = loop {
@@ -950,6 +882,7 @@ printf '%s\n' "$new""#,
             self.manage("start", &[]).await?;
             None
         };
+        let had_base = base.is_some();
         if fresh {
             let changed = if let Some((scratch_url, git_ref)) = scratch_git {
                 if let Some(commit) = base {
@@ -969,6 +902,7 @@ printf '%s\n' "$new""#,
                 self.checkout(config, lease).await?;
                 true
             };
+            self.configure_git_egress(config, lease, had_base).await?;
             if changed && !lease.skip_setup.unwrap_or(false) {
                 self.hook(
                     crate::scripts::DEFAULT_SETUP_PATH,
@@ -976,6 +910,8 @@ printf '%s\n' "$new""#,
                 )
                 .await?;
             }
+        } else {
+            self.configure_git_egress(config, lease, true).await?;
         }
         let git_cfg = space
             .git
@@ -999,6 +935,43 @@ printf '%s\n' "$new""#,
             lease.resume_script.as_deref(),
         )
         .await
+    }
+
+    async fn configure_git_egress(
+        &self,
+        config: &crate::Config,
+        lease: &Lease,
+        clear_if_absent: bool,
+    ) -> Result<()> {
+        if !lease.repository.contains('/') {
+            return Ok(());
+        }
+        let clone_urls = lease.git_clone_urls(config.egress_gateway_url.as_deref())?;
+        if clone_urls.auth_base.is_none() && !clear_if_absent {
+            return Ok(());
+        }
+        let redact_token = lease.git_stand_in_token();
+        let cfg = self
+            .exec(
+                REPO,
+                &[
+                    "/bin/sh",
+                    "-ec",
+                    crate::scripts::git_egress_instead_of_bootstrap(),
+                    "sh",
+                    REPO,
+                    clone_urls.auth_base.as_deref().unwrap_or(""),
+                ],
+                vec![],
+            )
+            .await?;
+        if cfg.exit_code != 0 {
+            return Err(
+                PrepareFailure::from_output("git insteadOf configuration", &cfg, redact_token)
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     async fn configure_git(&self, git: &crate::lease::GitConfig) -> Result<()> {
@@ -1210,6 +1183,37 @@ fi
         {
             self.gh_tls_proxy.store(true, Ordering::Release);
         }
+    }
+
+    async fn trim(&self) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let path = crate::snapshot::machine_dir(&self.state)?.join("agent.sock");
+        #[cfg(target_os = "linux")]
+        let socket = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW,
+            rustix::fs::Mode::empty(),
+        )?;
+        #[cfg(target_os = "linux")]
+        let path = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+        ensure!(
+            fs::metadata(&path)?.file_type().is_socket(),
+            "invalid guest socket"
+        );
+        let mut agent = tokio::net::UnixStream::connect(path).await?;
+        let request = br#"{"method":"vm_exec","command":["fstrim","-a"],"timeout_ms":4000}"#;
+        agent.write_u32(request.len().try_into()?).await?;
+        agent.write_all(request).await?;
+        let len = agent.read_u32().await?;
+        ensure!(len <= 4096, "oversized trim response");
+        let mut buf = vec![0; len as usize];
+        agent.read_exact(&mut buf).await?;
+        let response: serde_json::Value = serde_json::from_slice(&buf)?;
+        ensure!(
+            response["status"] == "completed" && response["exit_code"] == 0,
+            "guest trim failed"
+        );
+        Ok(())
     }
 
     async fn stop(&self) -> Result<()> {
@@ -1682,9 +1686,9 @@ pub async fn build_base(job: &Path, config: &crate::Config, digest: &str, exp: u
                     "--image",
                     &format!("local:{digest}"),
                     "--storage",
-                    "2",
+                    &machine::STORAGE_GIB.to_string(),
                     "--overlay",
-                    "2",
+                    &machine::OVERLAY_GIB.to_string(),
                     "--cpus",
                     "1",
                     "--mem",
@@ -1749,6 +1753,7 @@ pub async fn standalone(
                     )?)
                 }
             };
+            guest.configure_git_egress(config, lease, false).await?;
             let output = if let Some(command) = &lease.command {
                 guest.start_gh_tls_proxy(config).await;
                 let run_setup = !lease.skip_setup.unwrap_or(false)
@@ -1944,6 +1949,11 @@ async fn wait_for_suspend(guest: &Guest) -> Result<()> {
         );
         if guest.job.join("suspend").try_exists()? {
             let _idle = guest.busy.write().await;
+            match timeout(Duration::from_secs(5), guest.trim()).await {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => eprintln!("workspace trim skipped: {error}"),
+                Err(_) => eprintln!("workspace trim timed out"),
+            }
             return Ok(());
         }
     }
