@@ -18,6 +18,7 @@ pub fn command(driver: &Path, op: &str, id: &str) -> Command {
         .args([op, id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     child
 }

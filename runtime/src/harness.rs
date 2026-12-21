@@ -223,11 +223,19 @@ pub struct Receipt {
 
 type ApiResult = Result<Json<Receipt>, StatusCode>;
 
+fn supported(config: &Config, grant: &Grant) -> bool {
+    // The external byte streams cannot supply a PTY, --net or /agy-auth.
+    config.surface_driver.is_none() || (grant.harness != "agy" && grant.interface == "rpc")
+}
+
 pub async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
     let grant = Grant::verify(&body.lease, &runtime.key, &runtime.config.host_id)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     grant.open().map_err(|_| StatusCode::FORBIDDEN)?;
+    if !supported(&runtime.config, &grant) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let allocation = Allocation {
         nomad: runtime.config.nomad,
         sub: &grant.sub,
@@ -406,6 +414,10 @@ pub async fn supervise(
     signed: &str,
 ) -> Result<Completion> {
     let grant = Grant::verify(signed, key, &config.host_id).await?;
+    ensure!(
+        supported(config, &grant),
+        "unsupported external harness policy"
+    );
     ensure!(
         job.ends_with(&grant.sub) && fs::read_to_string(job.join("harness"))? == grant.session_id,
         "mismatched harness placement"
@@ -595,6 +607,8 @@ async fn run(
             .arg(&grant.harness)
             .arg(&grant.interface)
             .arg(grant.exp.to_string())
+            .arg(grant.cpus.to_string())
+            .arg(grant.memory_mib.to_string())
             .spawn()?;
         let pane = pane::Pane::start(&mut child, &relative, identity.pane_token)?;
         (Process::Vm(child), pane)

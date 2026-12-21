@@ -427,6 +427,10 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
                     && !config.nomad
                     && !config.sandbox_base
                     && !config.harness_pool
+                    && config.agy_home.is_none()
+                    && config.egress_gateway_url.is_none()
+                    && config.egress_bind_cidr.is_none()
+                    && config.sandbox_sha256.is_none()
                     && config.docker.is_none(),
             None => config.smolvm.is_absolute() && config.smolvm.is_file(),
         }) && !config.host_id.is_empty()
@@ -517,7 +521,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     }
     if config.sandbox_base {
         base::open(config.prepared_image_digest()?)?;
-    } else {
+    } else if config.surface_driver.is_none() {
         config.sandbox_image()?;
     }
     if let Some(docker) = &config.docker {
