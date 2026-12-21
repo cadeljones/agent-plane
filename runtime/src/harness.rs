@@ -224,8 +224,9 @@ pub struct Receipt {
 type ApiResult = Result<Json<Receipt>, StatusCode>;
 
 fn supported(config: &Config, grant: &Grant) -> bool {
-    // The external byte streams cannot supply a PTY, --net or /agy-auth.
-    config.surface_driver.is_none() || (grant.harness != "agy" && grant.interface == "rpc")
+    // The driver supplies a guest PTY for terminal sessions. Host network
+    // and authentication mounts are not part of the external contract.
+    config.surface_driver.is_none() || grant.harness != "agy"
 }
 
 pub async fn launch(State(runtime): State<Arc<Runtime>>, Json(body): Json<Launch>) -> ApiResult {
@@ -743,7 +744,14 @@ async fn run(
         ensure!(exited.await? == 0, "guest failed to suspend");
         Ok::<_, anyhow::Error>(())
     };
-    match timeout(GUEST_SHUTDOWN_GRACE, shutdown).await {
+    // External guests may have to transfer the final session checkpoint
+    // before closing. supervise() still bounds this by the signed lease.
+    let grace = if config.surface_driver.is_some() {
+        Duration::from_secs(30)
+    } else {
+        GUEST_SHUTDOWN_GRACE
+    };
+    match timeout(grace, shutdown).await {
         Ok(Ok(())) => (),
         Ok(Err(error)) => eprintln!("harness cooperative shutdown: {error}"),
         Err(_) => eprintln!("harness cooperative shutdown timed out"),

@@ -51,8 +51,14 @@ operations per resource and fence late creates against completed teardown.
   exchanges pane bytes over stdin/stdout. Use the runtime's `control` Unix
   socket for readiness (send byte 1) and shutdown (receive byte 0), and
   `model`, `sandbox` and optional `mcp` sockets for relays. Read settings
-  from `session.json` in the settings directory. Only RPC is supported;
-  `agy` requires a separate network and auth mount and is rejected.
+  from `session.json` in the settings directory. Transport the pane as
+  opaque bytes for RPC and stream-json; allocate a guest PTY for TUI.
+  Keep trusted guest code, read-only settings, and writable session data
+  separate. Forward the authorized sockets as byte streams. After the
+  shutdown byte, persist session data and exit within 30 seconds or before
+  lease expiry, whichever comes first.
+  Fail before signaling readiness for unsupported combinations. `agy`
+  requires a separate network and auth mount and is rejected.
 * `driver preview WORKSPACE_ID PORT` forwards request and response bytes over
   stdin/stdout. The runtime owns the preview connection.
 
