@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { MCP_SLUG_RE, MODEL_ID_RE, extractTranscriptThinking, isCancelCommand, parseLaunchMode, readSession, signalExitCode } from '../shared/launch.mjs';
+import { MCP_SLUG_RE, MODEL_ID_RE, extractTranscriptThinking, isCancelCommand, loadRuntimeBrief, parseLaunchMode, readSession, signalExitCode } from '../shared/launch.mjs';
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const DOLLAR_SKILL_RE = /(?:^|[\s(])\$([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?=$|[\s),.:;!?])/g;
@@ -166,15 +166,18 @@ if (existsSync(agyAuthRoot)) {
   }
 }
 
-const agyAgentsParts = [];
+const agyAgentsParts = [
+  loadRuntimeBrief({ sandbox: session.sandbox, harness: 'agy' }),
+];
+if (session.sandbox) {
+  agyAgentsParts.push(
+    'Local shell and file tools (run_command, read_file, write_file) are disabled on this harness host. Always use the sandbox MCP server tools (sandbox/*) to run commands and inspect or edit files in /workspace/repo. Pre-configured git and gh CLI are available via sandbox/bash for repository and GitHub queries (prefer sandbox/bash over search_web for repository issues, PRs, milestones, and code).',
+  );
+}
 if (session.project || session.repository) {
   const ctx = ['<workspace_context>'];
   if (session.project) ctx.push(`Project: ${session.project}`);
   if (session.repository) ctx.push(`Repository: ${session.repository}`);
-  ctx.push('Repository files live under /workspace/repo in the remote sandbox.');
-  ctx.push(
-    'Local shell and file tools (run_command, read_file, write_file) are disabled on this harness host. Always use the sandbox MCP server tools (sandbox/*) to run commands and inspect or edit files in /workspace/repo. Pre-configured git and gh CLI are available via sandbox/bash for repository and GitHub queries (prefer sandbox/bash over search_web for repository issues, PRs, milestones, and code).',
-  );
   ctx.push('</workspace_context>');
   agyAgentsParts.push(ctx.join('\n'));
 }
@@ -187,6 +190,12 @@ if (agyAgentsParts.length > 0) {
   writeFileSync(agentsMdPath, `${agyAgentsParts.join('\n\n')}\n`, { mode: 0o600 });
 } else {
   rmSync(agentsMdPath, { force: true });
+}
+if (lstatSync(skillsDir, { throwIfNoEntry: false })?.isDirectory()) {
+  chmodSync(skillsDir, 0o700);
+  for (const entry of readdirSync(skillsDir, { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) chmodSync(join(entry.parentPath, entry.name), 0o700);
+  }
 }
 rmSync(skillsDir, { recursive: true, force: true });
 mkdirSync(skillsDir, { recursive: true, mode: 0o700 });
@@ -288,6 +297,11 @@ if (mode === 'tui') {
   }
   if (persistedConversationId) {
     agyArgs.push('--conversation', persistedConversationId);
+  } else {
+    const conversations = join(agyCliDir, 'conversations');
+    if (existsSync(conversations) && readdirSync(conversations).some(name => name.endsWith('.db'))) {
+      agyArgs.push('--continue');
+    }
   }
   const child = spawn(
     '/usr/bin/flock',
@@ -562,26 +576,11 @@ if (mode === 'tui') {
             }
           }
 
-          let acpSessionId = conversationId;
-          let sessionResult = null;
-          if (acpSessionId) {
-            try {
-              sessionResult = await sendRpc('session/resume', {
-                sessionId: acpSessionId,
-                cwd: workDir,
-                mcpServers: acpMcpServers,
-              });
-            } catch {
-              acpSessionId = null;
-            }
-          }
-          if (!acpSessionId) {
-            sessionResult = await sendRpc('session/new', {
-              cwd: workDir,
-              mcpServers: acpMcpServers,
-            });
-            acpSessionId = sessionResult?.sessionId || null;
-          }
+          const sessionParams = { cwd: workDir, mcpServers: acpMcpServers };
+          const sessionResult = conversationId
+            ? await sendRpc('session/resume', { ...sessionParams, sessionId: conversationId })
+            : await sendRpc('session/new', sessionParams);
+          const acpSessionId = conversationId || sessionResult?.sessionId;
           if (acpSessionId) {
             conversationId = acpSessionId;
             persistConversationId(conversationId);

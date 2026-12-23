@@ -134,6 +134,7 @@ class SurfaceSandboxDispatcher
         create_params.merge!(snapshot_info.slice("project", "compartment"))
       end
 
+      create_params["operation_id"] = claims.fetch("jti") if sealed_operation_credential
       adapter.invoke!(
         operation: "create",
         params: create_params,
@@ -144,12 +145,11 @@ class SurfaceSandboxDispatcher
       if claims["network"].is_a?(Hash) && claims["network"]["mode"] != "none" && surface.supports_operation?("egress_policy")
         adapter.invoke!(
           operation: "egress_policy",
-          params: {"sandbox_id" => sandbox_id, "network" => claims["network"]},
-          sealed_operation_credential: sealed_operation_credential
+          params: {"sandbox_id" => sandbox_id, "network" => claims["network"]}
         )
       end
 
-      run_optional_script!(adapter, sandbox_id, claims["setup_script"], claims["exp"], sealed_operation_credential: sealed_operation_credential) unless claims["skip_setup"] == true
+      run_optional_script!(adapter, sandbox_id, claims["setup_script"], claims["exp"]) unless claims["skip_setup"] == true
 
       if snapshot_info.is_a?(Hash) && snapshot_info["build"] == true
         snap = SurfaceSnapshotService.new.seal_and_publish!(
@@ -162,8 +162,7 @@ class SurfaceSandboxDispatcher
         begin
           adapter.invoke!(
             operation: "terminate",
-            params: {"sandbox_id" => sandbox_id},
-            sealed_operation_credential: sealed_operation_credential
+            params: {"sandbox_id" => sandbox_id}
           )
         rescue ComputeSurfaceContract::StructuredError
           nil
@@ -177,24 +176,22 @@ class SurfaceSandboxDispatcher
         return RuntimeClient::Response.new(200, body, "application/json")
       end
 
-      run_optional_script!(adapter, sandbox_id, claims["resume_script"], claims["exp"], sealed_operation_credential: sealed_operation_credential)
+      run_optional_script!(adapter, sandbox_id, claims["resume_script"], claims["exp"])
 
       if claims["command"].present?
         exec_result = adapter.invoke!(
           operation: "exec_bounded",
           params: {
             "sandbox_id" => sandbox_id,
-            "command" => ["/bin/sh", "-c", claims["command"]],
+            "command" => SandboxIsolationRunner.shell_command_argv(claims["command"]),
             "timeout_ms" => [remaining_ms(claims["exp"]), 8_000].min,
             "max_output_bytes" => 65_536
-          },
-          sealed_operation_credential: sealed_operation_credential
+          }
         )
         begin
           adapter.invoke!(
             operation: "terminate",
-            params: {"sandbox_id" => sandbox_id},
-            sealed_operation_credential: sealed_operation_credential
+            params: {"sandbox_id" => sandbox_id}
           )
         rescue ComputeSurfaceContract::StructuredError
           nil
@@ -224,7 +221,7 @@ class SurfaceSandboxDispatcher
     RuntimeClient::Response.new(status, body, "application/json")
   end
 
-  def run_optional_script!(adapter, sandbox_id, script, expires_at, sealed_operation_credential: nil)
+  def run_optional_script!(adapter, sandbox_id, script, expires_at)
     return if script.nil? || script.empty?
 
     res = adapter.invoke!(
@@ -235,8 +232,7 @@ class SurfaceSandboxDispatcher
         "timeout_ms" => remaining_ms(expires_at),
         "max_output_bytes" => 256 * 1024,
         "expires_at" => expires_at
-      },
-      sealed_operation_credential: sealed_operation_credential
+      }
     )
     return if res["exit_code"].to_i == 0
 

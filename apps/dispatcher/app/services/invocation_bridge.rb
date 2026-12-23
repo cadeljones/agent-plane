@@ -385,7 +385,7 @@ class InvocationBridge
       env["AP_PANE_TOKEN"] = pane_token.to_s if pane_token
       env["AP_PANE_URL"] = configuration.pane_url.to_s if configuration&.pane_url
       env["AP_PANE_SOCKET"] = configuration.pane_socket.to_s if configuration&.pane_socket
-      env["AP_PANE_DRAIN"] = "1" if subsequent_turn
+      env["AP_PANE_DRAIN"] = "1" if subsequent_turn || placement.pane_output_offset.to_i.positive?
 
       effective_prompt = preserve_superseded_rapid_steer_prompts(placement: placement, invocation: invocation, prompt: invocation.prompt)
       stdin_json = JSON.generate(
@@ -649,6 +649,8 @@ class InvocationBridge
     def record_failure!(placement:, invocation:, reason:, exit_status:, last_recorded_state:, configuration: nil)
       safe_reason = ErrorPresenter.sanitize(reason)
       with_db_connection do
+        return if invocation.reload.status == "cancelled"
+
         if last_recorded_state != "failed"
           SessionState.record!(
             owner: placement.owner,
@@ -698,7 +700,7 @@ class InvocationBridge
       return unless configuration
 
       placement.reload
-      return if placement.ended? || placement.archived? || placement.harness_suspended?
+      return if placement.ended? || placement.archived? || placement.harness_suspended? || placement.status == "stopping"
       return if placement.attached_clients_count.to_i > 0
 
       invocations_on_harness = SessionInvocation.where(

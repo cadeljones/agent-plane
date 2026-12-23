@@ -577,11 +577,7 @@ class SandboxMcpService
     sandbox = resolve_interactive_sandbox!(args["sandbox_id"])
 
     if (plugin_surface = plugin_surface_for(sandbox))
-      plugin_argv = if env.empty?
-        ["/bin/sh", "-c", command]
-      else
-        ["/usr/bin/env", *env.map { |k, v| "#{k}=#{v}" }, "/bin/sh", "-c", command]
-      end
+      plugin_argv = SandboxIsolationRunner.shell_command_argv(command, env: env)
       result = invoke_plugin_surface!(
         plugin_surface,
         operation: "exec_bounded",
@@ -626,27 +622,19 @@ class SandboxMcpService
     raise ToolError.new("invalid_arguments", "path is required") unless path
 
     if (runtime_sandbox_id = resolve_runtime_sandbox_id(args["sandbox_id"]))
-      output = call_runtime_tool!(runtime_sandbox_id, {"tool" => "read", "arguments" => {"path" => path}})
+      tool_args = {"path" => path}
+      tool_args["offset"] = args["offset"].to_i if !args["offset"].nil? && args["offset"].to_i > 0
+      tool_args["limit"] = args["limit"].to_i if !args["limit"].nil? && args["limit"].to_i > 0
+      output = call_runtime_tool!(runtime_sandbox_id, {"tool" => "read", "arguments" => tool_args})
       if output["exit_code"].to_i != 0
         raise ToolError.new("read_failed", output["stderr"].presence || "Failed to read #{path}")
       end
       content = output["stdout"].to_s
-      size_bytes = content.bytesize
-      if !args["offset"].nil? || !args["limit"].nil?
-        lines = content.lines
-        start_idx = args["offset"] ? [args["offset"].to_i - 1, 0].max : 0
-        slice = if args["limit"] && args["limit"].to_i > 0
-          lines[start_idx, args["limit"].to_i] || []
-        else
-          lines[start_idx..] || []
-        end
-        content = slice.join
-      end
       return {
         "sandbox_id" => runtime_sandbox_id,
         "path" => path,
         "content" => content,
-        "size_bytes" => size_bytes
+        "size_bytes" => content.bytesize
       }
     end
 
@@ -1139,11 +1127,33 @@ class SandboxMcpService
     config = Rails.application.config.x.provisioner
     resp = RuntimeClient.new(config).sandbox_tool(sandbox_id, body: JSON.generate(payload), timeout: timeout)
     unless resp.status == 200
+      if resp.status == 409
+        detail = extract_runtime_error_detail(resp.body)
+        suffix = detail ? " (#{detail})" : ""
+        raise ToolError.new(
+          "sandbox_unavailable",
+          "Interactive sandbox #{sandbox_id} is no longer running#{suffix}. It may have crashed, OOMed, or been suspended; call create_sandbox to start a fresh sandbox or retry."
+        )
+      end
       raise ToolError.new("runtime_error", "Runtime sandbox tool call returned HTTP #{resp.status}")
     end
     JSON.parse(resp.body)
   rescue JSON::ParserError
     raise ToolError.new("runtime_error", "Invalid JSON response from runtime sandbox tool endpoint")
+  end
+
+  def extract_runtime_error_detail(raw_body)
+    return nil if raw_body.nil? || raw_body.strip.empty?
+
+    parsed = JSON.parse(raw_body)
+    return nil unless parsed.is_a?(Hash)
+
+    parts = [parsed["error"], parsed["detail"]].filter_map do |value|
+      value.is_a?(String) && !value.strip.empty? ? value.strip : nil
+    end
+    parts.empty? ? nil : parts.join(": ")
+  rescue JSON::ParserError
+    nil
   end
 
   def resolve_interactive_sandbox!(sandbox_id)
@@ -1328,7 +1338,7 @@ class SandboxMcpService
           operation: "exec_bounded",
           params: {
             "sandbox_id" => sandbox_id,
-            "command" => ["/bin/sh", "-c", command],
+            "command" => SandboxIsolationRunner.shell_command_argv(command),
             "timeout_ms" => MAX_TIMEOUT_SECONDS * 1000,
             "max_output_bytes" => 256 * 1024
           }

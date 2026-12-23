@@ -110,11 +110,9 @@ class SessionsController < OperatorController
 
   def suspend
     HostedLaunch.verify_suspend!(@launch_token, configuration, @placement)
-    if HostedPlacement::TERMINAL_STATUSES.include?(@placement.status) || @placement.archived? || @placement.ended?
-      return render json: @placement.metadata
-    end
+    result = @placement.suspend!(broker, @launch_token)
+    return render json: @placement.metadata unless result
 
-    result = @placement.record_result!(broker.suspend_harness(@placement.harness_id, @launch_token))
     SessionLifecycleService.close_all_session_sandboxes!(
       placement: @placement,
       broker: broker,
@@ -192,7 +190,9 @@ class SessionsController < OperatorController
       return render_error("operation_conflict", 409)
     end
     token = broker.pane_token(@placement.harness_id)
-    render json: frame.call(configuration.pane_socket, token, pane_url: configuration.pane_url)
+    result = frame.call(configuration.pane_socket, token, pane_url: configuration.pane_url)
+    PaneTranscript.record!(@placement, result)
+    render json: result
   rescue PaneExchange::Invalid
     render_error("invalid_request", 400)
   rescue PaneExchange::Unavailable
