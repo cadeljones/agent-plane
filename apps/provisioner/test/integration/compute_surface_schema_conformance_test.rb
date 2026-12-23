@@ -165,7 +165,8 @@ class ComputeSurfaceSchemaConformanceTest < ActionDispatch::IntegrationTest
       "ciphertext" => "sealed-ciphertext-demo-123"
     }
 
-    sbx_lease = sign(claims.merge("aud" => "cred-surface"))
+    sandbox_claims = claims.merge("aud" => "cred-surface")
+    sbx_lease = sign(sandbox_claims)
     post "/v1/sandboxes",
       params: JSON.generate({"lease" => sbx_lease, "sealed_operation_credential" => sealed}),
       headers: broker_json_headers
@@ -181,6 +182,11 @@ class ComputeSurfaceSchemaConformanceTest < ActionDispatch::IntegrationTest
     create_call = captured.find { |r| r["method"] == "surface.create" }
     harness_call = captured.find { |r| r["method"] == "surface.place_harness" }
     assert_equal "sealed-ciphertext-demo-123", create_call.dig("params", "sealed_operation_credential", "ciphertext")
+    assert_equal sandbox_claims.fetch("jti"), create_call.dig("params", "operation_id")
+    %w[surface.exec_bounded surface.terminate].each do |method|
+      child = captured.find { |r| r["method"] == method }
+      refute child.fetch("params").key?("sealed_operation_credential")
+    end
     assert_equal "sealed-ciphertext-demo-123", harness_call.dig("params", "sealed_operation_credential", "ciphertext")
   end
 

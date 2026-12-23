@@ -10,7 +10,7 @@ module DispatcherSteps
       id: "DISP-SESSION-SANDBOX-REGISTRY",
       spec: "spec/2_dispatcher.md#dispatcher",
       sentences: [
-        "The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client, or another session."
+        "The session and sandbox registry: every session and sandbox, its state, harness and where it runs, project, repositories, sandbox runtime, compute surface, cost/usage, and what started it: an operator and their client."
       ],
       status: :implemented,
       files: [
@@ -62,13 +62,13 @@ module DispatcherSteps
       sentences: [
         "The template catalog (a stand-alone Git repository loaded at a reviewed revision shared with the access broker).",
         "A template may be reusable across projects—scoping its workspace and grants to the launch's project and repositories—or pinned to specific projects or compartments.",
-        "Templates and projects supply instructions (`AGENTS.md`) and skills uniformly to every supported harness on its harness host, inside a read-only path readable within the harness's confinement boundary.",
+        "Templates and projects supply read-only configuration files (such as `AGENTS.md`, skills, and harness extensions) uniformly to every supported harness on its harness host, mounted inside a read-only path readable within the harness's confinement boundary.",
         "Templates are validated by plane-wide rules."
       ],
       status: :implemented,
       files: ["lib/agent_plane_shared/template_catalog.rb", "apps/dispatcher/app/controllers/projects_controller.rb"],
       tags: [:every_harness],
-      note: "Needs Git template catalog loader, uniform read-only AGENTS.md/skills delivery, and plane-wide template validation."
+      note: "Git template catalog loader, uniform read-only config file delivery (/config/), and plane-wide template validation."
     ),
     Rule.new(
       id: "DISP-STATE-HOOKS",
@@ -151,15 +151,6 @@ module DispatcherSteps
       note: "CONTRADICTION: HostedPlacement and SessionLifecycleService fabricate local SecureRandom.hex(16) IDs without calling Broker, handoff skips Broker closure by default, and archive skips Broker identity revocation."
     ),
     Rule.new(
-      id: "DISP-INTERCOM-SCOPING",
-      spec: "spec/2_dispatcher.md#dispatcher",
-      sentences: [
-        "Intercom state and discovery scoped strictly to a single project, so sessions in any other project or compartment cannot read or post to that intercom."
-      ],
-      status: :someday,
-      note: "Deferred (Someday/Maybe): project-scoped intercom."
-    ),
-    Rule.new(
       id: "DISP-CAPABILITY-OPERATIONS",
       spec: "spec/2_dispatcher.md#dispatcher",
       sentences: [
@@ -230,18 +221,6 @@ module DispatcherSteps
       ],
       tags: [:every_harness],
       note: "Dispatcher resolves effective inference_policy, validates template model_set and route allowed_harnesses, and refuses invalid launches."
-    ),
-    Rule.new(
-      id: "DISP-FOLLOWUP-AND-INTERCOM-ISOLATION",
-      spec: "spec/2_dispatcher.md#launching-by-repository",
-      sentences: [
-        "With the corresponding toolkit and grant, a session can reach the dispatcher as an MCP tool (through the capabilities layer, not directly), to schedule a follow-up session.",
-        "A follow-up session gets its own template's granted scope and new identities, in the scheduling session's compartment, and records the same operator as who started it.",
-        "It inherits zero privileges, credentials, or temporary approved grants from the session that scheduled it and cannot override its template's grants or target another compartment.",
-        "The same holds for anything a session asks of another over the intercom."
-      ],
-      status: :someday,
-      note: "Deferred (Someday/Maybe): follow-up sessions via MCP and intercom."
     )
   ])
 end

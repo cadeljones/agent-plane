@@ -41,7 +41,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{io::AsyncWriteExt, net::UnixListener, process::Command};
 
-pub(crate) const MAX_LEASE_BODY_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_LEASE_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +73,10 @@ struct Config {
 }
 
 impl Config {
+    fn use_harness_pool(&self) -> bool {
+        self.harness_pool && !self.nomad && self.docker.is_none()
+    }
+
     fn sandbox_identity(&self) -> &str {
         self.sandbox_sha256.as_deref().unwrap_or(machine::IMAGE)
     }
@@ -539,7 +543,7 @@ async fn serve(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
     if runtime.config.docker.is_none() {
         let smolvm = runtime.config.smolvm.clone();
         let agy_home = runtime.config.agy_home.clone();
-        let enable_pool = runtime.config.harness_pool;
+        let enable_pool = runtime.config.use_harness_pool();
         tokio::spawn(async move {
             harness::prewarm_image_seeds(smolvm.clone()).await;
             if enable_pool {

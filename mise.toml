@@ -39,12 +39,15 @@ run = "ruby script/lint_test_hygiene.rb"
 
 [tasks."lint:ruby"]
 description = "Run RuboCop custom architectural cops across control-plane Rails apps"
-sources = [".rubocop.yml", "rubocop/**/*.rb", "apps/*/app/**/*.rb"]
-run = "bundle exec rubocop --format simple"
+sources = [".rubocop.yml", "rubocop/**/*.rb", "script/test_rubocop_cops.rb", "apps/*/app/**/*.rb"]
+run = [
+  "bundle exec rubocop --format simple",
+  "ruby script/test_rubocop_cops.rb",
+]
 
 [tasks."lint:structure"]
-description = "Verify unique ActiveRecord migration prefixes"
-sources = ["script/lint_structure.rb", "apps/*/db/migrate/*.rb"]
+description = "Verify unique ActiveRecord migration prefixes and deploy/images.json build manifest"
+sources = ["script/lint_structure.rb", "apps/*/db/migrate/*.rb", "deploy/images.json", "**/Dockerfile"]
 run = "ruby script/lint_structure.rb"
 
 [tasks."lint:go"]
@@ -115,9 +118,13 @@ run = "node --test harnesses/adapter/test/*.test.mjs"
 description = "Run transcript viewer integration tests"
 run = "node --test apps/transcript-viewer/test/integration/viewer.test.mjs"
 
+[tasks."test:conformance"]
+description = "Run parameterized harness conformance contract suite across all registered harnesses"
+run = "node --test harnesses/tests/conformance.contract.test.mjs"
+
 [tasks."test:harnesses"]
-description = "Run containerized harness integration tests for codex, claude, pi, and agy"
-run = "node --test harnesses/tests/*.integration.test.mjs"
+description = "Run containerized harness integration and conformance contract tests for all registered harnesses"
+run = "node --test harnesses/tests/*.integration.test.mjs harnesses/tests/conformance.contract.test.mjs"
 
 [tasks."test:e2e"]
 description = "Run localhost control-plane, Story A, Self-Hosting, and Client Cutover E2E suites"

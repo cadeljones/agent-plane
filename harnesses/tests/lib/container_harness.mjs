@@ -20,10 +20,16 @@ export function ensureHarnessImage(name) {
     return builtImages.get(name);
   }
   const tag = `ap-harness-integration-${name}:test`;
-  const useHarnessesContext = name === 'agy' || name === 'codex' || name === 'claude';
-  const buildArgs = useHarnessesContext
-    ? ['build', '-t', tag, '-f', path.join(repoRoot, 'harnesses', name, 'Dockerfile'), path.join(repoRoot, 'harnesses')]
-    : ['build', '-t', tag, path.join(repoRoot, 'harnesses', name)];
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'deploy', 'images.json'), 'utf8'));
+  const entry = manifest.images?.[`harness-${name}`];
+  if (!entry) {
+    throw new Error(`Missing harness-${name} entry in deploy/images.json`);
+  }
+  const buildArgs = ['build', '-t', tag, '-f', path.join(repoRoot, entry.dockerfile)];
+  if (entry.target) {
+    buildArgs.push('--target', entry.target);
+  }
+  buildArgs.push(path.join(repoRoot, entry.context));
   execFileSync('docker', buildArgs, {
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -109,7 +115,7 @@ export async function withMockNetwork(
   }
 }
 
-export function prepareConfigAndData({ session, agentsMd = null, skills = null } = {}) {
+export function prepareConfigAndData({ session, agentsMd = null, skills = null, files = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-harness-run-'));
   const configDir = path.join(root, 'config');
   const dataDir = path.join(root, 'data');
@@ -128,6 +134,13 @@ export function prepareConfigAndData({ session, agentsMd = null, skills = null }
       const skillDir = path.join(skillsRoot, skillName);
       fs.mkdirSync(skillDir, { recursive: true, mode: 0o755 });
       fs.writeFileSync(path.join(skillDir, 'SKILL.md'), content, { mode: 0o644 });
+    }
+  }
+  if (files && typeof files === 'object') {
+    for (const [relPath, content] of Object.entries(files)) {
+      const dest = path.join(configDir, relPath);
+      fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o755 });
+      fs.writeFileSync(dest, content, { mode: 0o644 });
     }
   }
 

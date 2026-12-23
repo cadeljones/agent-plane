@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { MODEL_ID_RE, isCancelCommand, parseLaunchMode, readSession, signalExitCode } from '../shared/launch.mjs';
+import { MODEL_ID_RE, isCancelCommand, loadRuntimeBrief, parseLaunchMode, readSession, signalExitCode } from '../shared/launch.mjs';
 
 const TOML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const REASONING_EFFORT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -16,16 +16,13 @@ function normalizeReasoningEffort(raw) {
 
 const mode = parseLaunchMode('Codex');
 
-function buildConfigToml(modelUrl, enableSandboxMcp, mcpUrl, mcpServers, hasSkills) {
+function buildConfigToml(modelUrl, enableSandboxMcp, mcpUrl, mcpServers) {
   const lines = [
     'approval_policy = "never"',
     'sandbox_mode = "danger-full-access"',
     'model_provider = "agent_plane"',
     'web_search = "disabled"',
   ];
-  if (hasSkills) {
-    lines.push('skills_dir = "/config/skills"');
-  }
   lines.push(
     '',
     '[features]',
@@ -82,19 +79,33 @@ const hasSandboxToken = session.sandbox && existsSync('/config/session.token');
 const codexStateDir = '/data/codex';
 mkdirSync(codexStateDir, { recursive: true, mode: 0o700 });
 const runtime = mkdtempSync('/tmp/hosted-codex-');
-const hasSkills = existsSync('/config/skills') && readdirSync('/config/skills').length > 0;
+const codexSkillsDir = join(codexStateDir, 'skills');
+mkdirSync(codexSkillsDir, { recursive: true, mode: 0o700 });
+for (const entry of readdirSync(codexSkillsDir)) {
+  if (entry === '.system') continue;
+  const entryPath = join(codexSkillsDir, entry);
+  if (lstatSync(entryPath, { throwIfNoEntry: false })?.isDirectory()) {
+    chmodSync(entryPath, 0o700);
+    for (const sub of readdirSync(entryPath, { recursive: true, withFileTypes: true })) {
+      if (sub.isDirectory()) chmodSync(join(sub.parentPath, sub.name), 0o700);
+    }
+  }
+  rmSync(entryPath, { recursive: true, force: true });
+}
+if (existsSync('/config/skills') && readdirSync('/config/skills').length > 0) {
+  for (const entry of readdirSync('/config/skills').sort()) {
+    cpSync(join('/config/skills', entry), join(codexSkillsDir, entry), { recursive: true });
+  }
+}
 writeFileSync(
   join(codexStateDir, 'config.toml'),
-  buildConfigToml(session.modelUrl, hasSandboxToken, session.mcpUrl, session.mcpServers, hasSkills),
+  buildConfigToml(session.modelUrl, hasSandboxToken, session.mcpUrl, session.mcpServers),
   { mode: 0o600 },
 );
 
-const agentsParts = [];
-if (session.sandbox) {
-  agentsParts.push(
-    'You are running a hosted Agent Plane session. Use the sandbox MCP tools (mcp__sandbox) for shell and filesystem operations. Repository files live under /workspace/repo in the remote sandbox, not in /work.',
-  );
-}
+const agentsParts = [
+  loadRuntimeBrief({ sandbox: session.sandbox, harness: 'codex' }),
+];
 if (session.project || session.repository) {
   const ctx = ['<workspace_context>'];
   if (session.project) ctx.push(`Project: ${session.project}`);
@@ -105,21 +116,6 @@ if (session.project || session.repository) {
 if (existsSync('/config/AGENTS.md')) {
   const agentsMd = readFileSync('/config/AGENTS.md', 'utf8').trim();
   if (agentsMd) agentsParts.push(agentsMd);
-}
-if (hasSkills) {
-  const skillBlocks = [];
-  for (const name of readdirSync('/config/skills').sort()) {
-    const skillPath = join('/config/skills', name, 'SKILL.md');
-    if (existsSync(skillPath)) {
-      const content = readFileSync(skillPath, 'utf8').trim();
-      if (content) {
-        skillBlocks.push(`<skill name="${name}">\n${content}\n</skill>`);
-      }
-    }
-  }
-  if (skillBlocks.length > 0) {
-    agentsParts.push(`<template_skills>\n${skillBlocks.join('\n\n')}\n</template_skills>`);
-  }
 }
 if (agentsParts.length > 0) {
   writeFileSync(join(codexStateDir, 'AGENTS.md'), `${agentsParts.join('\n\n')}\n`, { mode: 0o600 });
@@ -166,6 +162,7 @@ if (mode === 'tui') {
       '--exclusive', '--nonblock', '--conflict-exit-code', '75', '--no-fork', '/data/.codex.lock',
       '/usr/local/bin/codex',
       '--no-daemon',
+      'resume', '--last', '--include-non-interactive',
       ...codexFlags,
     ],
     {
@@ -189,7 +186,6 @@ if (mode === 'tui') {
   let activeChild = null;
   let activeCancelled = false;
   let threadId = null;
-  let turnIndex = 0;
   let activeModel = session.modelId;
   let imageSeq = 0;
   let terminating = false;
@@ -283,21 +279,17 @@ if (mode === 'tui') {
       const turnFlags = baseFlags;
       const imagePaths = writeImagesToRuntime(images);
       const imageFlags = imagePaths.flatMap(p => ['--image', p]);
-      const isFirstTurn = turnIndex === 0;
-      const execArgs =
-        isFirstTurn
-          ? ['--no-daemon', 'exec', '--skip-git-repo-check', '--json', ...imageFlags, ...turnFlags, '-']
-          : [
-              '--no-daemon',
-              'exec',
-              'resume',
-              threadId || '--last',
-              '--skip-git-repo-check',
-              '--json',
-              ...imageFlags,
-              ...turnFlags,
-              '-',
-            ];
+      const execArgs = [
+        '--no-daemon',
+        'exec',
+        'resume',
+        threadId || '--last',
+        '--skip-git-repo-check',
+        '--json',
+        ...imageFlags,
+        ...turnFlags,
+        '-',
+      ];
 
       const child = spawn(
         '/usr/bin/flock',
@@ -314,7 +306,6 @@ if (mode === 'tui') {
       );
       activeChild = child;
       activeCancelled = false;
-      turnIndex += 1;
 
       let lineBuf = '';
       let stderrTail = '';
@@ -371,7 +362,6 @@ if (mode === 'tui') {
 
       child.on('error', error => {
         console.error(`Cannot start hosted Codex: ${error.message}`);
-        if (isFirstTurn && !threadId) turnIndex = 0;
         emitFailure(`Cannot start hosted Codex: ${error.message}`);
       });
 
@@ -382,9 +372,6 @@ if (mode === 'tui') {
         }
         if (code === 75) {
           console.error('Hosted Codex data directory already has an active writer');
-        }
-        if (isFirstTurn && !threadId && (code !== 0 || signal)) {
-          turnIndex = 0;
         }
         if (!terminating && !activeCancelled && !sawTerminalEvent && (code !== 0 || signal)) {
           const reason =

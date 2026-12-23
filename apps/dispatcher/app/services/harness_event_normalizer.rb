@@ -5,16 +5,13 @@ require "set"
 
 class HarnessEventNormalizer
   LOCAL_SANDBOX_TOOLS = Set.new(%w[bash read write edit]).freeze
-  GUI_TOOLS = Set.new(%w[html_render html_preview send_to_user]).freeze
   CLIENT_MCP_SERVERS = Set.new(%w[client ap_client agent_plane_client]).freeze
-  BARE_TOOLS = (LOCAL_SANDBOX_TOOLS | GUI_TOOLS).freeze
+  BARE_TOOLS = LOCAL_SANDBOX_TOOLS
 
   INTERNAL_SERVERS = Set.new(%w[
     agent_plane
     agent-plane
     sandbox
-    gui
-    ui
     local
     default
   ]).freeze
@@ -47,10 +44,7 @@ class HarnessEventNormalizer
     "write" => "write",
     "write_file" => "write",
     "edit" => "edit",
-    "edit_file" => "edit",
-    "html_render" => "html_render",
-    "html_preview" => "html_preview",
-    "send_to_user" => "send_to_user"
+    "edit_file" => "edit"
   }.freeze
 
   STATE_MAP = {
@@ -133,6 +127,28 @@ class HarnessEventNormalizer
     end
   end
 
+  def self.direct_message(harness, event)
+    return unless harness == "pi" && event["type"] == "message_end"
+
+    message = event["message"]
+    return unless message.is_a?(Hash)
+
+    content = message["content"]
+    text = if content.is_a?(Array)
+      content.filter_map { |block| block["text"] if block.is_a?(Hash) && block["type"] == "text" }.join
+    else
+      content
+    end
+    return unless text.is_a?(String) && !text.empty?
+
+    case message["role"]
+    when "user"
+      {kind: "user_prompt", payload: {"role" => "user", "prompt" => text}}
+    when "assistant"
+      {kind: "assistant_message", payload: {"role" => "assistant", "text" => text, "harness" => harness, "model" => message["model"]}.compact}
+    end
+  end
+
   def self.unwrap_tool_call(raw_tool, raw_args = {}, explicit_server = nil)
     args_obj = parse_args_object(raw_args)
     tool_name = raw_tool.is_a?(String) ? raw_tool.strip : ""
@@ -157,6 +173,8 @@ class HarnessEventNormalizer
       if INTERNAL_SERVERS.include?(server_lower) && tool_name.include?("__")
         nested_toolkit, nested_tool = tool_name.split("__", 2)
         if !nested_toolkit.empty? && !nested_tool.to_s.empty?
+          return {"tool" => nested_tool, "args" => args_obj} if CLIENT_MCP_SERVERS.include?(nested_toolkit.downcase)
+
           return {"toolkit" => nested_toolkit, "tool" => nested_tool, "args" => args_obj}
         end
       end

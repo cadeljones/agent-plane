@@ -93,10 +93,14 @@ try {
     retry: { enabled: false },
   }));
   const promptPath = `${process.env.PI_CODING_AGENT_DIR}/hosted-prompt`;
+  const runtimeBriefPath = '/config/runtime-env.md';
+  const runtimeBrief = existsSync(runtimeBriefPath)
+    ? readFileSync(runtimeBriefPath, 'utf8').trim()
+    : '';
   const promptParts = [
-    config.sandbox
+    runtimeBrief || (config.sandbox
       ? 'You are a hosted Agent Plane assistant. Use the provided tools for work in the remote sandbox. File paths are relative to the repository root (/workspace/repo), not the local harness working directory.'
-      : 'You are a hosted Agent Plane assistant. This session has no shell or workspace tools.',
+      : 'You are a hosted Agent Plane assistant. This session has no shell or workspace tools.'),
   ];
   if (config.project || config.repository) {
     const ctx = ['<workspace_context>'];
@@ -110,27 +114,23 @@ try {
     if (agentsMd) promptParts.push(agentsMd);
   }
   const skillArgs = [];
+  let hasSkills = false;
   if (existsSync('/config/skills')) {
     try {
       const skillEntries = readdirSync('/config/skills').sort();
       if (skillEntries.length > 0) {
+        hasSkills = true;
         skillArgs.push('--skill', '/config/skills');
-        const skillBlocks = [];
-        for (const name of skillEntries) {
-          const skillPath = `/config/skills/${name}/SKILL.md`;
-          if (existsSync(skillPath)) {
-            const content = readFileSync(skillPath, 'utf8').trim();
-            if (content) {
-              skillBlocks.push(`<skill name="${name}">\n${content}\n</skill>`);
-            }
-          }
-        }
-        if (skillBlocks.length > 0) {
-          promptParts.push(`<template_skills>\n${skillBlocks.join('\n\n')}\n</template_skills>`);
-        }
       }
     } catch {
     }
+  }
+  const { CustomEditor, VERSION, formatSkillsForPrompt, loadSkillsFromDir, main } = await import('@earendil-works/pi-coding-agent');
+  if (VERSION !== '1.10.0') throw new Error('Unexpected Pi version');
+  if (hasSkills && !config.sandbox) {
+    const loaded = loadSkillsFromDir({ dir: '/config/skills', source: 'user' });
+    const skillsPrompt = formatSkillsForPrompt(loaded.skills, 'read_skill').trim();
+    if (skillsPrompt) promptParts.push(skillsPrompt);
   }
   writeFileSync(promptPath, promptParts.join('\n\n'));
   const mcpClient = config.mcpUrl
@@ -139,18 +139,28 @@ try {
   const mcpTools = mcpClient
     ? await mcpClient.discoverTools(AbortSignal.timeout(5_000))
     : [];
-  const { CustomEditor, VERSION, main } = await import('@earendil-works/pi-coding-agent');
-  if (VERSION !== '1.10.0') throw new Error('Unexpected Pi version');
+  const extensionArgs = [];
+  if (existsSync('/config/extensions')) {
+    try {
+      const extEntries = readdirSync('/config/extensions')
+        .filter(name => /\.(?:js|mjs|ts)$/i.test(name))
+        .sort();
+      for (const name of extEntries) {
+        extensionArgs.push('--extension', `/config/extensions/${name}`);
+      }
+    } catch {
+    }
+  }
   await main([
     '--offline', '--no-approve', '--no-builtin-tools', '--no-extensions',
-    '--extension', 'builtin:codemode', '--tools', '+codemode', '--no-mcp',
+    '--extension', 'builtin:codemode', ...extensionArgs, '--tools', '+codemode', '--no-mcp',
     ...(skillArgs.length > 0 ? skillArgs : ['--no-skills']),
     '--no-prompt-templates', '--no-context-files', '--no-themes',
     '--append-system-prompt', promptPath,
     '--session-dir', `/data/${config.sessionId}`, '--session-id', config.sessionId,
     '--provider', 'agent-plane', '--model', config.modelId, '--thinking', config.thinkingLevel,
     ...(mode === 'rpc' ? ['--mode', 'rpc'] : []),
-  ], { extensionFactories: [hostedExtension(config, token, CustomEditor, { mcpClient, mcpTools })] });
+  ], { extensionFactories: [hostedExtension(config, token, CustomEditor, { mcpClient, mcpTools, hasSkills })] });
 } catch (error) {
   console.error(`Hosted Pi: ${error.message}`);
   process.exitCode = 1;
