@@ -929,7 +929,7 @@ fn run_live_sandbox_suite(
                     "surface_id": surface_id,
                     "operation": "wake",
                     "sandbox_id": sandbox_id,
-                    "identity": sandbox_id,
+                    "identity": Uuid::new_v4().simple().to_string(),
                     "expires_at": expires_at
                 }),
                 timeout,
